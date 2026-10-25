@@ -1,0 +1,103 @@
+//! I/O port and MMIO dispatch.
+
+use std::sync::{Arc, Mutex};
+
+use crate::devices::ioapic::IoApic;
+
+pub trait PioDevice: Send {
+    fn pio_read(&mut self, offset: u16, data: &mut [u8]);
+    fn pio_write(&mut self, offset: u16, data: &[u8]);
+}
+
+pub trait MmioDevice: Send {
+    fn mmio_read(&mut self, offset: u64, data: &mut [u8]);
+    fn mmio_write(&mut self, offset: u64, data: &[u8]);
+}
+
+struct PioEntry {
+    base: u16,
+    len: u16,
+    dev: Arc<Mutex<dyn PioDevice>>,
+}
+
+struct MmioEntry {
+    base: u64,
+    len: u64,
+    dev: Arc<Mutex<dyn MmioDevice>>,
+}
+
+#[derive(Default)]
+pub struct Bus {
+    pio: Vec<PioEntry>,
+    mmio: Vec<MmioEntry>,
+}
+
+impl Bus {
+    pub fn add_pio(&mut self, base: u16, len: u16, dev: Arc<Mutex<dyn PioDevice>>) {
+        self.pio.push(PioEntry { base, len, dev });
+    }
+
+    pub fn add_mmio(&mut self, base: u64, len: u64, dev: Arc<Mutex<dyn MmioDevice>>) {
+        self.mmio.push(MmioEntry { base, len, dev });
+    }
+
+    /// Reads from an I/O port; unclaimed ports float high (0xFF).
+    pub fn pio_read(&self, port: u16, data: &mut [u8]) {
+        match self.pio.iter().find(|e| port >= e.base && port < e.base + e.len) {
+            Some(e) => e.dev.lock().unwrap().pio_read(port - e.base, data),
+            None => data.fill(0xFF),
+        }
+    }
+
+    pub fn pio_write(&self, port: u16, data: &[u8]) {
+        if let Some(e) = self.pio.iter().find(|e| port >= e.base && port < e.base + e.len) {
+            e.dev.lock().unwrap().pio_write(port - e.base, data);
+        }
+    }
+
+    pub fn mmio_read(&self, gpa: u64, data: &mut [u8]) {
+        match self.mmio.iter().find(|e| gpa >= e.base && gpa < e.base + e.len) {
+            Some(e) => e.dev.lock().unwrap().mmio_read(gpa - e.base, data),
+            None => data.fill(0xFF),
+        }
+    }
+
+    pub fn mmio_write(&self, gpa: u64, data: &[u8]) {
+        if let Some(e) = self.mmio.iter().find(|e| gpa >= e.base && gpa < e.base + e.len) {
+            e.dev.lock().unwrap().mmio_write(gpa - e.base, data);
+        }
+    }
+}
+
+/// An interrupt line wired to one IOAPIC pin (edge triggered).
+#[derive(Clone)]
+pub struct IrqLine {
+    ioapic: Arc<Mutex<IoApic>>,
+    pin: u8,
+}
+
+impl IrqLine {
+    pub fn new(ioapic: Arc<Mutex<IoApic>>, pin: u8) -> Self {
+        IrqLine { ioapic, pin }
+    }
+
+    pub fn trigger(&self) {
+        self.ioapic.lock().unwrap().trigger(self.pin);
+    }
+
+    pub fn pin(&self) -> u8 {
+        self.pin
+    }
+}
+
+/// Little-endian helpers for register style devices.
+pub fn read_le(data: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    b[..data.len().min(8)].copy_from_slice(&data[..data.len().min(8)]);
+    u64::from_le_bytes(b)
+}
+
+pub fn write_le(data: &mut [u8], value: u64) {
+    let len = data.len().min(8);
+    data[..len].copy_from_slice(&value.to_le_bytes()[..len]);
+}

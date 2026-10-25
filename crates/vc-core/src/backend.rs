@@ -1,0 +1,144 @@
+//! The hypervisor backend abstraction.
+//!
+//! Every backend runs a VM as a separate host process that outlives the GUI
+//! or CLI that started it. The process exposes
+//!
+//! * a QMP-compatible JSON monitor (two TCP ports: one for short-lived
+//!   control connections, one for a long-lived display session),
+//! * the guest's serial console on a TCP port.
+//!
+//! Backends therefore only differ in *how they launch* that process;
+//! controlling a running VM is shared code in [`crate::runtime`].
+
+use anyhow::Result;
+
+use crate::bundle::VmBundle;
+use crate::config::BackendKind;
+
+/// Lifecycle state of a VM as seen by VirtualCraft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmState {
+    Stopped,
+    Starting,
+    Running,
+    Paused,
+    /// The guest crashed or the monitor reported an error state.
+    Error(String),
+    /// Process alive but not answering.
+    Unknown(String),
+}
+
+impl VmState {
+    pub fn label(&self) -> String {
+        match self {
+            VmState::Stopped => "Ausgeschaltet".into(),
+            VmState::Starting => "Startet …".into(),
+            VmState::Running => "Läuft".into(),
+            VmState::Paused => "Pausiert".into(),
+            VmState::Error(e) => format!("Fehler: {e}"),
+            VmState::Unknown(e) => format!("Unbekannt ({e})"),
+        }
+    }
+
+    /// True while a backend process exists.
+    pub fn is_active(&self) -> bool {
+        !matches!(self, VmState::Stopped)
+    }
+}
+
+/// Availability of one acceleration technology on this host.
+#[derive(Debug, Clone)]
+pub struct AcceleratorStatus {
+    pub name: String,
+    pub available: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackendInfo {
+    pub kind: BackendKind,
+    pub name: String,
+    pub version: Option<String>,
+    /// Whether VMs can be started with this backend at all.
+    pub ready: bool,
+    pub detail: String,
+    pub accelerators: Vec<AcceleratorStatus>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    /// Open the backend's own display window (QEMU only).
+    pub window: bool,
+}
+
+/// A captured display frame.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+impl MouseButton {
+    pub fn qmp_name(self) -> &'static str {
+        match self {
+            MouseButton::Left => "left",
+            MouseButton::Middle => "middle",
+            MouseButton::Right => "right",
+            MouseButton::WheelUp => "wheel-up",
+            MouseButton::WheelDown => "wheel-down",
+        }
+    }
+}
+
+/// Input for the guest display. Keys use QEMU "qcode" names (`a`, `ret`,
+/// `shift`, `ctrl`, `f1`, ...), which name physical key positions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputEvent {
+    Key { qcode: String, down: bool },
+    /// Absolute pointer position, normalized to 0.0..=1.0.
+    MouseMove { x: f32, y: f32 },
+    MouseButton { button: MouseButton, down: bool },
+}
+
+/// A long-lived connection for display preview and input.
+pub trait DisplaySession: Send {
+    fn frame(&mut self) -> Result<Frame>;
+    fn send_input(&mut self, events: &[InputEvent]) -> Result<()>;
+}
+
+/// Bidirectional serial console stream.
+pub type ConsoleConnection = std::net::TcpStream;
+
+/// Information about a running VM process.
+#[derive(Debug, Clone)]
+pub struct RuntimeSummary {
+    pub backend: BackendKind,
+    pub pid: u32,
+    pub accelerator: String,
+    pub started: chrono::DateTime<chrono::Utc>,
+    pub serial: String,
+    pub vnc: Option<String>,
+}
+
+/// A hypervisor backend.
+pub trait Backend: Send + Sync {
+    fn kind(&self) -> BackendKind;
+
+    fn info(&self) -> BackendInfo;
+
+    /// Reasons why this backend cannot run the given VM (empty = ok).
+    fn check(&self, vm: &VmBundle) -> Vec<String>;
+
+    /// Launches the VM process and waits until its monitor is reachable.
+    fn start(&self, vm: &VmBundle, opts: &StartOptions) -> Result<()>;
+}

@@ -1,0 +1,30 @@
+//! VirtualCraft core library.
+//!
+//! Contains everything that is independent of a concrete hypervisor:
+//! the VM configuration model, the on-disk bundle layout (`*.vcvm`),
+//! the portable package format (`*.vcraft`), the VM library, the
+//! [`backend::Backend`] trait and the shared process/monitor control in
+//! [`runtime`].
+
+pub mod backend;
+pub mod bundle;
+pub mod config;
+pub mod library;
+pub mod package;
+pub mod process;
+pub mod qmp;
+pub mod runtime;
+pub mod units;
+mod util;
+
+pub use backend::{
+    AcceleratorStatus, Backend, BackendInfo, ConsoleConnection, DisplaySession, Frame, InputEvent,
+    MouseButton, RuntimeSummary, StartOptions, VmState,
+};
+pub use bundle::VmBundle;
+pub use config::*;
+pub use library::{Library, LibraryEntry};
+pub use util::sanitize_file_name;
+
+/// Version of the VirtualCraft suite.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,13 @@
+[package]
+name = "vc-backends"
+description = "Backend registry and selection for VirtualCraft frontends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+vc-core.workspace = true
+vc-disk.workspace = true
+vc-qemu.workspace = true
+vc-whpx.workspace = true

@@ -1,0 +1,308 @@
+//! Live display preview with keyboard/mouse input forwarding.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, Event, Modifiers, PointerButton, Rect, RichText, Sense, Vec2};
+use vc_core::{runtime, Frame, InputEvent, MouseButton, VmBundle};
+
+use crate::keymap;
+
+#[derive(Default)]
+struct Shared {
+    frame: Option<Frame>,
+    seq: u64,
+    error: Option<String>,
+}
+
+pub struct DisplayView {
+    pub root: PathBuf,
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+    input: Sender<Vec<InputEvent>>,
+    texture: Option<egui::TextureHandle>,
+    shown_seq: u64,
+    capture: bool,
+    mods: Modifiers,
+    scale_to_fit: bool,
+}
+
+impl DisplayView {
+    pub fn new(ctx: &egui::Context, vm: &VmBundle) -> Self {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker {
+            vm: vm.clone(),
+            shared: shared.clone(),
+            stop: stop.clone(),
+            input: rx,
+            ctx: ctx.clone(),
+        };
+        std::thread::spawn(move || worker.run());
+        DisplayView {
+            root: vm.root.clone(),
+            shared,
+            stop,
+            input: tx,
+            texture: None,
+            shown_seq: 0,
+            capture: false,
+            mods: Modifiers::default(),
+            scale_to_fit: true,
+        }
+    }
+
+    fn send(&self, events: Vec<InputEvent>) {
+        if !events.is_empty() {
+            let _ = self.input.send(events);
+        }
+    }
+
+    fn key(qcode: &str, down: bool) -> InputEvent {
+        InputEvent::Key {
+            qcode: qcode.into(),
+            down,
+        }
+    }
+
+    pub fn send_ctrl_alt_del(&self) {
+        let mut ev = Vec::new();
+        for q in ["ctrl", "alt", "delete"] {
+            ev.push(Self::key(q, true));
+        }
+        for q in ["delete", "alt", "ctrl"] {
+            ev.push(Self::key(q, false));
+        }
+        self.send(ev);
+    }
+
+    fn release_capture(&mut self) {
+        // Release modifiers the guest still considers pressed.
+        let mut ev = Vec::new();
+        for (on, q) in [(self.mods.shift, "shift"), (self.mods.ctrl, "ctrl"), (self.mods.alt, "alt")] {
+            if on {
+                ev.push(Self::key(q, false));
+            }
+        }
+        self.send(ev);
+        self.mods = Modifiers::default();
+        self.capture = false;
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let (frame, seq, error) = {
+            let s = self.shared.lock().unwrap();
+            (s.frame.clone(), s.seq, s.error.clone())
+        };
+        if frame.is_none() && error.is_some() {
+            self.texture = None;
+        }
+        if let Some(f) = frame.as_ref().filter(|_| seq != self.shown_seq) {
+            let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+            match &mut self.texture {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.texture = Some(ui.ctx().load_texture("vm-display", img, egui::TextureOptions::LINEAR))
+                }
+            }
+            self.shown_seq = seq;
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("Strg+Alt+Entf senden").clicked() {
+                self.send_ctrl_alt_del();
+            }
+            ui.checkbox(&mut self.scale_to_fit, "An Fenster anpassen");
+            if let Some(f) = &frame {
+                ui.label(RichText::new(format!("{}×{}", f.width, f.height)).weak());
+            }
+            ui.separator();
+            if self.capture {
+                ui.label(RichText::new("⌨ Eingabe wird an die VM gesendet – Strg+Alt zum Freigeben").color(Color32::from_rgb(230, 160, 40)));
+            } else {
+                ui.label(RichText::new("In die Anzeige klicken, um Tastatur und Maus an die VM zu senden").weak());
+            }
+        });
+
+        let Some(tex) = &self.texture else {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| match &error {
+                Some(e) => {
+                    ui.label(RichText::new("Keine Anzeige verfügbar").size(16.0));
+                    ui.label(RichText::new(e).weak());
+                    ui.label("Für VMs ohne Grafik die Registerkarte „Konsole“ verwenden.");
+                }
+                None => {
+                    ui.spinner();
+                    ui.label("Verbinde mit der Anzeige …");
+                }
+            });
+            return;
+        };
+
+        let tex_size = tex.size_vec2();
+        let avail = ui.available_size();
+        let size = if self.scale_to_fit {
+            let s = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1);
+            tex_size * s
+        } else {
+            tex_size
+        };
+        let tex_id = tex.id();
+        let inner = egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+            ui.painter().image(
+                tex_id,
+                rect,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            if self.capture {
+                ui.painter().rect_stroke(
+                    rect,
+                    0.0,
+                    egui::Stroke::new(2.0_f32, Color32::from_rgb(230, 160, 40)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            (rect, response)
+        });
+        let (rect, response) = inner.inner;
+
+        if response.clicked() && !self.capture {
+            self.capture = true;
+            return;
+        }
+        if !self.capture {
+            return;
+        }
+        // Click outside the display releases the capture.
+        if ui.input(|i| i.pointer.any_pressed()) && !response.hovered() {
+            self.release_capture();
+            return;
+        }
+        self.forward_input(ui, rect);
+        if error.is_some() {
+            self.release_capture();
+        }
+    }
+
+    fn forward_input(&mut self, ui: &egui::Ui, rect: Rect) {
+        let (events, mods) = ui.input(|i| (i.events.clone(), i.modifiers));
+        let mut out = Vec::new();
+
+        if mods.ctrl && mods.alt && !(self.mods.ctrl && self.mods.alt) && !events.iter().any(|e| matches!(e, Event::Key { .. })) {
+            self.release_capture();
+            return;
+        }
+        for (now, before, q) in [(mods.shift, self.mods.shift, "shift"), (mods.ctrl, self.mods.ctrl, "ctrl"), (mods.alt, self.mods.alt, "alt")] {
+            if now != before {
+                out.push(Self::key(q, now));
+            }
+        }
+        self.mods = mods;
+
+        let to_guest = |pos: egui::Pos2| -> Option<(f32, f32)> {
+            rect.contains(pos).then(|| {
+                let rel = (pos - rect.min) / Vec2::new(rect.width(), rect.height());
+                (rel.x, rel.y)
+            })
+        };
+        for e in events {
+            match e {
+                Event::Key { key, physical_key, pressed, .. } => {
+                    if let Some(q) = keymap::qcode(physical_key.unwrap_or(key)) {
+                        out.push(Self::key(q, pressed));
+                    }
+                }
+                Event::PointerMoved(pos) => {
+                    if let Some((x, y)) = to_guest(pos) {
+                        out.push(InputEvent::MouseMove { x, y });
+                    }
+                }
+                Event::PointerButton { pos, button, pressed, .. } => {
+                    if let Some((x, y)) = to_guest(pos) {
+                        let button = match button {
+                            PointerButton::Primary => MouseButton::Left,
+                            PointerButton::Secondary => MouseButton::Right,
+                            PointerButton::Middle => MouseButton::Middle,
+                            _ => continue,
+                        };
+                        out.push(InputEvent::MouseMove { x, y });
+                        out.push(InputEvent::MouseButton { button, down: pressed });
+                    }
+                }
+                Event::MouseWheel { delta, .. } if delta.y != 0.0 => {
+                    let button = if delta.y > 0.0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
+                    out.push(InputEvent::MouseButton { button, down: true });
+                    out.push(InputEvent::MouseButton { button, down: false });
+                }
+                _ => {}
+            }
+        }
+        self.send(out);
+    }
+}
+
+impl Drop for DisplayView {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+struct Worker {
+    vm: VmBundle,
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+    input: Receiver<Vec<InputEvent>>,
+    ctx: egui::Context,
+}
+
+impl Worker {
+    fn run(self) {
+        while !self.stop.load(Ordering::SeqCst) {
+            let mut session = match runtime::open_display(&self.vm) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.shared.lock().unwrap().error = Some(format!("{e:#}"));
+                    self.ctx.request_repaint();
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            };
+            while !self.stop.load(Ordering::SeqCst) {
+                let mut batch = Vec::new();
+                while let Ok(mut ev) = self.input.try_recv() {
+                    batch.append(&mut ev);
+                }
+                if !batch.is_empty() && session.send_input(&batch).is_err() {
+                    break;
+                }
+                match session.frame() {
+                    Ok(frame) => {
+                        let mut s = self.shared.lock().unwrap();
+                        s.frame = Some(frame);
+                        s.seq += 1;
+                        s.error = None;
+                    }
+                    Err(e) => {
+                        let mut s = self.shared.lock().unwrap();
+                        s.error = Some(format!("{e:#}"));
+                        s.frame = None;
+                        drop(s);
+                        self.ctx.request_repaint();
+                        std::thread::sleep(Duration::from_secs(2));
+                        break;
+                    }
+                }
+                self.ctx.request_repaint();
+                std::thread::sleep(Duration::from_millis(66));
+            }
+        }
+    }
+}

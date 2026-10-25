@@ -1,0 +1,245 @@
+//! Settings editor for a stopped VM.
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, RichText};
+use vc_core::{
+    Accelerator, BackendKind, BootOrder, DiskFormat, DiskInterface, DisplayMode, Firmware,
+    NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
+};
+
+pub enum SettingsAction {
+    Save(VmConfig),
+    AddDisk { size_gib: u64, format: DiskFormat },
+}
+
+pub struct SettingsEditor {
+    pub root: PathBuf,
+    cfg: VmConfig,
+    original: VmConfig,
+    new_disk_gib: u64,
+    new_disk_format: DiskFormat,
+}
+
+fn opt_path_edit(ui: &mut egui::Ui, value: &mut Option<PathBuf>, enabled: bool) {
+    let mut text = value.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    ui.horizontal(|ui| {
+        let changed = ui
+            .add_enabled(enabled, egui::TextEdit::singleline(&mut text).desired_width(320.0))
+            .changed();
+        if ui.add_enabled(enabled, egui::Button::new("…")).clicked() {
+            if let Some(p) = rfd::FileDialog::new().pick_file() {
+                text = p.display().to_string();
+                *value = Some(p);
+                return;
+            }
+        }
+        if ui.add_enabled(enabled && value.is_some(), egui::Button::new("✖")).clicked() {
+            *value = None;
+            return;
+        }
+        if changed {
+            *value = (!text.trim().is_empty()).then(|| PathBuf::from(text.trim()));
+        }
+    });
+}
+
+macro_rules! combo {
+    ($ui:expr, $id:expr, $value:expr, $ty:ty) => {
+        egui::ComboBox::from_id_salt($id)
+            .selected_text($value.label())
+            .show_ui($ui, |ui| {
+                for v in <$ty>::ALL {
+                    ui.selectable_value(&mut $value, *v, v.label());
+                }
+            })
+    };
+}
+
+impl SettingsEditor {
+    pub fn new(vm: &VmBundle) -> Self {
+        SettingsEditor {
+            root: vm.root.clone(),
+            cfg: vm.config.clone(),
+            original: vm.config.clone(),
+            new_disk_gib: 16,
+            new_disk_format: DiskFormat::Vhdx,
+        }
+    }
+
+    /// Picks up external changes (e.g. from the CLI) when nothing was edited.
+    pub fn sync(&mut self, vm: &VmBundle) {
+        if self.cfg == self.original && vm.config != self.original {
+            self.cfg = vm.config.clone();
+            self.original = vm.config.clone();
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, running: bool) -> Option<SettingsAction> {
+        let mut action = None;
+        let editable = !running;
+        if running {
+            ui.label(RichText::new("Die VM läuft – Einstellungen können nur im ausgeschalteten Zustand geändert werden.").weak());
+        }
+        let c = &mut self.cfg;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                ui.heading("Allgemein");
+                egui::Grid::new("set-general").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut c.name);
+                    ui.end_row();
+                    ui.label("Beschreibung");
+                    ui.text_edit_multiline(&mut c.description);
+                    ui.end_row();
+                    ui.label("Gastsystem");
+                    combo!(ui, "set-os", c.os, vc_core::OsType);
+                    ui.end_row();
+                    ui.label("Backend");
+                    combo!(ui, "set-backend", c.backend.kind, BackendKind);
+                    ui.end_row();
+                });
+
+                ui.add_space(8.0);
+                ui.heading("Hardware");
+                egui::Grid::new("set-hw").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    ui.label("CPUs");
+                    ui.add(egui::Slider::new(&mut c.hardware.cpus, 1..=64));
+                    ui.end_row();
+                    ui.label("Arbeitsspeicher");
+                    ui.add(egui::DragValue::new(&mut c.hardware.memory_mib).range(64..=1_048_576).speed(64).suffix(" MiB"));
+                    ui.end_row();
+                    ui.label("Firmware (QEMU)");
+                    combo!(ui, "set-fw", c.hardware.firmware, Firmware);
+                    ui.end_row();
+                    ui.label("Anzeige");
+                    combo!(ui, "set-display", c.display.mode, DisplayMode);
+                    ui.end_row();
+                    ui.label("Grafikkarte (QEMU)");
+                    combo!(ui, "set-vga", c.display.adapter, VideoAdapter);
+                    ui.end_row();
+                    ui.label("Beschleunigung (QEMU)");
+                    combo!(ui, "set-accel", c.backend.accelerator, Accelerator);
+                    ui.end_row();
+                });
+
+                ui.add_space(8.0);
+                ui.heading("Boot");
+                egui::Grid::new("set-boot").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    ui.label("Kernel (nativ)");
+                    opt_path_edit(ui, &mut c.boot.kernel, editable);
+                    ui.end_row();
+                    ui.label("Initrd");
+                    opt_path_edit(ui, &mut c.boot.initrd, editable);
+                    ui.end_row();
+                    ui.label("Kernel-Parameter");
+                    ui.add(egui::TextEdit::singleline(&mut c.boot.cmdline).desired_width(320.0));
+                    ui.end_row();
+                    ui.label("ISO-Image (QEMU)");
+                    opt_path_edit(ui, &mut c.boot.iso, editable);
+                    ui.end_row();
+                    ui.label("Bootreihenfolge");
+                    combo!(ui, "set-order", c.boot.order, BootOrder);
+                    ui.end_row();
+                });
+
+                ui.add_space(8.0);
+                ui.heading("Festplatten");
+                let mut remove = None;
+                egui::Grid::new("set-disks").num_columns(4).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
+                    for (i, d) in c.disks.iter_mut().enumerate() {
+                        ui.label(d.file.display().to_string());
+                        ui.label(d.format.id());
+                        combo!(ui, format!("set-disk-if-{i}"), d.interface, DiskInterface);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut d.readonly, "schreibgeschützt");
+                            if ui.button("Abhängen").on_hover_text("Datei bleibt erhalten").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+                if let Some(i) = remove {
+                    c.disks.remove(i);
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Neue Disk:");
+                    ui.add(egui::DragValue::new(&mut self.new_disk_gib).range(1..=65_536).suffix(" GiB"));
+                    combo!(ui, "set-newdisk-fmt", self.new_disk_format, DiskFormat);
+                    if ui.button("Erstellen und anhängen").clicked() {
+                        action = Some(SettingsAction::AddDisk {
+                            size_gib: self.new_disk_gib,
+                            format: self.new_disk_format,
+                        });
+                    }
+                    if ui.button("Vorhandenes Image …").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Disk-Images", &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi"])
+                            .pick_file()
+                        {
+                            let format = DiskFormat::from_path(&p).unwrap_or(DiskFormat::Raw);
+                            let interface = c.default_disk_interface();
+                            c.disks.push(vc_core::Disk { file: p, format, interface, readonly: false });
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.heading("Netzwerk (QEMU)");
+                egui::Grid::new("set-net").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    ui.label("Modus");
+                    combo!(ui, "set-netmode", c.network.mode, NetworkMode);
+                    ui.end_row();
+                    ui.label("Netzwerkkarte");
+                    combo!(ui, "set-nic", c.network.model, NicModel);
+                    ui.end_row();
+                    ui.label("Portweiterleitungen");
+                    ui.vertical(|ui| {
+                        let mut remove = None;
+                        for (i, f) in c.network.forwards.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                combo!(ui, format!("set-fwd-proto-{i}"), f.protocol, Protocol);
+                                ui.label("Host");
+                                ui.add(egui::DragValue::new(&mut f.host_port).range(1..=65535));
+                                ui.label("→ Gast");
+                                ui.add(egui::DragValue::new(&mut f.guest_port).range(1..=65535));
+                                if ui.button("✖").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = remove {
+                            c.network.forwards.remove(i);
+                        }
+                        if ui.button("+ Weiterleitung").clicked() {
+                            c.network.forwards.push(PortForward { protocol: Protocol::Tcp, host_port: 2222, guest_port: 22 });
+                        }
+                    });
+                    ui.end_row();
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let dirty = *c != self.original;
+                if ui.add_enabled(editable && dirty, egui::Button::new(RichText::new("Speichern").strong())).clicked() {
+                    action = Some(SettingsAction::Save(c.clone()));
+                }
+                if ui.add_enabled(dirty, egui::Button::new("Verwerfen")).clicked() {
+                    *c = self.original.clone();
+                }
+            });
+        });
+        action
+    }
+
+    pub fn saved(&mut self, cfg: VmConfig) {
+        self.cfg = cfg.clone();
+        self.original = cfg;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.cfg != self.original
+    }
+}

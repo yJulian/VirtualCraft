@@ -1,0 +1,406 @@
+//! The VM configuration model, stored as `vm.toml` inside a bundle.
+
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Highest `vm.toml` format version this build understands.
+pub const CONFIG_FORMAT_VERSION: u32 = 1;
+
+fn default_format_version() -> u32 {
+    CONFIG_FORMAT_VERSION
+}
+
+/// Declares a simple enum with a stable serialized name and a German UI label.
+macro_rules! labeled_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident { $( $variant:ident => ($ser:literal, $label:literal) ),+ $(,)? }
+        default = $default:ident
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $( #[serde(rename = $ser)] $variant ),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            /// Stable identifier used in config files and on the command line.
+            pub fn id(self) -> &'static str {
+                match self { $($name::$variant => $ser),+ }
+            }
+
+            /// Human readable label for the GUI.
+            pub fn label(self) -> &'static str {
+                match self { $($name::$variant => $label),+ }
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self { $name::$default }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.label())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = String;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                let s = s.trim().to_ascii_lowercase();
+                $name::ALL
+                    .iter()
+                    .copied()
+                    .find(|v| v.id() == s)
+                    .ok_or_else(|| format!(
+                        "ungültiger Wert '{s}', erlaubt: {}",
+                        $name::ALL.iter().map(|v| v.id()).collect::<Vec<_>>().join(", ")
+                    ))
+            }
+        }
+    };
+}
+
+labeled_enum! {
+    /// Guest operating system family. Drives sensible hardware defaults.
+    pub enum OsType {
+        Linux => ("linux", "Linux"),
+        Windows => ("windows", "Windows"),
+        Bsd => ("bsd", "BSD"),
+        Other => ("other", "Andere"),
+    }
+    default = Linux
+}
+
+labeled_enum! {
+    pub enum Firmware {
+        Bios => ("bios", "BIOS (SeaBIOS)"),
+        Uefi => ("uefi", "UEFI (OVMF/EDK2)"),
+    }
+    default = Bios
+}
+
+labeled_enum! {
+    /// Whether the VM has a graphical display or only a serial console.
+    pub enum DisplayMode {
+        Graphical => ("graphical", "Grafisch"),
+        Headless => ("headless", "Nur Konsole (CLI)"),
+    }
+    default = Graphical
+}
+
+labeled_enum! {
+    pub enum VideoAdapter {
+        Std => ("std", "Standard VGA"),
+        Virtio => ("virtio", "VirtIO GPU"),
+        Vmware => ("vmware", "VMware SVGA"),
+        Cirrus => ("cirrus", "Cirrus Logic"),
+    }
+    default = Std
+}
+
+labeled_enum! {
+    pub enum DiskFormat {
+        Vhdx => ("vhdx", "VHDX (Hyper-V)"),
+        Qcow2 => ("qcow2", "QCOW2"),
+        Raw => ("raw", "RAW"),
+        Vmdk => ("vmdk", "VMDK (VMware)"),
+        Vdi => ("vdi", "VDI (VirtualBox)"),
+        Vhd => ("vhd", "VHD (Legacy)"),
+    }
+    default = Vhdx
+}
+
+impl DiskFormat {
+    /// File extension used for new disk images.
+    pub fn extension(self) -> &'static str {
+        match self {
+            DiskFormat::Raw => "img",
+            other => other.id(),
+        }
+    }
+
+    /// Guesses the format from a file extension.
+    pub fn from_path(path: &std::path::Path) -> Option<DiskFormat> {
+        let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+        Some(match ext.as_str() {
+            "vhdx" => DiskFormat::Vhdx,
+            "qcow2" | "qcow" => DiskFormat::Qcow2,
+            "img" | "raw" | "bin" => DiskFormat::Raw,
+            "vmdk" => DiskFormat::Vmdk,
+            "vdi" => DiskFormat::Vdi,
+            "vhd" => DiskFormat::Vhd,
+            _ => return None,
+        })
+    }
+}
+
+labeled_enum! {
+    pub enum DiskInterface {
+        Virtio => ("virtio", "VirtIO (schnell, Treiber nötig)"),
+        Sata => ("sata", "SATA/AHCI (kompatibel)"),
+        Nvme => ("nvme", "NVMe"),
+    }
+    default = Virtio
+}
+
+labeled_enum! {
+    pub enum BootOrder {
+        DiskFirst => ("disk-first", "Festplatte zuerst"),
+        CdromFirst => ("cdrom-first", "CD/DVD zuerst"),
+    }
+    default = DiskFirst
+}
+
+labeled_enum! {
+    pub enum NetworkMode {
+        User => ("user", "NAT (User-Mode)"),
+        None => ("none", "Kein Netzwerk"),
+    }
+    default = User
+}
+
+labeled_enum! {
+    pub enum NicModel {
+        VirtioNet => ("virtio-net", "VirtIO Net"),
+        E1000 => ("e1000", "Intel E1000"),
+        E1000e => ("e1000e", "Intel E1000e"),
+        Rtl8139 => ("rtl8139", "Realtek RTL8139"),
+    }
+    default = VirtioNet
+}
+
+labeled_enum! {
+    pub enum Protocol {
+        Tcp => ("tcp", "TCP"),
+        Udp => ("udp", "UDP"),
+    }
+    default = Tcp
+}
+
+labeled_enum! {
+    /// Which hypervisor backend runs the VM.
+    pub enum BackendKind {
+        Auto => ("auto", "Automatisch"),
+        Native => ("native", "Nativ (WHPX, ohne QEMU)"),
+        Qemu => ("qemu", "QEMU"),
+    }
+    default = Auto
+}
+
+labeled_enum! {
+    /// Hardware acceleration used by the QEMU backend.
+    pub enum Accelerator {
+        Auto => ("auto", "Automatisch"),
+        Whpx => ("whpx", "Windows Hypervisor Platform (WHPX)"),
+        Kvm => ("kvm", "Linux KVM"),
+        Hvf => ("hvf", "macOS Hypervisor.framework"),
+        Tcg => ("tcg", "Emulation (TCG, langsam)"),
+    }
+    default = Auto
+}
+
+/// Complete description of a virtual machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VmConfig {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub os: OsType,
+    #[serde(default = "Utc::now")]
+    pub created: DateTime<Utc>,
+    #[serde(default)]
+    pub hardware: Hardware,
+    #[serde(default)]
+    pub display: Display,
+    #[serde(default)]
+    pub boot: Boot,
+    #[serde(default)]
+    pub network: Network,
+    #[serde(default)]
+    pub backend: BackendSettings,
+    #[serde(default, rename = "disk")]
+    pub disks: Vec<Disk>,
+}
+
+impl VmConfig {
+    /// Creates a configuration with defaults appropriate for the guest OS.
+    pub fn new(name: impl Into<String>, os: OsType) -> Self {
+        let mut cfg = VmConfig {
+            format_version: CONFIG_FORMAT_VERSION,
+            id: Uuid::new_v4(),
+            name: name.into(),
+            description: String::new(),
+            os,
+            created: Utc::now(),
+            hardware: Hardware::default(),
+            display: Display::default(),
+            boot: Boot::default(),
+            network: Network::default(),
+            backend: BackendSettings::default(),
+            disks: Vec::new(),
+        };
+        if os == OsType::Windows {
+            cfg.hardware.memory_mib = 4096;
+            cfg.hardware.firmware = Firmware::Uefi;
+            cfg.network.model = NicModel::E1000e;
+        }
+        cfg
+    }
+
+    /// Default disk interface for new disks of this guest (Windows has no
+    /// VirtIO drivers out of the box).
+    pub fn default_disk_interface(&self) -> DiskInterface {
+        match self.os {
+            OsType::Windows => DiskInterface::Sata,
+            _ => DiskInterface::Virtio,
+        }
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.display.mode == DisplayMode::Headless
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Hardware {
+    pub cpus: u32,
+    pub memory_mib: u64,
+    #[serde(default)]
+    pub firmware: Firmware,
+    /// Machine type passed to the backend (e.g. `q35`).
+    #[serde(default = "default_machine")]
+    pub machine: String,
+    /// CPU model override; `None` lets the backend pick the best model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_model: Option<String>,
+}
+
+fn default_machine() -> String {
+    "q35".to_string()
+}
+
+impl Default for Hardware {
+    fn default() -> Self {
+        Hardware {
+            cpus: 2,
+            memory_mib: 2048,
+            firmware: Firmware::default(),
+            machine: default_machine(),
+            cpu_model: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Display {
+    #[serde(default)]
+    pub mode: DisplayMode,
+    #[serde(default)]
+    pub adapter: VideoAdapter,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Boot {
+    #[serde(default)]
+    pub order: BootOrder,
+    /// Installation medium / ISO image attached as CD-ROM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso: Option<PathBuf>,
+    /// Linux kernel for direct boot (required by the native backend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initrd: Option<PathBuf>,
+    /// Kernel command line (e.g. `root=/dev/vda rw`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cmdline: String,
+}
+
+impl Boot {
+    pub fn is_direct_kernel(&self) -> bool {
+        self.kernel.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Network {
+    #[serde(default)]
+    pub mode: NetworkMode,
+    #[serde(default)]
+    pub model: NicModel,
+    #[serde(default, rename = "forward")]
+    pub forwards: Vec<PortForward>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortForward {
+    #[serde(default)]
+    pub protocol: Protocol,
+    pub host_port: u16,
+    pub guest_port: u16,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BackendSettings {
+    #[serde(default)]
+    pub kind: BackendKind,
+    /// Accelerator for the QEMU backend (the native backend always uses WHPX).
+    #[serde(default)]
+    pub accelerator: Accelerator,
+    /// Additional raw arguments passed to the backend (expert option).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Disk {
+    /// Path of the image, relative to the bundle root (portable) or absolute.
+    pub file: PathBuf,
+    #[serde(default)]
+    pub format: DiskFormat,
+    #[serde(default)]
+    pub interface: DiskInterface,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_toml() {
+        let mut cfg = VmConfig::new("Test", OsType::Windows);
+        cfg.disks.push(Disk {
+            file: "disks/disk0.vhdx".into(),
+            format: DiskFormat::Vhdx,
+            interface: DiskInterface::Sata,
+            readonly: false,
+        });
+        cfg.network.forwards.push(PortForward {
+            protocol: Protocol::Tcp,
+            host_port: 3389,
+            guest_port: 3389,
+        });
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: VmConfig = toml::from_str(&text).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn parses_enum_ids() {
+        assert_eq!("WHPX".parse::<Accelerator>().unwrap(), Accelerator::Whpx);
+        assert!("foo".parse::<DiskFormat>().is_err());
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "vc-disk"
+description = "Disk image formats for VirtualCraft (VHDX, RAW) in pure Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+uuid.workspace = true

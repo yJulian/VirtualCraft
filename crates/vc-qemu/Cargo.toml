@@ -1,0 +1,11 @@
+[package]
+name = "vc-qemu"
+description = "Optional QEMU backend for VirtualCraft (WHPX/KVM/HVF acceleration)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+vc-core.workspace = true
+vc-whpx.workspace = true

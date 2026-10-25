@@ -1,0 +1,125 @@
+//! Native VirtualCraft hypervisor on the Windows Hypervisor Platform.
+//!
+//! This crate is a small virtual machine monitor (VMM) that talks to
+//! `WinHvPlatform.dll` directly – no QEMU involved. It boots Linux guests
+//! via the Linux boot protocol and provides a minimal PC device model
+//! (16550 UART, IOAPIC, virtio-mmio block device, linear framebuffer).
+
+pub mod backend;
+#[cfg(windows)]
+mod keymap;
+#[cfg(windows)]
+mod png;
+#[cfg(windows)]
+pub mod vmm;
+
+pub use backend::NativeBackend;
+
+/// Disk formats the native VMM can attach.
+pub fn native_disk_format(format: vc_core::DiskFormat) -> Option<vc_disk::NativeFormat> {
+    match format {
+        vc_core::DiskFormat::Vhdx => Some(vc_disk::NativeFormat::Vhdx),
+        vc_core::DiskFormat::Raw => Some(vc_disk::NativeFormat::Raw),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+mod acpi;
+#[cfg(windows)]
+pub mod boot;
+#[cfg(windows)]
+pub mod bus;
+#[cfg(windows)]
+pub mod devices;
+#[cfg(windows)]
+pub mod memory;
+#[cfg(windows)]
+mod mptable;
+#[cfg(windows)]
+pub mod partition;
+#[cfg(windows)]
+pub mod sys;
+#[cfg(windows)]
+pub mod vm;
+
+/// Result of probing the host for WHPX support.
+#[derive(Debug, Clone)]
+pub struct WhpxProbe {
+    pub available: bool,
+    pub detail: String,
+    pub processor_vendor: Option<&'static str>,
+    pub tsc_frequency_hz: Option<u64>,
+    pub apic_frequency_hz: Option<u64>,
+}
+
+/// Checks whether the Windows Hypervisor Platform is installed and usable.
+pub fn probe() -> WhpxProbe {
+    #[cfg(windows)]
+    {
+        probe_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        WhpxProbe {
+            available: false,
+            detail: "WHPX gibt es nur unter Windows".into(),
+            processor_vendor: None,
+            tsc_frequency_hz: None,
+            apic_frequency_hz: None,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn capability<T: Default>(api: &sys::Api, code: u32) -> Option<T> {
+    let mut value = T::default();
+    let mut written = 0u32;
+    // SAFETY: buffer has size_of::<T>() bytes.
+    let hr = unsafe {
+        (api.get_capability)(
+            code,
+            &mut value as *mut T as *mut std::ffi::c_void,
+            std::mem::size_of::<T>() as u32,
+            &mut written,
+        )
+    };
+    (hr >= 0).then_some(value)
+}
+
+#[cfg(windows)]
+fn probe_windows() -> WhpxProbe {
+    let api = match sys::api() {
+        Ok(api) => api,
+        Err(e) => {
+            return WhpxProbe {
+                available: false,
+                detail: e,
+                processor_vendor: None,
+                tsc_frequency_hz: None,
+                apic_frequency_hz: None,
+            }
+        }
+    };
+    let present = capability::<i32>(api, sys::capability::HYPERVISOR_PRESENT).unwrap_or(0) != 0;
+    let vendor = capability::<u32>(api, sys::capability::PROCESSOR_VENDOR).map(|v| match v {
+        0 => "AMD",
+        1 => "Intel",
+        2 => "Hygon",
+        _ => "unbekannt",
+    });
+    let tsc = capability::<u64>(api, sys::capability::PROCESSOR_CLOCK_FREQUENCY).filter(|&f| f > 0);
+    let apic = capability::<u64>(api, sys::capability::INTERRUPT_CLOCK_FREQUENCY).filter(|&f| f > 0);
+    WhpxProbe {
+        available: present,
+        detail: if present {
+            format!("Windows Hypervisor Platform aktiv ({})", vendor.unwrap_or("?"))
+        } else {
+            "WinHvPlatform.dll vorhanden, aber kein Hypervisor aktiv (Virtualisierung im BIOS/UEFI aktivieren?)"
+                .into()
+        },
+        processor_vendor: vendor,
+        tsc_frequency_hz: tsc,
+        apic_frequency_hz: apic,
+    }
+}

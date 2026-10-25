@@ -1,0 +1,402 @@
+//! Launching and controlling VM processes (shared by all backends).
+//!
+//! A running VM is described by `<bundle>/.runtime/runtime.json`. Any
+//! VirtualCraft process (GUI or CLI) can use it to query and control the VM.
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::backend::{DisplaySession, Frame, InputEvent, RuntimeSummary, VmState};
+use crate::bundle::VmBundle;
+use crate::config::BackendKind;
+use crate::process;
+use crate::qmp::Qmp;
+
+pub const RUNTIME_FILE: &str = "runtime.json";
+pub const SERIAL_LOG: &str = "serial.log";
+pub const PROCESS_LOG: &str = "process.log";
+
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(400);
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeInfo {
+    pub backend: BackendKind,
+    pub pid: u32,
+    pub qmp_port: u16,
+    pub session_port: u16,
+    pub serial_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vnc_port: Option<u16>,
+    pub accelerator: String,
+    pub started: DateTime<Utc>,
+}
+
+/// TCP ports for a VM process (all bound to 127.0.0.1).
+#[derive(Debug, Clone, Copy)]
+pub struct Ports {
+    pub qmp: u16,
+    pub session: u16,
+    pub serial: u16,
+    pub vnc: Option<u16>,
+}
+
+fn free_port() -> Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+impl Ports {
+    pub fn allocate(with_vnc: bool) -> Result<Self> {
+        let vnc = if with_vnc {
+            Some(
+                (5900..6100)
+                    .find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok())
+                    .context("kein freier VNC-Port")?,
+            )
+        } else {
+            None
+        };
+        Ok(Ports {
+            qmp: free_port()?,
+            session: free_port()?,
+            serial: free_port()?,
+            vnc,
+        })
+    }
+}
+
+pub fn serial_log_path(vm: &VmBundle) -> PathBuf {
+    vm.runtime_dir().join(SERIAL_LOG)
+}
+
+pub fn process_log_path(vm: &VmBundle) -> PathBuf {
+    vm.runtime_dir().join(PROCESS_LOG)
+}
+
+fn runtime_file(vm: &VmBundle) -> PathBuf {
+    vm.runtime_dir().join(RUNTIME_FILE)
+}
+
+pub fn load(vm: &VmBundle) -> Option<RuntimeInfo> {
+    let text = fs::read_to_string(runtime_file(vm)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn cleanup(vm: &VmBundle) {
+    let _ = fs::remove_file(runtime_file(vm));
+}
+
+/// Returns the last `max` bytes of a text file.
+pub fn tail(path: &Path, max: u64) -> String {
+    let Ok(mut f) = File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(max)));
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// What a backend wants to execute.
+pub struct Launch {
+    pub backend: BackendKind,
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub ports: Ports,
+    pub accelerator: String,
+}
+
+/// Spawns the VM process detached from the caller and waits for its monitor.
+pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
+    if state(vm).is_active() {
+        bail!("„{}“ läuft bereits", vm.config.name);
+    }
+    fs::create_dir_all(vm.runtime_dir())?;
+    let log_path = process_log_path(vm);
+    let log = File::create(&log_path)?;
+    let mut cmd = Command::new(&launch.program);
+    cmd.args(&launch.args)
+        .current_dir(&vm.root)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    process::detach(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("{} starten", launch.program.display()))?;
+
+    let info = RuntimeInfo {
+        backend: launch.backend,
+        pid: child.id(),
+        qmp_port: launch.ports.qmp,
+        session_port: launch.ports.session,
+        serial_port: launch.ports.serial,
+        vnc_port: launch.ports.vnc,
+        accelerator: launch.accelerator,
+        started: Utc::now(),
+    };
+    fs::write(runtime_file(vm), serde_json::to_string_pretty(&info)?)?;
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            cleanup(vm);
+            bail!(
+                "VM-Prozess beendet ({status}):\n{}",
+                tail(&log_path, 4096).trim()
+            );
+        }
+        if Qmp::connect(info.qmp_port, Duration::from_millis(200)).is_ok() {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            cleanup(vm);
+            bail!("VM-Prozess antwortet nicht:\n{}", tail(&log_path, 4096).trim());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn state(vm: &VmBundle) -> VmState {
+    let Some(info) = load(vm) else { return VmState::Stopped };
+    match Qmp::connect(info.qmp_port, CONTROL_TIMEOUT)
+        .and_then(|mut q| q.execute("query-status", None))
+    {
+        Ok(status) => match status.get("status").and_then(|s| s.as_str()).unwrap_or("") {
+            "running" => VmState::Running,
+            "paused" | "suspended" => VmState::Paused,
+            "prelaunch" | "inmigrate" => VmState::Starting,
+            "shutdown" => VmState::Stopped,
+            other => VmState::Error(other.to_string()),
+        },
+        Err(_) if process::process_alive(info.pid) => {
+            if Utc::now() - info.started < chrono::Duration::seconds(20) {
+                VmState::Starting
+            } else {
+                VmState::Unknown("Monitor antwortet nicht".into())
+            }
+        }
+        Err(_) => {
+            cleanup(vm);
+            VmState::Stopped
+        }
+    }
+}
+
+pub fn summary(vm: &VmBundle) -> Option<RuntimeSummary> {
+    let info = load(vm)?;
+    Some(RuntimeSummary {
+        backend: info.backend,
+        pid: info.pid,
+        accelerator: info.accelerator,
+        started: info.started,
+        serial: format!("127.0.0.1:{}", info.serial_port),
+        vnc: info.vnc_port.map(|p| format!("127.0.0.1:{p}")),
+    })
+}
+
+fn control(vm: &VmBundle) -> Result<Qmp> {
+    let info = load(vm).with_context(|| format!("„{}“ läuft nicht", vm.config.name))?;
+    Qmp::connect(info.qmp_port, CONTROL_TIMEOUT)
+}
+
+/// Asks the guest to shut down (ACPI power button / Ctrl+Alt+Del).
+pub fn shutdown(vm: &VmBundle) -> Result<()> {
+    control(vm)?.execute("system_powerdown", None).map(drop)
+}
+
+/// Hard power off.
+pub fn power_off(vm: &VmBundle) -> Result<()> {
+    let Some(info) = load(vm) else { return Ok(()) };
+    if let Ok(mut q) = Qmp::connect(info.qmp_port, CONTROL_TIMEOUT) {
+        let _ = q.execute("quit", None);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process::process_alive(info.pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if process::process_alive(info.pid) {
+        process::kill_process(info.pid);
+    }
+    cleanup(vm);
+    Ok(())
+}
+
+pub fn pause(vm: &VmBundle) -> Result<()> {
+    control(vm)?.execute("stop", None).map(drop)
+}
+
+pub fn resume(vm: &VmBundle) -> Result<()> {
+    control(vm)?.execute("cont", None).map(drop)
+}
+
+pub fn reset(vm: &VmBundle) -> Result<()> {
+    control(vm)?.execute("system_reset", None).map(drop)
+}
+
+/// Saves a screenshot (`.png` or `.ppm`).
+pub fn screenshot(vm: &VmBundle, path: &Path) -> Result<()> {
+    let abs = std::path::absolute(path)?;
+    let png = abs
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    let mut args = json!({ "filename": abs.to_string_lossy() });
+    if png {
+        args["format"] = json!("png");
+    }
+    let mut q = control(vm)?;
+    q.set_timeout(Duration::from_secs(10))?;
+    q.execute("screendump", Some(args)).map(drop)
+}
+
+/// Connects to the guest's serial console.
+pub fn open_console(vm: &VmBundle) -> Result<TcpStream> {
+    let info = load(vm).with_context(|| format!("„{}“ läuft nicht", vm.config.name))?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.serial_port));
+    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .context("serielle Konsole nicht erreichbar")?;
+    s.set_nodelay(true)?;
+    Ok(s)
+}
+
+/// Opens the long-lived display/input session of a running VM.
+pub fn open_display(vm: &VmBundle) -> Result<Box<dyn DisplaySession>> {
+    let info = load(vm).with_context(|| format!("„{}“ läuft nicht", vm.config.name))?;
+    let mut qmp = Qmp::connect(info.session_port, Duration::from_secs(2))
+        .context("Anzeige-Sitzung nicht verfügbar (bereits von einem anderen Fenster belegt?)")?;
+    qmp.set_timeout(Duration::from_secs(5))?;
+    let dump = vm
+        .runtime_dir()
+        .join(format!("screen-{}.ppm", std::process::id()));
+    Ok(Box::new(QmpDisplay { qmp, dump }))
+}
+
+struct QmpDisplay {
+    qmp: Qmp,
+    dump: PathBuf,
+}
+
+impl DisplaySession for QmpDisplay {
+    fn frame(&mut self) -> Result<Frame> {
+        self.qmp.execute(
+            "screendump",
+            Some(json!({ "filename": self.dump.to_string_lossy() })),
+        )?;
+        let data = fs::read(&self.dump)?;
+        let _ = fs::remove_file(&self.dump);
+        parse_ppm(&data)
+    }
+
+    fn send_input(&mut self, events: &[InputEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut list = Vec::new();
+        for e in events {
+            match e {
+                InputEvent::Key { qcode, down } => list.push(json!({
+                    "type": "key",
+                    "data": { "down": down, "key": { "type": "qcode", "data": qcode } }
+                })),
+                InputEvent::MouseMove { x, y } => {
+                    for (axis, v) in [("x", x), ("y", y)] {
+                        let value = (v.clamp(0.0, 1.0) * 32767.0).round() as i64;
+                        list.push(json!({ "type": "abs", "data": { "axis": axis, "value": value } }));
+                    }
+                }
+                InputEvent::MouseButton { button, down } => list.push(json!({
+                    "type": "btn",
+                    "data": { "down": down, "button": button.qmp_name() }
+                })),
+            }
+        }
+        self.qmp
+            .execute("input-send-event", Some(json!({ "events": list })))
+            .map(drop)
+    }
+}
+
+impl Drop for QmpDisplay {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.dump);
+    }
+}
+
+/// Parses a binary PPM (P6, maxval 255) into RGBA.
+pub fn parse_ppm(data: &[u8]) -> Result<Frame> {
+    let mut pos = 0;
+    let mut token = || -> Result<String> {
+        loop {
+            while pos < data.len() && data[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < data.len() && data[pos] == b'#' {
+                while pos < data.len() && data[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let start = pos;
+        while pos < data.len() && !data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start == pos {
+            bail!("PPM unvollständig");
+        }
+        Ok(String::from_utf8_lossy(&data[start..pos]).into_owned())
+    };
+    if token()? != "P6" {
+        bail!("kein P6-PPM");
+    }
+    let width: u32 = token()?.parse()?;
+    let height: u32 = token()?.parse()?;
+    let maxval: u32 = token()?.parse()?;
+    if maxval != 255 {
+        bail!("PPM mit maxval {maxval} nicht unterstützt");
+    }
+    let pixels = &data[pos + 1..];
+    let n = (width * height) as usize;
+    if pixels.len() < n * 3 {
+        bail!("PPM-Daten zu kurz");
+    }
+    let mut rgba = Vec::with_capacity(n * 4);
+    for px in pixels[..n * 3].chunks_exact(3) {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
+    }
+    Ok(Frame { width, height, rgba })
+}
+
+/// Writes RGBA pixels as binary PPM.
+pub fn encode_ppm(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    out.reserve((width * height * 3) as usize);
+    for px in rgba.chunks_exact(4) {
+        out.extend_from_slice(&px[..3]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ppm_roundtrip() {
+        let rgba = vec![1, 2, 3, 255, 4, 5, 6, 255];
+        let f = parse_ppm(&encode_ppm(2, 1, &rgba)).unwrap();
+        assert_eq!((f.width, f.height), (2, 1));
+        assert_eq!(f.rgba, rgba);
+    }
+}
