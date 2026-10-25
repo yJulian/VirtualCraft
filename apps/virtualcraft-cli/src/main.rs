@@ -153,9 +153,31 @@ struct CreateArgs {
     headless: bool,
     #[arg(long, default_value = "auto")]
     backend: BackendKind,
+    /// Kein Netzwerk (Standard: NAT mit DHCP, Gast 10.0.2.15)
+    #[arg(long)]
+    no_network: bool,
+    /// Portweiterleitung Host→Gast, z.B. 2222:22 oder udp:5353:53 (mehrfach möglich)
+    #[arg(long)]
+    forward: Vec<String>,
     /// Zielverzeichnis (Standard: VM-Verzeichnis der Bibliothek)
     #[arg(long)]
     dir: Option<PathBuf>,
+}
+
+/// Parses `[tcp:|udp:]HOST:GUEST`.
+fn parse_forward(s: &str) -> Result<vc_core::PortForward> {
+    let (protocol, rest) = match s.split_once(':') {
+        Some((p, rest)) if p.eq_ignore_ascii_case("tcp") || p.eq_ignore_ascii_case("udp") => {
+            (p.parse().map_err(anyhow::Error::msg)?, rest)
+        }
+        _ => (vc_core::Protocol::Tcp, s),
+    };
+    let (host, guest) = rest.split_once(':').with_context(|| format!("ungültige Weiterleitung „{s}“ (HOST:GAST)"))?;
+    Ok(vc_core::PortForward {
+        protocol,
+        host_port: host.parse().with_context(|| format!("ungültiger Port „{host}“"))?,
+        guest_port: guest.parse().with_context(|| format!("ungültiger Port „{guest}“"))?,
+    })
 }
 
 #[derive(Args)]
@@ -347,10 +369,16 @@ fn run(cli: Cli) -> Result<()> {
                 cfg.display.mode = DisplayMode::Headless;
             }
             cfg.backend.kind = a.backend;
-            if a.kernel.is_some() && a.backend != BackendKind::Qemu {
+            if a.no_network {
                 cfg.network.mode = NetworkMode::None;
             }
+            for f in &a.forward {
+                cfg.network.forwards.push(parse_forward(f)?);
+            }
             cfg.boot.iso = a.iso.as_deref().map(absolute).transpose()?;
+            if cfg.boot.iso.is_some() {
+                cfg.boot.order = vc_core::BootOrder::CdromFirst;
+            }
             cfg.boot.cmdline = a.cmdline.clone().unwrap_or_default();
             let dir = a.dir.clone().unwrap_or_else(|| lib.vm_dir());
             let mut bundle = VmBundle::create(&dir, cfg)?;

@@ -89,7 +89,7 @@ impl CreateDialog {
                 cmdline: "root=/dev/vda rw".into(),
                 copy_boot: true,
                 iso: String::new(),
-                firmware: Firmware::Bios,
+                firmware: Firmware::Uefi,
                 network: NetworkMode::User,
                 location: vm_dir.display().to_string(),
             },
@@ -131,7 +131,7 @@ impl CreateDialog {
                     ui.label("Start");
                     ui.vertical(|ui| {
                         ui.radio_value(&mut r.mode, BootMode::Kernel, "Linux-Kernel direkt starten – nativ auf WHPX, ohne QEMU");
-                        ui.radio_value(&mut r.mode, BootMode::Firmware, "BIOS/UEFI: von ISO installieren oder vorhandene Disk (QEMU)");
+                        ui.radio_value(&mut r.mode, BootMode::Firmware, "UEFI/BIOS: von ISO installieren oder vorhandene Disk booten");
                     });
                     ui.end_row();
 
@@ -182,14 +182,15 @@ impl CreateDialog {
                             }
                         });
                         ui.end_row();
-                        ui.label("Netzwerk");
-                        egui::ComboBox::from_id_salt("create-net").selected_text(r.network.label()).show_ui(ui, |ui| {
-                            for n in NetworkMode::ALL {
-                                ui.selectable_value(&mut r.network, *n, n.label());
-                            }
-                        });
-                        ui.end_row();
                     }
+
+                    ui.label("Netzwerk");
+                    egui::ComboBox::from_id_salt("create-net").selected_text(r.network.label()).show_ui(ui, |ui| {
+                        for n in NetworkMode::ALL {
+                            ui.selectable_value(&mut r.network, *n, n.label());
+                        }
+                    });
+                    ui.end_row();
 
                     ui.label("Festplatte");
                     ui.vertical(|ui| {
@@ -232,8 +233,8 @@ impl CreateDialog {
 
                 ui.add_space(6.0);
                 let hint = match r.mode {
-                    BootMode::Kernel => "Läuft direkt auf der Windows Hypervisor Platform. Disks: VHDX/RAW als /dev/vda…, Konsole: ttyS0. Netzwerk ist im nativen Modus noch nicht verfügbar.",
-                    BootMode::Firmware => "Benötigt das optionale QEMU-Backend (WHPX-beschleunigt). Damit lassen sich Installations-ISOs und Windows-Gäste starten.",
+                    BootMode::Kernel => "Läuft nativ auf der Windows Hypervisor Platform. Disks (VHDX/RAW) erscheinen als /dev/vda…, Konsole auf ttyS0, Netzwerk per NAT (DHCP, Gast 10.0.2.15).",
+                    BootMode::Firmware => "Mit UEFI läuft die VM nativ (OVMF-Firmware, ISO als virtio-Laufwerk, NAT-Netzwerk) – ideal für Linux-Installations-ISOs. BIOS-Boot und Windows-Setup (braucht SATA/NVMe) übernimmt das optionale QEMU-Backend.",
                 };
                 ui.label(RichText::new(hint).weak());
                 if let Some(e) = &self.error {
@@ -276,18 +277,15 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
     cfg.hardware.cpus = req.cpus;
     cfg.hardware.memory_mib = req.memory_mib;
     cfg.display.mode = if req.headless { DisplayMode::Headless } else { DisplayMode::Graphical };
-    cfg.backend.kind = match (req.mode, req.backend) {
-        (BootMode::Firmware, BackendKind::Auto) => BackendKind::Qemu,
-        (_, b) => b,
-    };
+    // "Auto" picks the native backend whenever it can run the VM.
+    cfg.backend.kind = req.backend;
+    cfg.network.mode = req.network;
     match req.mode {
         BootMode::Kernel => {
-            cfg.network.mode = NetworkMode::None;
             cfg.boot.cmdline = req.cmdline.trim().to_string();
         }
         BootMode::Firmware => {
             cfg.hardware.firmware = req.firmware;
-            cfg.network.mode = req.network;
             cfg.boot.iso = opt_path(&req.iso).map(|p| std::path::absolute(p)).transpose()?;
             if cfg.boot.iso.is_some() {
                 cfg.boot.order = vc_core::BootOrder::CdromFirst;

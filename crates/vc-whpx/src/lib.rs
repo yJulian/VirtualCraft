@@ -10,7 +10,7 @@ pub mod firmware;
 #[cfg(windows)]
 mod keymap;
 #[cfg(windows)]
-mod png;
+pub mod png;
 #[cfg(windows)]
 pub mod vmm;
 

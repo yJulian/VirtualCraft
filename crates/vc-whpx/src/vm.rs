@@ -329,7 +329,14 @@ impl Vm {
                 fw.add_file("bootorder", boot_order.into_bytes());
                 acpi_tables.add_to_fw_cfg(&mut fw);
                 bus.add_pio(FW_CFG_PORT, 2, Arc::new(Mutex::new(fw)));
-                // vCPU 0 starts at the reset vector (0xFFFFFFF0) in the flash.
+                // Architectural reset state: CS = F000 with base FFFF0000, so
+                // execution starts at 0xFFFFFFF0 inside the flash (WHPX uses
+                // the legacy 0xF0000 alias base by default).
+                partition.set_registers(
+                    0,
+                    &[reg::CS, reg::RIP],
+                    &[RegisterValue::segment(0xFFFF_0000, 0xFFFF, 0xF000, 0x9B), RegisterValue::u64(0xFFF0)],
+                )?;
             }
         }
 
@@ -587,8 +594,14 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
 
     // Application processors start in "wait for SIPI"; the hypervisor's
     // local APIC emulation handles INIT/SIPI from the boot CPU.
+    let trace = trace_limit();
+    let mut traced = 0u64;
     while shared.wait_runnable() {
         partition.run(vp, &mut exit)?;
+        if traced < trace {
+            traced += 1;
+            trace_exit(vp, &exit);
+        }
         match exit.exit_reason {
             exit_reason::X64_IO_PORT_ACCESS => {
                 let io = *exit.io_port();
@@ -639,6 +652,34 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Number of VM exits to log to stderr (`VC_TRACE=<n>`, debugging aid).
+fn trace_limit() -> u64 {
+    std::env::var("VC_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn trace_exit(vp: u32, exit: &RunVpExitContext) {
+    let rip = exit.vp_context.rip;
+    let cs = exit.vp_context.cs.base;
+    match exit.exit_reason {
+        exit_reason::X64_IO_PORT_ACCESS => {
+            let io = exit.io_port();
+            let write = io.access_info & 1 != 0;
+            eprintln!(
+                "[trace] vp{vp} io {} {:#06x} size {} rax {:#x} rip {cs:#x}:{rip:#x}",
+                if write { "out" } else { "in " },
+                io.port_number,
+                (io.access_info >> 1) & 7,
+                io.rax
+            );
+        }
+        exit_reason::MEMORY_ACCESS => {
+            let m = exit.memory_access();
+            eprintln!("[trace] vp{vp} mmio {:#x} type {} rip {cs:#x}:{rip:#x}", m.gpa, m.access_info & 3);
+        }
+        other => eprintln!("[trace] vp{vp} exit {other:#x} rip {cs:#x}:{rip:#x}"),
+    }
 }
 
 fn advance_rip(shared: &Shared, vp: u32, exit: &RunVpExitContext) -> Result<()> {

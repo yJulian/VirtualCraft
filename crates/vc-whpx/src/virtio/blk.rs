@@ -52,6 +52,9 @@ impl Block {
                     Err(_) => (Vec::new(), S_IOERR),
                 }
             }
+            // Nothing to flush on read-only media (and Windows refuses to
+            // sync read-only handles).
+            T_FLUSH if self.disk.is_read_only() => (Vec::new(), S_OK),
             T_FLUSH => match self.disk.flush() {
                 Ok(()) => (Vec::new(), S_OK),
                 Err(_) => (Vec::new(), S_IOERR),
@@ -105,6 +108,17 @@ impl VirtioDevice for Block {
             let request = chain.read_all(mem);
             let writable = chain.writable_len();
             let (mut out, status) = self.handle(&request, writable);
+            if std::env::var_os("VC_TRACE").is_some() && request.len() >= 16 {
+                let sum = out.iter().fold(0u32, |a, &b| a.wrapping_mul(31).wrapping_add(b as u32));
+                eprintln!(
+                    "[blk] type {} sector {} out {} in {} status {status} descs {:?} sum {sum:08x}",
+                    u32::from_le_bytes(request[0..4].try_into().unwrap()),
+                    u64::from_le_bytes(request[8..16].try_into().unwrap()),
+                    request.len() - 16,
+                    writable,
+                    chain.descs.iter().map(|d| (d.addr, d.len, d.write)).collect::<Vec<_>>()
+                );
+            }
             out.resize(writable.saturating_sub(1).min(out.len()), 0);
             out.push(status);
             // Status is the last writable byte; data (if any) comes first.

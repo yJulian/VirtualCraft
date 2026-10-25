@@ -83,7 +83,7 @@ labeled_enum! {
         Bios => ("bios", "BIOS (SeaBIOS)"),
         Uefi => ("uefi", "UEFI (OVMF/EDK2)"),
     }
-    default = Bios
+    default = Uefi
 }
 
 labeled_enum! {

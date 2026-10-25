@@ -58,14 +58,28 @@ impl Backend for NativeBackend {
             version: Some(vc_core::VERSION.into()),
             ready: probe.available && self.vmm.is_some(),
             detail,
-            accelerators: vec![AcceleratorStatus {
-                name: "Windows Hypervisor Platform".into(),
-                available: probe.available,
-                detail: match (probe.tsc_frequency_hz, probe.processor_vendor) {
-                    (Some(tsc), Some(v)) => format!("{v}, TSC {:.2} GHz", tsc as f64 / 1e9),
-                    _ => probe.detail,
+            accelerators: vec![
+                AcceleratorStatus {
+                    name: "Windows Hypervisor Platform".into(),
+                    available: probe.available,
+                    detail: match (probe.tsc_frequency_hz, probe.processor_vendor) {
+                        (Some(tsc), Some(v)) => format!("{v}, TSC {:.2} GHz", tsc as f64 / 1e9),
+                        _ => probe.detail,
+                    },
                 },
-            }],
+                match crate::firmware::locate() {
+                    Some(fw) => AcceleratorStatus {
+                        name: "UEFI-Firmware".into(),
+                        available: true,
+                        detail: fw.code.display().to_string(),
+                    },
+                    None => AcceleratorStatus {
+                        name: "UEFI-Firmware".into(),
+                        available: false,
+                        detail: crate::firmware::missing_hint(),
+                    },
+                },
+            ],
         }
     }
 
