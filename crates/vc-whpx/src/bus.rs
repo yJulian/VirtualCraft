@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::devices::ioapic::IoApic;
+use crate::pci::PciBus;
 
 pub trait PioDevice: Send {
     fn pio_read(&mut self, offset: u16, data: &mut [u8]);
@@ -30,9 +31,15 @@ struct MmioEntry {
 pub struct Bus {
     pio: Vec<PioEntry>,
     mmio: Vec<MmioEntry>,
+    pci: Option<Arc<PciBus>>,
 }
 
 impl Bus {
+    /// Accesses not claimed by fixed devices go to PCI BARs.
+    pub fn set_pci(&mut self, pci: Arc<PciBus>) {
+        self.pci = Some(pci);
+    }
+
     pub fn add_pio(&mut self, base: u16, len: u16, dev: Arc<Mutex<dyn PioDevice>>) {
         self.pio.push(PioEntry { base, len, dev });
     }
@@ -45,26 +52,44 @@ impl Bus {
     pub fn pio_read(&self, port: u16, data: &mut [u8]) {
         match self.pio.iter().find(|e| port >= e.base && port < e.base + e.len) {
             Some(e) => e.dev.lock().unwrap().pio_read(port - e.base, data),
-            None => data.fill(0xFF),
+            None => {
+                if !self.pci.as_ref().is_some_and(|p| p.io_read(port, data)) {
+                    data.fill(0xFF)
+                }
+            }
         }
     }
 
     pub fn pio_write(&self, port: u16, data: &[u8]) {
-        if let Some(e) = self.pio.iter().find(|e| port >= e.base && port < e.base + e.len) {
-            e.dev.lock().unwrap().pio_write(port - e.base, data);
+        match self.pio.iter().find(|e| port >= e.base && port < e.base + e.len) {
+            Some(e) => e.dev.lock().unwrap().pio_write(port - e.base, data),
+            None => {
+                if let Some(p) = &self.pci {
+                    p.io_write(port, data);
+                }
+            }
         }
     }
 
     pub fn mmio_read(&self, gpa: u64, data: &mut [u8]) {
         match self.mmio.iter().find(|e| gpa >= e.base && gpa < e.base + e.len) {
             Some(e) => e.dev.lock().unwrap().mmio_read(gpa - e.base, data),
-            None => data.fill(0xFF),
+            None => {
+                if !self.pci.as_ref().is_some_and(|p| p.mmio_read(gpa, data)) {
+                    data.fill(0xFF)
+                }
+            }
         }
     }
 
     pub fn mmio_write(&self, gpa: u64, data: &[u8]) {
-        if let Some(e) = self.mmio.iter().find(|e| gpa >= e.base && gpa < e.base + e.len) {
-            e.dev.lock().unwrap().mmio_write(gpa - e.base, data);
+        match self.mmio.iter().find(|e| gpa >= e.base && gpa < e.base + e.len) {
+            Some(e) => e.dev.lock().unwrap().mmio_write(gpa - e.base, data),
+            None => {
+                if let Some(p) = &self.pci {
+                    p.mmio_write(gpa, data);
+                }
+            }
         }
     }
 }

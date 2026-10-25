@@ -1,0 +1,519 @@
+//! virtio 1.x devices on the PCI transport ("modern" interface, MSI-X).
+
+pub mod blk;
+pub mod net;
+
+use std::sync::{Arc, Mutex};
+
+use crate::bus::{read_le, write_le};
+use crate::devices::ioapic::IoApic;
+use crate::memory::GuestMemory;
+use crate::partition::Partition;
+use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
+
+pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+const VENDOR_VIRTIO: u16 = 0x1AF4;
+
+const DESC_F_NEXT: u16 = 1;
+const DESC_F_WRITE: u16 = 2;
+
+const STATUS_DRIVER_OK: u8 = 4;
+const STATUS_FEATURES_OK: u8 = 8;
+
+// BAR0 layout
+const BAR0_SIZE: u64 = 0x8000;
+const COMMON_CFG: u64 = 0x0000;
+const ISR_CFG: u64 = 0x1000;
+const DEVICE_CFG: u64 = 0x2000;
+const NOTIFY_CFG: u64 = 0x3000;
+const NOTIFY_MULTIPLIER: u32 = 4;
+const MSIX_TABLE: u64 = 0x4000;
+const MSIX_PBA: u64 = 0x5000;
+const NO_VECTOR: u16 = 0xFFFF;
+
+/// A split virtqueue.
+#[derive(Debug, Clone)]
+pub struct Virtqueue {
+    pub max_size: u16,
+    pub size: u16,
+    pub ready: bool,
+    pub desc: u64,
+    pub avail: u64,
+    pub used: u64,
+    pub last_avail: u16,
+    pub msix_vector: u16,
+}
+
+impl Virtqueue {
+    pub fn new(max_size: u16) -> Self {
+        Virtqueue {
+            max_size,
+            size: max_size,
+            ready: false,
+            desc: 0,
+            avail: 0,
+            used: 0,
+            last_avail: 0,
+            msix_vector: NO_VECTOR,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Virtqueue::new(self.max_size);
+    }
+
+    /// Takes the next available descriptor chain.
+    pub fn pop(&mut self, mem: &GuestMemory) -> Option<Chain> {
+        if !self.ready || self.size == 0 {
+            return None;
+        }
+        let avail_idx = mem.read_u16(self.avail + 2).ok()?;
+        if avail_idx == self.last_avail {
+            return None;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let slot = self.last_avail % self.size;
+        let head = mem.read_u16(self.avail + 4 + slot as u64 * 2).ok()?;
+        self.last_avail = self.last_avail.wrapping_add(1);
+
+        let mut descs = Vec::new();
+        let mut idx = head;
+        for _ in 0..self.size {
+            if idx >= self.size {
+                break;
+            }
+            let mut raw = [0u8; 16];
+            if mem.read(self.desc + idx as u64 * 16, &mut raw).is_err() {
+                break;
+            }
+            let flags = u16::from_le_bytes([raw[12], raw[13]]);
+            descs.push(Desc {
+                addr: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+                len: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+                write: flags & DESC_F_WRITE != 0,
+            });
+            if flags & DESC_F_NEXT == 0 {
+                break;
+            }
+            idx = u16::from_le_bytes([raw[14], raw[15]]);
+        }
+        Some(Chain { head, descs })
+    }
+
+    /// Returns a chain to the driver.
+    pub fn push_used(&mut self, mem: &GuestMemory, head: u16, len: u32) {
+        let Ok(used_idx) = mem.read_u16(self.used + 2) else { return };
+        let elem = self.used + 4 + (used_idx % self.size) as u64 * 8;
+        let _ = mem.write_u32(elem, head as u32);
+        let _ = mem.write_u32(elem + 4, len);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let _ = mem.write_u16(self.used + 2, used_idx.wrapping_add(1));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Desc {
+    pub addr: u64,
+    pub len: u32,
+    pub write: bool,
+}
+
+/// A descriptor chain: device-readable buffers followed by writable ones.
+pub struct Chain {
+    pub head: u16,
+    pub descs: Vec<Desc>,
+}
+
+impl Chain {
+    /// All device-readable bytes, concatenated.
+    pub fn read_all(&self, mem: &GuestMemory) -> Vec<u8> {
+        let mut out = Vec::new();
+        for d in self.descs.iter().filter(|d| !d.write) {
+            let start = out.len();
+            out.resize(start + d.len as usize, 0);
+            if mem.read(d.addr, &mut out[start..]).is_err() {
+                out.truncate(start);
+            }
+        }
+        out
+    }
+
+    pub fn writable_len(&self) -> usize {
+        self.descs.iter().filter(|d| d.write).map(|d| d.len as usize).sum()
+    }
+
+    /// Writes `data` into the device-writable buffers; returns bytes written.
+    pub fn write_all(&self, mem: &GuestMemory, mut data: &[u8]) -> usize {
+        let mut written = 0;
+        for d in self.descs.iter().filter(|d| d.write) {
+            if data.is_empty() {
+                break;
+            }
+            let n = (d.len as usize).min(data.len());
+            if mem.write(d.addr, &data[..n]).is_err() {
+                break;
+            }
+            data = &data[n..];
+            written += n;
+        }
+        written
+    }
+}
+
+/// Device-specific half of a virtio device.
+pub trait VirtioDevice: Send {
+    /// virtio device type (1 = net, 2 = block).
+    fn device_type(&self) -> u16;
+    fn pci_class(&self) -> u32;
+    /// Device-specific feature bits (VERSION_1 is added by the transport).
+    fn features(&self) -> u64;
+    fn num_queues(&self) -> usize;
+    fn queue_max_size(&self) -> u16 {
+        256
+    }
+    fn read_config(&self, offset: u64, data: &mut [u8]);
+    fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
+    /// Handles available buffers of `queue`; returns true if any were used.
+    fn process(&mut self, queue: usize, queues: &mut [Virtqueue], mem: &GuestMemory) -> bool;
+    fn reset(&mut self) {}
+}
+
+#[derive(Clone, Copy, Default)]
+struct MsixEntry {
+    addr: u64,
+    data: u32,
+    masked: bool,
+}
+
+/// virtio-pci transport (implements the PCI function).
+pub struct VirtioPci {
+    cfg: PciConfig,
+    msix_cap: usize,
+    dev: Box<dyn VirtioDevice>,
+    mem: Arc<GuestMemory>,
+    partition: Arc<Partition>,
+    /// Legacy INTx: IOAPIC and GSI (as routed by the DSDT's _PRT).
+    intx: Option<(Arc<Mutex<IoApic>>, u8)>,
+    device_feature_sel: u32,
+    driver_feature_sel: u32,
+    driver_features: u64,
+    status: u8,
+    config_generation: u8,
+    queue_sel: u16,
+    queues: Vec<Virtqueue>,
+    config_vector: u16,
+    isr: u8,
+    msix: Vec<MsixEntry>,
+    msix_pending: u64,
+}
+
+impl VirtioPci {
+    pub fn new(
+        dev: Box<dyn VirtioDevice>,
+        mem: Arc<GuestMemory>,
+        partition: Arc<Partition>,
+        intx: Option<(Arc<Mutex<IoApic>>, u8)>,
+    ) -> Self {
+        let n = dev.num_queues();
+        let device_id = 0x1040 + dev.device_type();
+        let mut cfg = PciConfig::new(VENDOR_VIRTIO, device_id, dev.pci_class(), 0x01);
+        cfg.set_subsystem(VENDOR_VIRTIO, 0x40);
+        cfg.set_interrupt_pin(1);
+        cfg.add_bar(0, BarSpec { kind: BarKind::Mem32, size: BAR0_SIZE, prefetchable: false });
+
+        let vcap = |cfg_type: u8, offset: u64, length: u32, extra: Option<u32>| -> Vec<u8> {
+            let mut c = vec![0x09, 0, if extra.is_some() { 20 } else { 16 }, cfg_type, 0, 0, 0, 0];
+            c.extend_from_slice(&(offset as u32).to_le_bytes());
+            c.extend_from_slice(&length.to_le_bytes());
+            if let Some(e) = extra {
+                c.extend_from_slice(&e.to_le_bytes());
+            }
+            c
+        };
+        cfg.add_capability(&vcap(1, COMMON_CFG, 0x38, None), &[]);
+        cfg.add_capability(&vcap(2, NOTIFY_CFG, NOTIFY_MULTIPLIER * n as u32, Some(NOTIFY_MULTIPLIER)), &[]);
+        cfg.add_capability(&vcap(3, ISR_CFG, 1, None), &[]);
+        cfg.add_capability(&vcap(4, DEVICE_CFG, 0x100, None), &[]);
+        let vectors = n + 1;
+        let mut msix = vec![0x11, 0];
+        msix.extend_from_slice(&((vectors - 1) as u16).to_le_bytes());
+        msix.extend_from_slice(&(MSIX_TABLE as u32).to_le_bytes()); // BIR 0
+        msix.extend_from_slice(&(MSIX_PBA as u32).to_le_bytes());
+        let msix_cap = cfg.add_capability(&msix, &[3]); // enable / function mask
+
+        let queues = (0..n).map(|_| Virtqueue::new(dev.queue_max_size())).collect();
+        VirtioPci {
+            cfg,
+            msix_cap,
+            dev,
+            mem,
+            partition,
+            intx,
+            device_feature_sel: 0,
+            driver_feature_sel: 0,
+            driver_features: 0,
+            status: 0,
+            config_generation: 0,
+            queue_sel: 0,
+            queues,
+            config_vector: NO_VECTOR,
+            isr: 0,
+            msix: vec![MsixEntry { masked: true, ..Default::default() }; vectors],
+            msix_pending: 0,
+        }
+    }
+
+    fn device_features(&self) -> u64 {
+        self.dev.features() | VIRTIO_F_VERSION_1
+    }
+
+    fn msix_enabled(&self) -> bool {
+        self.cfg.u16_at(self.msix_cap + 2) & 0x8000 != 0
+    }
+
+    fn msix_function_masked(&self) -> bool {
+        self.cfg.u16_at(self.msix_cap + 2) & 0x4000 != 0
+    }
+
+    fn deliver_msix(&mut self, vector: u16) {
+        let Some(entry) = self.msix.get(vector as usize).copied() else { return };
+        if entry.masked || self.msix_function_masked() {
+            self.msix_pending |= 1 << vector;
+            return;
+        }
+        deliver_msi(&self.partition, entry.addr, entry.data);
+    }
+
+    fn signal(&mut self, vector: u16, isr_bit: u8) {
+        if self.msix_enabled() {
+            if vector != NO_VECTOR {
+                self.deliver_msix(vector);
+            }
+        } else {
+            self.isr |= isr_bit;
+            if let Some((ioapic, gsi)) = &self.intx {
+                ioapic.lock().unwrap().trigger(*gsi);
+            }
+        }
+    }
+
+    /// Runs the device for `queue` and interrupts the guest if needed.
+    pub fn kick(&mut self, queue: usize) {
+        if self.status & STATUS_DRIVER_OK == 0 || queue >= self.queues.len() {
+            return;
+        }
+        if self.dev.process(queue, &mut self.queues, &self.mem) {
+            let v = self.queues[queue].msix_vector;
+            self.signal(v, 1);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.status = 0;
+        self.driver_features = 0;
+        self.isr = 0;
+        self.config_vector = NO_VECTOR;
+        self.queue_sel = 0;
+        for q in &mut self.queues {
+            q.reset();
+        }
+        self.dev.reset();
+    }
+
+    fn common_read(&self, off: u64) -> u64 {
+        let q = self.queues.get(self.queue_sel as usize);
+        match off {
+            0x00 => self.device_feature_sel as u64,
+            0x04 => match self.device_feature_sel {
+                0 => self.device_features() & 0xFFFF_FFFF,
+                1 => self.device_features() >> 32,
+                _ => 0,
+            },
+            0x08 => self.driver_feature_sel as u64,
+            0x0C => match self.driver_feature_sel {
+                0 => self.driver_features & 0xFFFF_FFFF,
+                1 => self.driver_features >> 32,
+                _ => 0,
+            },
+            0x10 => self.config_vector as u64,
+            0x12 => self.queues.len() as u64,
+            0x14 => self.status as u64,
+            0x15 => self.config_generation as u64,
+            0x16 => self.queue_sel as u64,
+            0x18 => q.map_or(0, |q| q.size as u64),
+            0x1A => q.map_or(NO_VECTOR as u64, |q| q.msix_vector as u64),
+            0x1C => q.map_or(0, |q| q.ready as u64),
+            0x1E => self.queue_sel as u64, // queue_notify_off
+            0x20 => q.map_or(0, |q| q.desc),
+            0x24 => q.map_or(0, |q| q.desc >> 32),
+            0x28 => q.map_or(0, |q| q.avail),
+            0x2C => q.map_or(0, |q| q.avail >> 32),
+            0x30 => q.map_or(0, |q| q.used),
+            0x34 => q.map_or(0, |q| q.used >> 32),
+            _ => 0,
+        }
+    }
+
+    fn common_write(&mut self, off: u64, v: u64, len: usize) {
+        let set_lo = |r: &mut u64, v: u64| *r = (*r & !0xFFFF_FFFF) | (v & 0xFFFF_FFFF);
+        let set_hi = |r: &mut u64, v: u64| *r = (*r & 0xFFFF_FFFF) | (v << 32);
+        let sel = self.queue_sel as usize;
+        match off {
+            0x00 => self.device_feature_sel = v as u32,
+            0x08 => self.driver_feature_sel = v as u32,
+            0x0C => match self.driver_feature_sel {
+                0 => set_lo(&mut self.driver_features, v),
+                1 => set_hi(&mut self.driver_features, v),
+                _ => {}
+            },
+            0x10 => self.config_vector = v as u16,
+            0x14 => {
+                let v = v as u8;
+                if v == 0 {
+                    self.reset();
+                } else if v & STATUS_FEATURES_OK != 0 && self.driver_features & VIRTIO_F_VERSION_1 == 0 {
+                    self.status = v & !STATUS_FEATURES_OK; // refuse legacy drivers
+                } else {
+                    let newly_ok = v & STATUS_DRIVER_OK != 0 && self.status & STATUS_DRIVER_OK == 0;
+                    self.status = v;
+                    if newly_ok {
+                        for q in 0..self.queues.len() {
+                            self.kick(q);
+                        }
+                    }
+                }
+            }
+            0x16 => self.queue_sel = v as u16,
+            _ => {
+                let Some(q) = self.queues.get_mut(sel) else { return };
+                match (off, len) {
+                    (0x18, _) => q.size = (v as u16).min(q.max_size),
+                    (0x1A, _) => q.msix_vector = v as u16,
+                    (0x1C, _) => q.ready = v & 1 == 1,
+                    (0x20, 8) => q.desc = v,
+                    (0x20, _) => set_lo(&mut q.desc, v),
+                    (0x24, _) => set_hi(&mut q.desc, v),
+                    (0x28, 8) => q.avail = v,
+                    (0x28, _) => set_lo(&mut q.avail, v),
+                    (0x2C, _) => set_hi(&mut q.avail, v),
+                    (0x30, 8) => q.used = v,
+                    (0x30, _) => set_lo(&mut q.used, v),
+                    (0x34, _) => set_hi(&mut q.used, v),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn msix_read(&self, off: u64) -> u32 {
+        let entry = (off / 16) as usize;
+        let Some(e) = self.msix.get(entry) else { return 0 };
+        match off % 16 {
+            0 => e.addr as u32,
+            4 => (e.addr >> 32) as u32,
+            8 => e.data,
+            12 => e.masked as u32,
+            _ => 0,
+        }
+    }
+
+    fn msix_write(&mut self, off: u64, v: u32) {
+        let entry = (off / 16) as usize;
+        let Some(e) = self.msix.get_mut(entry) else { return };
+        match off % 16 {
+            0 => e.addr = (e.addr & !0xFFFF_FFFF) | v as u64,
+            4 => e.addr = (e.addr & 0xFFFF_FFFF) | (v as u64) << 32,
+            8 => e.data = v,
+            12 => {
+                let was_masked = e.masked;
+                e.masked = v & 1 != 0;
+                if was_masked && !e.masked && self.msix_pending & (1 << entry) != 0 {
+                    self.msix_pending &= !(1 << entry);
+                    self.deliver_msix(entry as u16);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Delivers a PCI MSI message through the emulated local APIC.
+pub fn deliver_msi(partition: &Partition, addr: u64, data: u32) {
+    if addr >> 20 != 0xFEE {
+        return;
+    }
+    let dest = ((addr >> 12) & 0xFF) as u32;
+    let logical = (addr >> 2) & 1 == 1;
+    let vector = data as u8;
+    let mode = (data >> 8) & 0x7;
+    let level = (data >> 15) & 1 == 1;
+    let kind = match mode {
+        1 => 1, // lowest priority
+        4 => 4, // NMI
+        _ => 0,
+    };
+    let _ = partition.request_interrupt_ex(kind, logical, level, dest, vector);
+}
+
+impl PciDevice for VirtioPci {
+    fn config(&self) -> &PciConfig {
+        &self.cfg
+    }
+
+    fn config_mut(&mut self) -> &mut PciConfig {
+        &mut self.cfg
+    }
+
+    fn bar_read(&mut self, bar: usize, off: u64, data: &mut [u8]) {
+        if bar != 0 {
+            return data.fill(0xFF);
+        }
+        let v = match off {
+            o if o < ISR_CFG => self.common_read(o - COMMON_CFG),
+            ISR_CFG => std::mem::take(&mut self.isr) as u64,
+            o if (DEVICE_CFG..DEVICE_CFG + 0x100).contains(&o) => {
+                return self.dev.read_config(o - DEVICE_CFG, data);
+            }
+            o if (MSIX_TABLE..MSIX_PBA).contains(&o) => self.msix_read(o - MSIX_TABLE) as u64,
+            o if o >= MSIX_PBA => self.msix_pending >> ((o - MSIX_PBA) * 8).min(63),
+            _ => 0,
+        };
+        write_le(data, v);
+    }
+
+    fn bar_write(&mut self, bar: usize, off: u64, data: &[u8]) {
+        if bar != 0 {
+            return;
+        }
+        let v = read_le(data);
+        match off {
+            o if o < ISR_CFG => self.common_write(o - COMMON_CFG, v, data.len()),
+            o if (DEVICE_CFG..DEVICE_CFG + 0x100).contains(&o) => self.dev.write_config(o - DEVICE_CFG, data),
+            o if (NOTIFY_CFG..MSIX_TABLE).contains(&o) => {
+                let queue = ((o - NOTIFY_CFG) / NOTIFY_MULTIPLIER as u64) as usize;
+                self.kick(queue);
+            }
+            o if (MSIX_TABLE..MSIX_PBA).contains(&o) => {
+                if data.len() == 8 {
+                    self.msix_write(o - MSIX_TABLE, v as u32);
+                    self.msix_write(o - MSIX_TABLE + 4, (v >> 32) as u32);
+                } else {
+                    self.msix_write(o - MSIX_TABLE, v as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn config_changed(&mut self) {
+        // Unmasking the function delivers pending vectors.
+        if self.msix_enabled() && !self.msix_function_masked() && self.msix_pending != 0 {
+            let pending = std::mem::take(&mut self.msix_pending);
+            for v in 0..64 {
+                if pending & (1 << v) != 0 {
+                    self.deliver_msix(v);
+                }
+            }
+        }
+    }
+}

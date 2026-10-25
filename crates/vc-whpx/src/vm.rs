@@ -1,58 +1,102 @@
 //! The native virtual machine: partition + memory + devices + vCPU threads.
+//!
+//! Two boot modes share one PC-like platform (i440FX/PIIX PCI, IOAPIC,
+//! UART, i8042, RTC, ACPI PM, virtio-pci devices):
+//!
+//! * **Linux direct boot** – the VMM acts as firmware: it writes ACPI/MP
+//!   tables, assigns PCI resources and enters the kernel in 64-bit mode.
+//! * **UEFI** – OVMF runs from emulated flash at the top of 4 GiB and gets
+//!   memory map, ACPI tables and boot order through `fw_cfg`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Condvar, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use crate::acpi;
-use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout};
+use crate::acpi::{self, AcpiTables};
+use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
 use crate::bus::{Bus, IrqLine};
 use crate::devices::i8042::{self, I8042};
 use crate::devices::ioapic::{IoApic, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::legacy::{AcpiPm, Pic};
 use crate::devices::rtc::{Rtc, RTC_PORT};
 use crate::devices::serial::{Serial, SerialSink, COM1_BASE, COM1_IRQ};
-use crate::devices::virtio_blk::{self, VirtioBlk};
+use crate::flash::Flash;
+use crate::fw_cfg::{FwCfg, FW_CFG_PORT};
 use crate::memory::GuestMemory;
 use crate::mptable;
+use crate::nat::{self, NatConfig};
 use crate::partition::{Partition, PartitionOptions};
+use crate::pci::{self, PciBus, PciConfigPorts, PciDevice, PciSlot};
 use crate::sys::{self, exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
+use crate::vga::StdVga;
+use crate::virtio::blk::Block;
+use crate::virtio::net::{Net, RxQueue};
+use crate::virtio::VirtioPci;
 
-/// Framebuffer location in the 32-bit MMIO hole (mapped as RAM).
+/// Framebuffer location for direct kernel boot (mapped as RAM).
 const FRAMEBUFFER_BASE: u64 = 0xE000_0000;
+/// PCI resources assigned by the VMM for direct kernel boot.
+const PCI_MMIO_BASE: u64 = 0xC000_0000;
+const PCI_IO_BASE: u64 = 0xC000;
 
-/// Kernel parameters every native guest needs.
-pub const BASE_CMDLINE: &str = "console=ttyS0 reboot=k panic=-1 pci=off no_timer_check tsc=reliable \
+/// PCI device numbers on bus 0.
+const SLOT_VGA: u8 = 2;
+const SLOT_NET: u8 = 3;
+const SLOT_FIRST_DISK: u8 = 4;
+
+/// Kernel parameters every directly booted guest needs.
+pub const BASE_CMDLINE: &str = "console=ttyS0 reboot=k panic=-1 no_timer_check tsc=reliable \
      i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd";
 
+pub enum BootSpec {
+    Linux {
+        kernel: Vec<u8>,
+        initrd: Option<Vec<u8>>,
+        /// Additional kernel parameters (appended to [`BASE_CMDLINE`]).
+        cmdline: String,
+    },
+    Uefi {
+        /// OVMF code volume (`OVMF_CODE.fd`).
+        code: Vec<u8>,
+        /// Current variable store contents.
+        vars: Vec<u8>,
+        /// Where variable changes are persisted.
+        vars_path: PathBuf,
+    },
+}
+
 pub struct VmSpec {
+    pub uuid: [u8; 16],
     pub cpus: u32,
     pub memory_mib: u64,
-    pub kernel: Vec<u8>,
-    pub initrd: Option<Vec<u8>>,
-    /// Additional kernel parameters (appended to [`BASE_CMDLINE`]).
-    pub cmdline: String,
-    /// Width/height of a linear framebuffer, `None` for console-only guests.
-    pub framebuffer: Option<(u32, u32)>,
+    pub boot: BootSpec,
+    /// Graphical output: simple framebuffer (Linux) or Bochs VGA (UEFI).
+    pub graphics: bool,
     pub serial_sink: SerialSink,
-    /// Disks attached as virtio-blk (`/dev/vda`, `/dev/vdb`, ...).
+    /// virtio-blk disks in boot order.
     pub disks: Vec<DiskSpec>,
+    pub network: Option<NetSpec>,
 }
 
 #[derive(Debug, Clone)]
 pub struct DiskSpec {
-    pub path: std::path::PathBuf,
+    pub path: PathBuf,
     pub format: vc_disk::NativeFormat,
     pub read_only: bool,
 }
 
-const VIRTIO_MMIO_BASE: u64 = 0xD000_0000;
-/// IOAPIC pins for virtio devices (avoiding the ISA RTC on 8 and SCI on 9).
-const VIRTIO_IRQS: [u8; 9] = [5, 6, 7, 10, 11, 12, 13, 14, 15];
+#[derive(Debug, Clone)]
+pub struct NetSpec {
+    pub mac: [u8; 6],
+    /// TCP port forwards: host port → guest port.
+    pub tcp_forwards: Vec<(u16, u16)>,
+}
+
+const MAX_DISKS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
@@ -94,13 +138,29 @@ struct Shared {
     mem: Arc<GuestMemory>,
 }
 
+enum Display {
+    None,
+    Linear(FramebufferInfo),
+    Vga(Arc<Mutex<StdVga>>),
+}
+
 pub struct Vm {
+    // Dropped first: closing the channel ends the NAT thread.
+    _net: Option<NetHandle>,
     shared: Arc<Shared>,
     serial: Arc<Mutex<Serial>>,
     i8042: Arc<Mutex<I8042>>,
-    framebuffer: Option<FramebufferInfo>,
+    pm: Arc<Mutex<AcpiPm>>,
+    display: Display,
+    flash: Option<Arc<Mutex<Flash>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
+
+struct NetHandle {
+    _thread: JoinHandle<()>,
+}
+
+type StopFn = Box<dyn Fn() + Send>;
 
 impl Vm {
     pub fn new(spec: &VmSpec) -> Result<Arc<Vm>> {
@@ -108,8 +168,12 @@ impl Vm {
         if !probe.available {
             anyhow::bail!("{}", probe.detail);
         }
+        if spec.disks.len() > MAX_DISKS {
+            anyhow::bail!("maximal {MAX_DISKS} Disks werden unterstützt");
+        }
         let tsc_hz = probe.tsc_frequency_hz.unwrap_or(2_000_000_000);
         let apic_hz = probe.apic_frequency_hz.unwrap_or(100_000_000);
+        let uefi = matches!(spec.boot, BootSpec::Uefi { .. });
 
         let mut cpuid_leaves = vec![0x1];
         cpuid_leaves.extend(0x4000_0000..=0x4000_0010);
@@ -122,31 +186,21 @@ impl Vm {
 
         let layout = MemoryLayout::for_size(spec.memory_mib << 20);
         let mut ranges = layout.ranges();
-        let framebuffer = spec.framebuffer.map(|(width, height)| FramebufferInfo {
+        let linear_fb = (!uefi && spec.graphics).then_some(FramebufferInfo {
             base: FRAMEBUFFER_BASE,
-            width,
-            height,
+            width: 1024,
+            height: 768,
         });
-        if let Some(fb) = framebuffer {
+        if let Some(fb) = linear_fb {
             ranges.push((fb.base, (fb.size() + 0xFFF) & !0xFFF));
         }
         let mem = Arc::new(GuestMemory::new(&ranges)?);
         partition.map_memory(&mem)?;
 
-        // Devices
-        let ioapic = Arc::new(Mutex::new(IoApic::new(partition.clone(), spec.cpus as u8)));
-        let serial = Arc::new(Mutex::new(Serial::new(
-            IrqLine::new(ioapic.clone(), COM1_IRQ),
-            spec.serial_sink.clone(),
-        )));
-        let control = Control {
-            state: Mutex::new((RunState::Running, None)),
-            cv: Condvar::new(),
-        };
         // Devices signal power events before `Shared` exists, so they go
         // through a late-bound weak reference.
         let shared_slot: Arc<Mutex<Option<std::sync::Weak<Shared>>>> = Arc::new(Mutex::new(None));
-        let stopper = |reason: StopReason| -> Box<dyn Fn() + Send> {
+        let stopper = |reason: StopReason| -> StopFn {
             let slot = shared_slot.clone();
             Box::new(move || {
                 if let Some(shared) = slot.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
@@ -154,69 +208,138 @@ impl Vm {
                 }
             })
         };
+
+        // Legacy platform devices
+        let ioapic = Arc::new(Mutex::new(IoApic::new(partition.clone(), spec.cpus as u8)));
+        let serial = Arc::new(Mutex::new(Serial::new(
+            IrqLine::new(ioapic.clone(), COM1_IRQ),
+            spec.serial_sink.clone(),
+        )));
         let i8042 = Arc::new(Mutex::new(I8042::new(
             IrqLine::new(ioapic.clone(), i8042::KBD_IRQ),
             stopper(StopReason::Reboot),
         )));
-        let pm = AcpiPm::new(stopper(StopReason::PowerOff), stopper(StopReason::Reboot));
-
+        let pm = Arc::new(Mutex::new(AcpiPm::new(
+            stopper(StopReason::PowerOff),
+            IrqLine::new(ioapic.clone(), acpi::SCI_IRQ),
+        )));
         let mut bus = Bus::default();
         bus.add_pio(COM1_BASE, 8, serial.clone());
         bus.add_pio(i8042::DATA_PORT, 5, i8042.clone());
-        bus.add_pio(RTC_PORT, 2, Arc::new(Mutex::new(Rtc::new())));
+        bus.add_pio(RTC_PORT, 2, Arc::new(Mutex::new(Rtc::with_memory(layout.low_end, layout.high_size))));
         bus.add_pio(0x20, 2, Arc::new(Mutex::new(Pic::default())));
         bus.add_pio(0xA0, 2, Arc::new(Mutex::new(Pic::default())));
-        bus.add_pio(acpi::PM_BASE_PORT, acpi::PM_PORT_COUNT, Arc::new(Mutex::new(pm)));
-        let mut cmdline = BASE_CMDLINE.to_string();
-        if spec.disks.len() > VIRTIO_IRQS.len() {
-            anyhow::bail!("maximal {} Disks werden unterstützt", VIRTIO_IRQS.len());
+        bus.add_pio(acpi::PM_IO_BASE, acpi::PM_PORT_COUNT, pm.clone());
+
+        // PCI
+        let mut slots: Vec<PciSlot> = vec![
+            PciSlot { devfn: 0, dev: Arc::new(Mutex::new(pci::host_bridge())) },
+            PciSlot { devfn: 1 << 3, dev: Arc::new(Mutex::new(pci::isa_bridge())) },
+            PciSlot { devfn: (1 << 3) | 3, dev: Arc::new(Mutex::new(pci::pm_function())) },
+        ];
+        let mut display = linear_fb.map_or(Display::None, Display::Linear);
+        if uefi && spec.graphics {
+            let vga = Arc::new(Mutex::new(StdVga::new(partition.clone())?));
+            slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: vga.clone() });
+            display = Display::Vga(vga);
         }
+        let mut net_parts = None;
+        if let Some(n) = &spec.network {
+            let (to_backend, from_guest) = mpsc::channel();
+            let (dev, rx) = Net::new(n.mac, to_backend);
+            let transport = Arc::new(Mutex::new(VirtioPci::new(
+                Box::new(dev),
+                mem.clone(),
+                partition.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(SLOT_NET, 0))),
+            )));
+            slots.push(PciSlot { devfn: SLOT_NET << 3, dev: transport.clone() });
+            net_parts = Some((transport, rx, from_guest, n.clone()));
+        }
+        let mut boot_order = String::new();
         for (i, d) in spec.disks.iter().enumerate() {
             let image = vc_disk::open(&d.path, d.format, d.read_only)
                 .with_context(|| format!("Disk {} öffnen", d.path.display()))?;
-            let base = VIRTIO_MMIO_BASE + i as u64 * virtio_blk::MMIO_SIZE;
-            let irq = VIRTIO_IRQS[i];
-            let dev = VirtioBlk::new(
+            let slot = SLOT_FIRST_DISK + i as u8;
+            let transport = VirtioPci::new(
+                Box::new(Block::new(image, format!("vcraft-disk{i}"))),
                 mem.clone(),
-                image,
-                format!("vcraft-disk{i}"),
-                IrqLine::new(ioapic.clone(), irq),
+                partition.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
             );
-            bus.add_mmio(base, virtio_blk::MMIO_SIZE, Arc::new(Mutex::new(dev)));
-            cmdline.push_str(&format!(" virtio_mmio.device=4K@{base:#x}:{irq}"));
+            slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
+            boot_order.push_str(&format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
         }
+        let pci_bus = PciBus::new(slots);
+        bus.add_pio(pci::CONFIG_ADDRESS_PORT, 8, Arc::new(Mutex::new(PciConfigPorts::new(
+            pci_bus.clone(),
+            stopper(StopReason::Reboot),
+        ))));
+        bus.set_pci(pci_bus.clone());
         bus.add_mmio(IOAPIC_BASE, IOAPIC_SIZE, ioapic);
-
-        // Firmware tables and kernel
-        mptable::write(&mem, spec.cpus)?;
-        acpi::write(&mem, spec.cpus)?;
-        if framebuffer.is_none() {
-            cmdline.push_str(" nomodeset");
-        }
-        if !spec.cmdline.trim().is_empty() {
-            cmdline.push(' ');
-            cmdline.push_str(spec.cmdline.trim());
-        }
-        let boot_state = boot::load_linux(
-            &mem,
-            &layout,
-            &BootImage {
-                kernel: &spec.kernel,
-                initrd: spec.initrd.as_deref(),
-                cmdline: &cmdline,
-                framebuffer,
-            },
-        )?;
 
         for vp in 0..spec.cpus {
             partition.create_vcpu(vp)?;
         }
-        boot::setup_boot_cpu(&partition, 0, &boot_state)?;
+
+        let acpi_tables = AcpiTables::build(spec.cpus, layout.low_end as u32);
+        let mut flash = None;
+        match &spec.boot {
+            BootSpec::Linux { kernel, initrd, cmdline } => {
+                pci_bus.assign_resources(PCI_MMIO_BASE, PCI_IO_BASE);
+                mptable::write(&mem, spec.cpus)?;
+                acpi_tables.write_to_memory(&mem, acpi::ACPI_BASE, acpi::ACPI_BASE + 0x40)?;
+                let mut full = BASE_CMDLINE.to_string();
+                if linear_fb.is_none() {
+                    full.push_str(" nomodeset");
+                }
+                if !cmdline.trim().is_empty() {
+                    full.push(' ');
+                    full.push_str(cmdline.trim());
+                }
+                let boot_state = boot::load_linux(
+                    &mem,
+                    &layout,
+                    &BootImage {
+                        kernel,
+                        initrd: initrd.as_deref(),
+                        cmdline: &full,
+                        framebuffer: linear_fb,
+                    },
+                )?;
+                boot::setup_boot_cpu(&partition, 0, &boot_state)?;
+            }
+            BootSpec::Uefi { code, vars, vars_path } => {
+                let f = Flash::new(partition.clone(), code, vars.clone(), vars_path.clone())?;
+                let (base, len) = (f.base(), f.len());
+                let f = Arc::new(Mutex::new(f));
+                bus.add_mmio(base, len, f.clone());
+                flash = Some(f);
+
+                let mut fw = FwCfg::new(spec.cpus as u16, spec.memory_mib << 20, spec.uuid);
+                let mut e820 = Vec::new();
+                for (addr, size) in [(0, layout.low_end), (HIGH_MEM_START, layout.high_size)] {
+                    if size > 0 {
+                        e820.extend_from_slice(&addr.to_le_bytes());
+                        e820.extend_from_slice(&size.to_le_bytes());
+                        e820.extend_from_slice(&1u32.to_le_bytes());
+                    }
+                }
+                fw.add_file("etc/e820", e820);
+                fw.add_file("bootorder", boot_order.into_bytes());
+                acpi_tables.add_to_fw_cfg(&mut fw);
+                bus.add_pio(FW_CFG_PORT, 2, Arc::new(Mutex::new(fw)));
+                // vCPU 0 starts at the reset vector (0xFFFFFFF0) in the flash.
+            }
+        }
 
         let shared = Arc::new(Shared {
             bus,
             partition,
-            control,
+            control: Control {
+                state: Mutex::new((RunState::Running, None)),
+                cv: Condvar::new(),
+            },
             cpus: spec.cpus,
             tsc_hz,
             apic_hz,
@@ -225,11 +348,24 @@ impl Vm {
         });
         *shared_slot.lock().unwrap() = Some(Arc::downgrade(&shared));
 
+        let net = match net_parts {
+            Some((transport, rx, from_guest, cfg)) => {
+                let sink = guest_frame_sink(transport, rx);
+                let thread = nat::spawn(NatConfig { tcp_forwards: cfg.tcp_forwards }, from_guest, sink)
+                    .context("Netzwerk (NAT) starten – Port für Weiterleitung belegt?")?;
+                Some(NetHandle { _thread: thread })
+            }
+            None => None,
+        };
+
         Ok(Arc::new(Vm {
+            _net: net,
             shared,
             serial,
             i8042,
-            framebuffer,
+            pm,
+            display,
+            flash,
             threads: Mutex::new(Vec::new()),
         }))
     }
@@ -257,6 +393,9 @@ impl Vm {
         let threads: Vec<_> = std::mem::take(&mut *self.threads.lock().unwrap());
         for t in threads {
             let _ = t.join();
+        }
+        if let Some(f) = &self.flash {
+            f.lock().unwrap().persist();
         }
         self.shared
             .control
@@ -293,10 +432,12 @@ impl Vm {
         self.shared.request_stop(reason);
     }
 
-    /// Graceful shutdown: the guest sees Ctrl+Alt+Del and reboots cleanly,
-    /// which is then treated as power off.
+    /// Graceful shutdown: ACPI power button (systemd, Windows) plus
+    /// Ctrl+Alt+Del (minimal Linux inits); a resulting reboot counts as
+    /// power off.
     pub fn request_shutdown(&self) {
         self.shared.shutdown_requested.store(true, Ordering::SeqCst);
+        self.pm.lock().unwrap().press_power_button();
         self.ctrl_alt_del();
     }
 
@@ -315,26 +456,42 @@ impl Vm {
         self.serial.lock().unwrap().push_input(bytes);
     }
 
-    pub fn framebuffer(&self) -> Option<FramebufferInfo> {
-        self.framebuffer
+    pub fn has_display(&self) -> bool {
+        !matches!(self.display, Display::None)
     }
 
-    /// Copies the framebuffer as RGBA.
+    /// Copies the current picture as RGBA.
     pub fn framebuffer_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let fb = self.framebuffer?;
-        let mut data = vec![0u8; fb.size() as usize];
-        self.shared.mem.read(fb.base, &mut data).ok()?;
-        for px in data.chunks_exact_mut(4) {
-            px.swap(0, 2); // BGRX -> RGBX
-            px[3] = 0xFF;
+        match &self.display {
+            Display::None => None,
+            Display::Vga(vga) => vga.lock().unwrap().snapshot(),
+            Display::Linear(fb) => {
+                let mut data = vec![0u8; fb.size() as usize];
+                self.shared.mem.read(fb.base, &mut data).ok()?;
+                for px in data.chunks_exact_mut(4) {
+                    px.swap(0, 2); // BGRX -> RGBX
+                    px[3] = 0xFF;
+                }
+                Some((fb.width, fb.height, data))
+            }
         }
-        Some((fb.width, fb.height, data))
     }
 
     pub fn cpus(&self) -> u32 {
         self.shared.cpus
     }
 }
+
+/// Delivers frames from the NAT thread into the virtio-net RX queue.
+fn guest_frame_sink(transport: Arc<Mutex<VirtioPci>>, rx: RxQueue) -> nat::FrameSink {
+    Box::new(move |frame| {
+        Net::queue_frame(&rx, frame);
+        transport.lock().unwrap().kick(0);
+    })
+}
+
+#[allow(dead_code)]
+fn _assert_pci_device(_: &dyn PciDevice) {}
 
 impl Shared {
     fn request_stop(&self, reason: StopReason) {

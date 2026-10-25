@@ -20,6 +20,27 @@ impl Rtc {
     }
 }
 
+impl Rtc {
+    /// RTC whose CMOS also reports the memory size (read by firmware).
+    pub fn with_memory(low_end: u64, high_size: u64) -> Self {
+        let mut rtc = Rtc::new();
+        let set16 = |n: &mut [u8; 128], i: usize, v: u64| {
+            let v = v.min(0xFFFF) as u16;
+            n[i..i + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        set16(&mut rtc.nvram, 0x15, 640);
+        let ext_kb = low_end.saturating_sub(1 << 20) >> 10;
+        set16(&mut rtc.nvram, 0x17, ext_kb);
+        set16(&mut rtc.nvram, 0x30, ext_kb);
+        set16(&mut rtc.nvram, 0x34, low_end.saturating_sub(16 << 20) >> 16);
+        let high = (high_size >> 16).min(0xFF_FFFF);
+        rtc.nvram[0x5B] = high as u8;
+        rtc.nvram[0x5C] = (high >> 8) as u8;
+        rtc.nvram[0x5D] = (high >> 16) as u8;
+        rtc
+    }
+}
+
 impl Default for Rtc {
     fn default() -> Self {
         Self::new()

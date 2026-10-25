@@ -5,4 +5,3 @@ pub mod ioapic;
 pub mod legacy;
 pub mod rtc;
 pub mod serial;
-pub mod virtio_blk;

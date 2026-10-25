@@ -2,51 +2,52 @@
 //! stdout. Usage: boot_linux <bzImage> [initrd] [seconds] [extra cmdline]
 //!
 //! Environment: `VC_CPUS` (vCPU count), `VC_DISK` (attach .vhdx/.img),
-//! `VC_FB` (enable framebuffer), `VC_INPUT` ("cmd1;cmd2" typed after 3 s).
+//! `VC_FB` (enable framebuffer), `VC_NET` (NAT network),
+//! `VC_INPUT` ("cmd1;cmd2" typed after `VC_INPUT_DELAY` s, default 3).
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::Arc;
-    use vc_whpx::vm::{StopReason, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskSpec, NetSpec, StopReason, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     let kernel = std::fs::read(&args[1])?;
     let initrd = args.get(2).filter(|s| !s.is_empty()).map(std::fs::read).transpose()?;
     let seconds: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
-    let extra = args.get(4).cloned().unwrap_or_default();
+    let cmdline = args.get(4).cloned().unwrap_or_default();
+    let env = |k: &str| std::env::var(k).ok();
 
     let vm = Vm::new(&VmSpec {
-        cpus: std::env::var("VC_CPUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+        uuid: [7; 16],
+        cpus: env("VC_CPUS").and_then(|v| v.parse().ok()).unwrap_or(1),
         memory_mib: 512,
-        kernel,
-        initrd,
-        cmdline: extra,
-        framebuffer: std::env::var("VC_FB").ok().map(|_| (1024, 768)),
-        disks: std::env::var("VC_DISK")
-            .ok()
-            .map(|p| vc_whpx::vm::DiskSpec {
+        boot: BootSpec::Linux { kernel, initrd, cmdline },
+        graphics: env("VC_FB").is_some(),
+        serial_sink: Arc::new(|b: &[u8]| {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(b);
+            let _ = out.flush();
+        }),
+        disks: env("VC_DISK")
+            .map(|p| DiskSpec {
                 format: if p.ends_with(".vhdx") { vc_disk::NativeFormat::Vhdx } else { vc_disk::NativeFormat::Raw },
                 path: p.into(),
                 read_only: false,
             })
             .into_iter()
             .collect(),
-        serial_sink: Arc::new(|b: &[u8]| {
-            let mut out = std::io::stdout().lock();
-            let _ = out.write_all(b);
-            let _ = out.flush();
-        }),
+        network: env("VC_NET").map(|_| NetSpec { mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], tcp_forwards: vec![(18022, 22)] }),
     })?;
     vm.start()?;
-    // Optional scripted console input: VC_INPUT="cmd1;cmd2", sent after 3 s.
-    if let Ok(script) = std::env::var("VC_INPUT") {
+    if let Some(script) = env("VC_INPUT") {
+        let delay: u64 = env("VC_INPUT_DELAY").and_then(|v| v.parse().ok()).unwrap_or(3);
         let vm = vm.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_secs(delay));
             for cmd in script.split(';') {
                 vm.serial_input(format!("{cmd}\r").as_bytes());
-                std::thread::sleep(std::time::Duration::from_millis(700));
+                std::thread::sleep(std::time::Duration::from_millis(900));
             }
         });
     }

@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use vc_core::runtime::{self, Launch, Ports};
 use vc_core::{
-    AcceleratorStatus, Backend, BackendInfo, BackendKind, NetworkMode, StartOptions, VmBundle,
+    AcceleratorStatus, Backend, BackendInfo, BackendKind, Firmware, NetworkMode, Protocol, StartOptions,
+    VmBundle,
 };
 
 pub const VMM_BINARY: &str = "virtualcraft-vmm";
@@ -76,12 +77,16 @@ impl Backend for NativeBackend {
         }
         let cfg = &vm.config;
         if cfg.boot.kernel.is_none() {
-            problems.push(
-                "Das native Backend startet Linux direkt über einen Kernel (bzImage). \
-                 Bitte unter „Boot“ einen Kernel angeben – für ISO-Installationen und \
-                 Windows-Gäste das QEMU-Backend verwenden."
-                    .into(),
-            );
+            // Firmware boot: native only with UEFI (OVMF).
+            if cfg.hardware.firmware != Firmware::Uefi {
+                problems.push(
+                    "Nativ wird nur UEFI-Boot unterstützt – Firmware auf UEFI stellen \
+                     (oder einen Linux-Kernel für den Direktstart angeben)"
+                        .into(),
+                );
+            } else if crate::firmware::locate().is_none() {
+                problems.push(crate::firmware::missing_hint());
+            }
         }
         for d in &cfg.disks {
             if crate::native_disk_format(d.format).is_none() {
@@ -91,8 +96,8 @@ impl Backend for NativeBackend {
                 ));
             }
         }
-        if cfg.disks.len() > 9 {
-            problems.push("Nativ werden höchstens 9 Disks unterstützt".into());
+        if cfg.disks.len() + cfg.boot.iso.is_some() as usize > 16 {
+            problems.push("Nativ werden höchstens 16 Disks unterstützt".into());
         }
         problems
     }
@@ -130,11 +135,15 @@ impl Backend for NativeBackend {
 /// Notes about features the native backend ignores for this VM.
 pub fn native_notes(vm: &VmBundle) -> Vec<String> {
     let mut notes = Vec::new();
-    if vm.config.network.mode != NetworkMode::None {
-        notes.push("Netzwerk wird vom nativen Backend noch nicht emuliert".into());
+    let cfg = &vm.config;
+    if cfg.network.mode == NetworkMode::User && cfg.network.forwards.iter().any(|f| f.protocol == Protocol::Udp) {
+        notes.push("UDP-Portweiterleitungen werden nativ noch nicht unterstützt (nur TCP)".into());
     }
-    if vm.config.boot.iso.is_some() {
+    if cfg.boot.iso.is_some() && cfg.boot.kernel.is_some() {
         notes.push("ISO-Image wird beim nativen Kernel-Start ignoriert".into());
+    }
+    if cfg.boot.kernel.is_none() {
+        notes.push("Nativer UEFI-Boot: Disks erscheinen als VirtIO – Windows-Setup braucht dafür VirtIO-Treiber".into());
     }
     notes
 }

@@ -12,12 +12,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use vc_core::config::DisplayMode;
+use vc_core::config::{BootOrder, DisplayMode, NetworkMode, Protocol};
 use vc_core::{runtime, VmBundle};
 
-use crate::native_disk_format;
-use crate::vm::{DiskSpec, RunState, StopReason, Vm, VmSpec};
-use crate::{keymap, png};
+use crate::vm::{BootSpec, DiskSpec, NetSpec, RunState, StopReason, Vm, VmSpec};
+use crate::{firmware, keymap, native_disk_format, png};
 
 pub struct VmmArgs {
     pub bundle: PathBuf,
@@ -26,25 +25,46 @@ pub struct VmmArgs {
     pub serial_port: u16,
 }
 
-/// Default framebuffer size for graphical native VMs.
-pub const FRAMEBUFFER_SIZE: (u32, u32) = (1024, 768);
-
 type CurrentVm = Arc<Mutex<Option<Arc<Vm>>>>;
+
+/// Locally administered MAC derived from the VM id (stable across starts).
+pub fn mac_for(id: &[u8; 16]) -> [u8; 6] {
+    [0x52, 0x54, 0x00, id[0], id[1], id[2]]
+}
 
 fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Result<VmSpec> {
     let cfg = &bundle.config;
-    let kernel_path = cfg
-        .boot
-        .kernel
-        .as_ref()
-        .context("kein Kernel konfiguriert (nativer Backend benötigt Linux-Direktstart)")?;
-    let kernel = std::fs::read(bundle.resolve(kernel_path))
-        .with_context(|| format!("Kernel {} lesen", kernel_path.display()))?;
-    let initrd = match &cfg.boot.initrd {
-        Some(p) => Some(std::fs::read(bundle.resolve(p)).with_context(|| format!("Initrd {} lesen", p.display()))?),
-        None => None,
+    let boot = match &cfg.boot.kernel {
+        Some(kernel_path) => {
+            let kernel = std::fs::read(bundle.resolve(kernel_path))
+                .with_context(|| format!("Kernel {} lesen", kernel_path.display()))?;
+            let initrd = match &cfg.boot.initrd {
+                Some(p) => Some(std::fs::read(bundle.resolve(p)).with_context(|| format!("Initrd {} lesen", p.display()))?),
+                None => None,
+            };
+            let mut cmdline = cfg.boot.cmdline.clone();
+            if cmdline.trim().is_empty() && !cfg.disks.is_empty() {
+                cmdline = "root=/dev/vda rw".into();
+            }
+            BootSpec::Linux { kernel, initrd, cmdline }
+        }
+        None => {
+            let fw = firmware::locate().with_context(firmware::missing_hint)?;
+            let vars_path = bundle.nvram_dir().join("efivars.fd");
+            if !vars_path.exists() {
+                std::fs::create_dir_all(bundle.nvram_dir())?;
+                std::fs::copy(&fw.vars_template, &vars_path).context("UEFI-Variablen anlegen")?;
+            }
+            eprintln!("UEFI-Firmware: {}", fw.code.display());
+            BootSpec::Uefi {
+                code: std::fs::read(&fw.code).context("UEFI-Firmware lesen")?,
+                vars: std::fs::read(&vars_path).context("UEFI-Variablen lesen")?,
+                vars_path,
+            }
+        }
     };
-    let disks = cfg
+
+    let mut disks = cfg
         .disks
         .iter()
         .map(|d| {
@@ -56,19 +76,41 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut cmdline = cfg.boot.cmdline.clone();
-    if cmdline.trim().is_empty() && !disks.is_empty() {
-        cmdline = "root=/dev/vda rw".into();
+    // Installation media: the ISO is attached as read-only virtio disk;
+    // UEFI boots it via El Torito or its hybrid GPT.
+    if let (Some(iso), true) = (&cfg.boot.iso, matches!(boot, BootSpec::Uefi { .. })) {
+        let iso = DiskSpec {
+            path: bundle.resolve(iso),
+            format: vc_disk::NativeFormat::Raw,
+            read_only: true,
+        };
+        if cfg.boot.order == BootOrder::CdromFirst || disks.is_empty() {
+            disks.insert(0, iso);
+        } else {
+            disks.push(iso);
+        }
     }
+
+    let network = (cfg.network.mode == NetworkMode::User).then(|| NetSpec {
+        mac: mac_for(cfg.id.as_bytes()),
+        tcp_forwards: cfg
+            .network
+            .forwards
+            .iter()
+            .filter(|f| f.protocol == Protocol::Tcp)
+            .map(|f| (f.host_port, f.guest_port))
+            .collect(),
+    });
+
     Ok(VmSpec {
+        uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
         memory_mib: cfg.hardware.memory_mib,
-        kernel,
-        initrd,
-        cmdline,
-        framebuffer: (cfg.display.mode == DisplayMode::Graphical).then_some(FRAMEBUFFER_SIZE),
+        boot,
+        graphics: cfg.display.mode == DisplayMode::Graphical,
         serial_sink: sink,
         disks,
+        network,
     })
 }
 
@@ -280,7 +322,7 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
             Ok(json!({
                 "backend": "native",
                 "cpus": vm.cpus(),
-                "framebuffer": vm.framebuffer().map(|f| json!({"width": f.width, "height": f.height})),
+                "display": vm.has_display(),
             }))
         }
         other => bail!("Befehl {other} wird nicht unterstützt"),

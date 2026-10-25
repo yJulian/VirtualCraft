@@ -73,6 +73,8 @@ pub mod map_flags {
     pub const WRITE: u32 = 0x2;
     pub const EXECUTE: u32 = 0x4;
     pub const RWX: u32 = READ | WRITE | EXECUTE;
+    /// ROM: reads/execution direct, writes cause a memory access exit.
+    pub const ROM: u32 = READ | EXECUTE;
 }
 
 pub mod exit_reason {
@@ -381,6 +383,7 @@ pub struct Api {
     pub delete_partition: unsafe extern "system" fn(Handle) -> Hresult,
     pub set_partition_property: unsafe extern "system" fn(Handle, u32, *const c_void, u32) -> Hresult,
     pub map_gpa_range: unsafe extern "system" fn(Handle, *mut c_void, u64, u64, u32) -> Hresult,
+    pub unmap_gpa_range: unsafe extern "system" fn(Handle, u64, u64) -> Hresult,
     pub create_virtual_processor: unsafe extern "system" fn(Handle, u32, u32) -> Hresult,
     pub delete_virtual_processor: unsafe extern "system" fn(Handle, u32) -> Hresult,
     pub run_virtual_processor: unsafe extern "system" fn(Handle, u32, *mut c_void, u32) -> Hresult,
@@ -450,6 +453,7 @@ fn load() -> Result<Api, String> {
             delete_partition: symbol(hv, "WHvDeletePartition")?,
             set_partition_property: symbol(hv, "WHvSetPartitionProperty")?,
             map_gpa_range: symbol(hv, "WHvMapGpaRange")?,
+            unmap_gpa_range: symbol(hv, "WHvUnmapGpaRange")?,
             create_virtual_processor: symbol(hv, "WHvCreateVirtualProcessor")?,
             delete_virtual_processor: symbol(hv, "WHvDeleteVirtualProcessor")?,
             run_virtual_processor: symbol(hv, "WHvRunVirtualProcessor")?,

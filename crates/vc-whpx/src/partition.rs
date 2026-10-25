@@ -73,6 +73,22 @@ impl Partition {
         check(hr, &format!("WHvSetPartitionProperty({code:#x})"))
     }
 
+    /// Maps host memory into the guest.
+    ///
+    /// # Safety
+    /// `host` must point to `size` bytes that stay valid until the range is
+    /// unmapped or the partition is dropped.
+    pub unsafe fn map_range(&self, host: *mut u8, gpa: u64, size: u64, flags: u32) -> Result<()> {
+        let hr = (self.api.map_gpa_range)(self.handle, host as _, gpa, size, flags);
+        check(hr, &format!("WHvMapGpaRange({gpa:#x}, {size:#x})"))
+    }
+
+    pub fn unmap_range(&self, gpa: u64, size: u64) -> Result<()> {
+        // SAFETY: handle is valid.
+        let hr = unsafe { (self.api.unmap_gpa_range)(self.handle, gpa, size) };
+        check(hr, &format!("WHvUnmapGpaRange({gpa:#x}, {size:#x})"))
+    }
+
     pub fn map_memory(&self, mem: &GuestMemory) -> Result<()> {
         for (gpa, size, host) in mem.regions() {
             // SAFETY: host range is a live VirtualAlloc allocation of `size` bytes

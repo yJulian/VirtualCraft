@@ -6,6 +6,7 @@
 //! (16550 UART, IOAPIC, virtio-mmio block device, linear framebuffer).
 
 pub mod backend;
+pub mod firmware;
 #[cfg(windows)]
 mod keymap;
 #[cfg(windows)]
@@ -27,6 +28,8 @@ pub fn native_disk_format(format: vc_core::DiskFormat) -> Option<vc_disk::Native
 #[cfg(windows)]
 mod acpi;
 #[cfg(windows)]
+mod aml;
+#[cfg(windows)]
 pub mod boot;
 #[cfg(windows)]
 pub mod bus;
@@ -42,6 +45,18 @@ pub mod partition;
 pub mod sys;
 #[cfg(windows)]
 pub mod vm;
+#[cfg(windows)]
+mod flash;
+#[cfg(windows)]
+mod fw_cfg;
+#[cfg(windows)]
+pub mod nat;
+#[cfg(windows)]
+pub mod pci;
+#[cfg(windows)]
+mod vga;
+#[cfg(windows)]
+pub mod virtio;
 
 /// Result of probing the host for WHPX support.
 #[derive(Debug, Clone)]

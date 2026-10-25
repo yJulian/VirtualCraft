@@ -1,31 +1,37 @@
-//! Minimal ACPI tables: RSDP → XSDT → { FADT → DSDT, MADT }.
+//! ACPI tables: RSDP → XSDT → { FADT → (FACS, DSDT), MADT }.
 //!
-//! * MADT describes the CPUs (local APICs) and the IOAPIC.
-//! * FADT describes a classic (non hardware-reduced) PM1 register block in
-//!   I/O space, so Linux keeps the ISA interrupts 0-15. ACPI is permanently
-//!   enabled (no SMI command port). The DSDT declares `\_S5`, so a guest
-//!   `poweroff` ends up as a write to the PM1 control register.
+//! The FADT describes the PIIX4-style PM block at [`PM_IO_BASE`] (event,
+//! control and a 32-bit PM timer) and the 0xCF9 reset register; the DSDT
+//! declares `\_S5` so a guest `poweroff` writes SLP_TYP/SLP_EN to PM1a_CNT.
+//!
+//! Tables are built position independent: for direct kernel boot they are
+//! written to fixed guest addresses, for UEFI they are handed to OVMF
+//! through `fw_cfg` with a table-loader script.
 
 use anyhow::Result;
 
+use crate::aml::{self, Resources};
 use crate::devices::ioapic::IOAPIC_BASE;
+use crate::pci;
+use crate::fw_cfg::{FwCfg, TableLoader};
 use crate::memory::GuestMemory;
+pub use crate::pci::PM_IO_BASE;
 
-pub const ACPI_BASE: u64 = 0xE_0000;
-/// PM1a event block (status + enable, 4 bytes), control block (2 bytes) and
-/// reset register, all inside one 9 byte I/O window.
-pub const PM_BASE_PORT: u16 = 0x600;
 pub const PM1_EVT_OFFSET: u16 = 0;
 pub const PM1_CNT_OFFSET: u16 = 4;
-pub const RESET_OFFSET: u16 = 8;
-pub const PM_PORT_COUNT: u16 = 9;
-pub const RESET_VALUE: u8 = 0x1;
+pub const PM_TMR_OFFSET: u16 = 8;
+pub const PM_PORT_COUNT: u16 = 12;
 pub const SCI_IRQ: u8 = 9;
 /// SLP_TYP value we declare for S5 in the DSDT.
 pub const S5_SLEEP_TYPE: u16 = 5;
 
+/// Fixed location for direct kernel boot (below the MP table at 0xF0000).
+pub const ACPI_BASE: u64 = 0xE_0000;
+
 const OEM_ID: &[u8; 6] = b"VCRAFT";
 const OEM_TABLE_ID: &[u8; 8] = b"VCRAFTVM";
+const RSDP_FILE: &str = "etc/acpi/rsdp";
+const TABLES_FILE: &str = "etc/acpi/tables";
 
 fn checksum(bytes: &[u8]) -> u8 {
     0u8.wrapping_sub(bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b)))
@@ -43,12 +49,9 @@ fn header(signature: &[u8; 4], revision: u8) -> Vec<u8> {
     h
 }
 
-fn finish(mut table: Vec<u8>) -> Vec<u8> {
+fn set_len(table: &mut [u8]) {
     let len = table.len() as u32;
     table[4..8].copy_from_slice(&len.to_le_bytes());
-    table[9] = 0;
-    table[9] = checksum(&table);
-    table
 }
 
 /// Generic Address Structure for an I/O port range.
@@ -56,51 +59,87 @@ fn gas_io(port: u16, bit_width: u8, access_size: u8) -> [u8; 12] {
     let mut g = [0u8; 12];
     g[0] = 1; // system I/O
     g[1] = bit_width;
-    g[3] = access_size; // 1 = byte, 2 = word
+    g[3] = access_size; // 1 = byte, 2 = word, 3 = dword
     g[4..12].copy_from_slice(&(port as u64).to_le_bytes());
     g
 }
 
-fn dsdt() -> Vec<u8> {
-    let mut t = header(b"DSDT", 2);
-    // Name (\_S5, Package () { 5, 5 })
-    let typ = S5_SLEEP_TYPE as u8;
-    t.extend_from_slice(&[
-        0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, typ, 0x0A, typ,
-    ]);
-    finish(t)
+fn facs() -> Vec<u8> {
+    let mut t = vec![0u8; 64];
+    t[0..4].copy_from_slice(b"FACS");
+    t[4..8].copy_from_slice(&64u32.to_le_bytes());
+    t[32] = 2; // version
+    t
 }
 
-fn fadt(dsdt_addr: u64) -> Vec<u8> {
+/// DSDT: PCI root bridge (resources + INTx routing) and `\_S5`.
+fn dsdt(pci_mem_start: u32) -> Vec<u8> {
+    let crs = Resources::default()
+        .bus_numbers(0, 0xFF)
+        .io_fixed(pci::CONFIG_ADDRESS_PORT, 8)
+        .io_window(0x0000, 0x0CF7)
+        .io_window(0x0D00, 0xFFFF)
+        .mem32_window(0x000A_0000, 0x000B_FFFF)
+        .mem32_window(pci_mem_start, 0xFEBF_FFFF)
+        .finish();
+    let mut prt = Vec::new();
+    for slot in 1u8..32 {
+        for pin in 0u8..4 {
+            prt.push(aml::package(&[
+                aml::integer(((slot as u64) << 16) | 0xFFFF),
+                aml::integer(pin as u64),
+                aml::integer(0),
+                aml::integer(pci::intx_gsi(slot, pin) as u64),
+            ]));
+        }
+    }
+    let mut pci0 = Vec::new();
+    pci0.extend(aml::name("_HID", aml::eisa_id("PNP0A03")));
+    pci0.extend(aml::name("_ADR", aml::integer(0)));
+    pci0.extend(aml::name("_UID", aml::integer(0)));
+    pci0.extend(aml::name("_CRS", crs));
+    pci0.extend(aml::name("_PRT", aml::package(&prt)));
+
+    let mut t = header(b"DSDT", 2);
+    t.extend(aml::scope_root("_SB_", &aml::device("PCI0", &pci0)));
+    // Name (\_S5, Package () { 5, 5 })
+    let typ = S5_SLEEP_TYPE as u8;
+    t.extend_from_slice(&[0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, typ, 0x0A, typ]);
+    set_len(&mut t);
+    t
+}
+
+fn fadt() -> Vec<u8> {
     let mut t = header(b"FACP", 6);
     t.resize(276, 0);
-    let evt = PM_BASE_PORT + PM1_EVT_OFFSET;
-    let cnt = PM_BASE_PORT + PM1_CNT_OFFSET;
-    let reset = PM_BASE_PORT + RESET_OFFSET;
-    t[40..44].copy_from_slice(&(dsdt_addr as u32).to_le_bytes());
+    let evt = PM_IO_BASE + PM1_EVT_OFFSET;
+    let cnt = PM_IO_BASE + PM1_CNT_OFFSET;
+    let tmr = PM_IO_BASE + PM_TMR_OFFSET;
     t[46..48].copy_from_slice(&(SCI_IRQ as u16).to_le_bytes());
     // SMI_CMD = 0: ACPI mode is always on.
     t[56..60].copy_from_slice(&(evt as u32).to_le_bytes()); // PM1a_EVT_BLK
     t[64..68].copy_from_slice(&(cnt as u32).to_le_bytes()); // PM1a_CNT_BLK
+    t[76..80].copy_from_slice(&(tmr as u32).to_le_bytes()); // PM_TMR_BLK
     t[88] = 4; // PM1_EVT_LEN
     t[89] = 2; // PM1_CNT_LEN
-    t[96..98].copy_from_slice(&101u16.to_le_bytes()); // P_LVL2_LAT: C2 unsupported
-    t[98..100].copy_from_slice(&1001u16.to_le_bytes()); // P_LVL3_LAT: C3 unsupported
+    t[91] = 4; // PM_TMR_LEN
+    t[96..98].copy_from_slice(&101u16.to_le_bytes()); // C2 unsupported
+    t[98..100].copy_from_slice(&1001u16.to_le_bytes()); // C3 unsupported
     t[108] = 0x32; // CENTURY register in CMOS
-    // IAPC_BOOT_ARCH: legacy devices + 8042 present.
-    t[109..111].copy_from_slice(&0x0003u16.to_le_bytes());
-    // Flags: WBINVD | PROC_C1 | PWR_BUTTON (control method, i.e. none fixed)
-    //        | SLP_BUTTON | RESET_REG_SUP
-    let flags: u32 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 10);
+    t[109..111].copy_from_slice(&0x0003u16.to_le_bytes()); // legacy devices + 8042
+    // WBINVD | PROC_C1 | SLP_BUTTON (none) | TMR_VAL_EXT | RESET_REG_SUP;
+    // PWR_BUTTON (bit 4) clear = fixed-feature power button present.
+    let flags: u32 = (1 << 0) | (1 << 2) | (1 << 5) | (1 << 8) | (1 << 10);
     t[112..116].copy_from_slice(&flags.to_le_bytes());
-    t[116..128].copy_from_slice(&gas_io(reset, 8, 1));
-    t[128] = RESET_VALUE;
+    t[116..128].copy_from_slice(&gas_io(crate::pci::RESET_CONTROL_PORT, 8, 1));
+    t[128] = 0x06; // reset value for 0xCF9
     t[131] = 5; // FADT minor version
-    t[140..148].copy_from_slice(&dsdt_addr.to_le_bytes());
     t[148..160].copy_from_slice(&gas_io(evt, 32, 2)); // X_PM1a_EVT_BLK
     t[172..184].copy_from_slice(&gas_io(cnt, 16, 2)); // X_PM1a_CNT_BLK
+    t[208..220].copy_from_slice(&gas_io(tmr, 32, 3)); // X_PM_TMR_BLK
     t[268..276].copy_from_slice(b"VCRAFTHV");
-    finish(t)
+    set_len(&mut t);
+    t
 }
 
 fn madt(cpus: u32) -> Vec<u8> {
@@ -109,11 +148,9 @@ fn madt(cpus: u32) -> Vec<u8> {
     // PCAT_COMPAT: the 8259 stand-in exists (and gets masked by the guest).
     t.extend_from_slice(&1u32.to_le_bytes());
     for cpu in 0..cpus {
-        // Processor Local APIC
         t.extend_from_slice(&[0, 8, cpu as u8, cpu as u8]);
         t.extend_from_slice(&1u32.to_le_bytes()); // enabled
     }
-    // I/O APIC
     t.extend_from_slice(&[1, 12, cpus as u8, 0]);
     t.extend_from_slice(&(IOAPIC_BASE as u32).to_le_bytes());
     t.extend_from_slice(&0u32.to_le_bytes()); // GSI base
@@ -123,41 +160,126 @@ fn madt(cpus: u32) -> Vec<u8> {
     t.extend_from_slice(&0u16.to_le_bytes());
     t.extend_from_slice(&[2, 10, 0, SCI_IRQ]);
     t.extend_from_slice(&(SCI_IRQ as u32).to_le_bytes());
-    t.extend_from_slice(&0x000Du16.to_le_bytes()); // active high, level
+    t.extend_from_slice(&0x000Du16.to_le_bytes());
     // Local APIC NMI on LINT1 for all processors
     t.extend_from_slice(&[4, 6, 0xFF, 0, 0, 1]);
-    finish(t)
+    set_len(&mut t);
+    t
 }
 
-/// Writes all tables starting at [`ACPI_BASE`].
-pub fn write(mem: &GuestMemory, cpus: u32) -> Result<()> {
-    let rsdp_addr = ACPI_BASE;
-    let mut cursor = ACPI_BASE + 0x40;
-    let mut place = |table: &[u8]| -> Result<u64> {
-        let addr = cursor;
-        mem.write(addr, table)?;
-        cursor = (cursor + table.len() as u64 + 0xF) & !0xF;
-        Ok(addr)
-    };
+/// Position-independent ACPI tables.
+pub struct AcpiTables {
+    rsdp: Vec<u8>,
+    tables: Vec<u8>,
+    /// (in_rsdp, offset, size): fields holding offsets into `tables`.
+    pointers: Vec<(bool, usize, u8)>,
+    /// (in_rsdp, result offset, start, len)
+    checksums: Vec<(bool, usize, usize, usize)>,
+}
 
-    let dsdt_addr = place(&dsdt())?;
-    let fadt_addr = place(&fadt(dsdt_addr))?;
-    let madt_addr = place(&madt(cpus))?;
+impl AcpiTables {
+    /// `pci_mem_start`: start of the 32-bit PCI memory window (end of low RAM).
+    pub fn build(cpus: u32, pci_mem_start: u32) -> Self {
+        let mut tables = Vec::new();
+        let mut pointers = Vec::new();
+        let mut checksums = Vec::new();
+        let place = |tables: &mut Vec<u8>, t: Vec<u8>, align: usize| -> usize {
+            while tables.len() % align != 0 {
+                tables.push(0);
+            }
+            let off = tables.len();
+            tables.extend_from_slice(&t);
+            off
+        };
 
-    let mut xsdt = header(b"XSDT", 1);
-    for addr in [fadt_addr, madt_addr] {
-        xsdt.extend_from_slice(&addr.to_le_bytes());
+        let facs_off = place(&mut tables, facs(), 64);
+        let dsdt_t = dsdt(pci_mem_start);
+        let dsdt_len = dsdt_t.len();
+        let dsdt_off = place(&mut tables, dsdt_t, 8);
+        checksums.push((false, dsdt_off + 9, dsdt_off, dsdt_len));
+
+        let mut f = fadt();
+        f[36..40].copy_from_slice(&(facs_off as u32).to_le_bytes());
+        f[40..44].copy_from_slice(&(dsdt_off as u32).to_le_bytes());
+        f[140..148].copy_from_slice(&(dsdt_off as u64).to_le_bytes());
+        let fadt_len = f.len();
+        let fadt_off = place(&mut tables, f, 8);
+        pointers.push((false, fadt_off + 36, 4));
+        pointers.push((false, fadt_off + 40, 4));
+        pointers.push((false, fadt_off + 140, 8));
+        checksums.push((false, fadt_off + 9, fadt_off, fadt_len));
+
+        let m = madt(cpus);
+        let madt_len = m.len();
+        let madt_off = place(&mut tables, m, 8);
+        checksums.push((false, madt_off + 9, madt_off, madt_len));
+
+        let mut x = header(b"XSDT", 1);
+        for t in [fadt_off, madt_off] {
+            x.extend_from_slice(&(t as u64).to_le_bytes());
+        }
+        set_len(&mut x);
+        let xsdt_len = x.len();
+        let xsdt_off = place(&mut tables, x, 8);
+        pointers.push((false, xsdt_off + 36, 8));
+        pointers.push((false, xsdt_off + 44, 8));
+        checksums.push((false, xsdt_off + 9, xsdt_off, xsdt_len));
+
+        let mut rsdp = vec![0u8; 36];
+        rsdp[0..8].copy_from_slice(b"RSD PTR ");
+        rsdp[9..15].copy_from_slice(OEM_ID);
+        rsdp[15] = 2; // ACPI 2.0+
+        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+        rsdp[24..32].copy_from_slice(&(xsdt_off as u64).to_le_bytes());
+        pointers.push((true, 24, 8));
+        checksums.push((true, 8, 0, 20));
+        checksums.push((true, 32, 0, 36));
+
+        AcpiTables {
+            rsdp,
+            tables,
+            pointers,
+            checksums,
+        }
     }
-    let xsdt_addr = place(&finish(xsdt))?;
 
-    let mut rsdp = [0u8; 36];
-    rsdp[0..8].copy_from_slice(b"RSD PTR ");
-    rsdp[9..15].copy_from_slice(OEM_ID);
-    rsdp[15] = 2; // ACPI 2.0+
-    rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
-    rsdp[24..32].copy_from_slice(&xsdt_addr.to_le_bytes());
-    rsdp[8] = checksum(&rsdp[0..20]);
-    rsdp[32] = checksum(&rsdp);
-    mem.write(rsdp_addr, &rsdp)?;
-    Ok(())
+    /// Patches pointers for fixed addresses and writes everything to RAM.
+    pub fn write_to_memory(&self, mem: &GuestMemory, rsdp_addr: u64, tables_addr: u64) -> Result<()> {
+        let mut rsdp = self.rsdp.clone();
+        let mut tables = self.tables.clone();
+        for &(in_rsdp, off, size) in &self.pointers {
+            let buf = if in_rsdp { &mut rsdp } else { &mut tables };
+            let n = size as usize;
+            let mut v = [0u8; 8];
+            v[..n].copy_from_slice(&buf[off..off + n]);
+            let patched = u64::from_le_bytes(v) + tables_addr;
+            buf[off..off + n].copy_from_slice(&patched.to_le_bytes()[..n]);
+        }
+        for &(in_rsdp, result, start, len) in &self.checksums {
+            let buf = if in_rsdp { &mut rsdp } else { &mut tables };
+            buf[result] = 0;
+            buf[result] = checksum(&buf[start..start + len]);
+        }
+        mem.write(rsdp_addr, &rsdp)?;
+        mem.write(tables_addr, &tables)?;
+        Ok(())
+    }
+
+    /// Hands the tables to the firmware via fw_cfg (QEMU table-loader ABI).
+    pub fn add_to_fw_cfg(&self, fw: &mut FwCfg) {
+        let mut loader = TableLoader::default();
+        loader.allocate(RSDP_FILE, 16, true);
+        loader.allocate(TABLES_FILE, 64, false);
+        for &(in_rsdp, off, size) in &self.pointers {
+            let dst = if in_rsdp { RSDP_FILE } else { TABLES_FILE };
+            loader.add_pointer(dst, TABLES_FILE, off as u32, size);
+        }
+        for &(in_rsdp, result, start, len) in &self.checksums {
+            let file = if in_rsdp { RSDP_FILE } else { TABLES_FILE };
+            loader.add_checksum(file, result as u32, start as u32, len as u32);
+        }
+        fw.add_file(RSDP_FILE, self.rsdp.clone());
+        fw.add_file(TABLES_FILE, self.tables.clone());
+        fw.add_file("etc/table-loader", loader.into_bytes());
+    }
 }

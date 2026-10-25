@@ -174,6 +174,10 @@ pub fn load_linux(mem: &GuestMemory, layout: &MemoryLayout, image: &BootImage) -
         (BIOS_START, 0x10_0000 - BIOS_START, E820_RESERVED),
         (0x10_0000, layout.low_end - 0x10_0000, E820_RAM),
     ];
+    if let Some(fb) = image.framebuffer {
+        // Keep PCI resource allocation away from the framebuffer.
+        e820.push((fb.base, (fb.size() + 0xFFF) & !0xFFF, E820_RESERVED));
+    }
     if layout.high_size > 0 {
         e820.push((HIGH_MEM_START, layout.high_size, E820_RAM));
     }

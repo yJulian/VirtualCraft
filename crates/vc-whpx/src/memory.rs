@@ -114,6 +114,68 @@ impl GuestMemory {
     }
 }
 
+/// A page-aligned host buffer that can be mapped into the guest at a
+/// changing address (PCI BARs, firmware flash).
+pub struct HostBuffer {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: plain memory; see GuestMemory.
+unsafe impl Send for HostBuffer {}
+unsafe impl Sync for HostBuffer {}
+
+impl HostBuffer {
+    pub fn new(len: usize) -> Result<Self> {
+        // SAFETY: plain allocation call.
+        let ptr = unsafe {
+            sys::VirtualAlloc(std::ptr::null_mut(), len, sys::MEM_RESERVE | sys::MEM_COMMIT, sys::PAGE_READWRITE)
+        } as *mut u8;
+        if ptr.is_null() {
+            bail!("Speicher ({len} Bytes) konnte nicht reserviert werden");
+        }
+        Ok(HostBuffer { ptr, len })
+    }
+
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn read(&self, offset: usize, buf: &mut [u8]) {
+        let n = buf.len().min(self.len.saturating_sub(offset));
+        // SAFETY: bounds clamped above.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(offset), buf.as_mut_ptr(), n) };
+        buf[n..].fill(0xFF);
+    }
+
+    pub fn write(&self, offset: usize, data: &[u8]) {
+        let n = data.len().min(self.len.saturating_sub(offset));
+        // SAFETY: bounds clamped above.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), n) };
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut v = vec![0; self.len];
+        self.read(0, &mut v);
+        v
+    }
+}
+
+impl Drop for HostBuffer {
+    fn drop(&mut self) {
+        // SAFETY: allocated by VirtualAlloc in `new`.
+        unsafe { sys::VirtualFree(self.ptr as _, 0, sys::MEM_RELEASE) };
+    }
+}
+
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         for r in &self.regions {
