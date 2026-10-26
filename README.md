@@ -99,7 +99,8 @@ Hyper-V-VM der Generation 2. Damit gibt es, was WHPX nicht bietet:
 
 * **GPU-P** – ein Anteil der Host-GPU für den Gast (`Get-VMHostPartitionableGpu` muss die GPU listen). Für
   Windows-Gäste kopiert VirtualCraft vor jedem Start bei Bedarf den Host-Grafiktreiber in den Gast
-  (`System32\HostDriverStore`), auch nach Treiber-Updates.
+  (`System32\HostDriverStore`), auch nach Treiber-Updates. Maßgeblich ist das Paket, aus dem der laufende
+  Kernel-Treiber des Hosts stammt – ein Gast mit dem Benutzermodus-Treiber eines älteren Pakets meldet Code 43.
 * Secure Boot und ein virtuelles TPM für Windows-Gäste (Windows 11 ohne Setup-Ausnahmen).
 
 VirtualCraft legt die Hyper-V-VM beim ersten Start an (Konfiguration im Bundle unter `.runtime\hyperv`, Notiz
@@ -115,8 +116,8 @@ Hyper-V braucht Administratorrechte: Ohne weitere Einrichtung fragt Windows beim
 „Hyper-V-Administratoren“ auf; nach dem nächsten Anmelden starten VMs ohne Abfrage.
 
 Bisher getestet mit Intel Iris Xe auf Windows 11 (Build 26300): VM-Anlage, Treiber-Übertragung, Boot von einer
-VirtualCraft-VHDX, Vorschau, Tastatur, Herunterfahren. Ein Windows-Server-2022-Gast erkennt die GPU-Partition,
-der Treiber startet dort aber nicht (Code 43) – GPU-P ist für Windows-10/11-Clients als Gast vorgesehen.
+VirtualCraft-VHDX, Vorschau, Tastatur, Herunterfahren; in einem Windows-11-Gast läuft die GPU-Partition
+(„Intel Iris Xe Graphics“, Status OK).
 
 ## Formate
 

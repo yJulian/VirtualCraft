@@ -18,7 +18,15 @@ function Copy-GpuDriver($HostGpu, [string]$Vhd) {
     $pciId = "VEN_$($Matches[1])&DEV_$($Matches[2])"
     $driver = Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceID -like "PCI\$pciId*" } | Select-Object -First 1
     if (-not $driver) { throw "Treiber der Host-GPU ($pciId) nicht gefunden" }
-    $stamp = "$($driver.DriverProviderName) $($driver.DeviceName) $($driver.DriverVersion)"
+    # The package the running kernel driver comes from. The WMI file list can
+    # still point to an older package after a driver update, and a guest user
+    # mode driver that doesn't match the host kernel driver fails (code 43).
+    $service = (Get-PnpDeviceProperty -InstanceId $driver.DeviceID -KeyName DEVPKEY_Device_Service).Data
+    $kmd = (Get-CimInstance Win32_SystemDriver -Filter "Name='$service'").PathName -replace '^\\\?\?\\', ''
+    $storePrefix = "$env:SystemRoot\System32\DriverStore\"
+    if ($kmd -notlike "$storePrefix*") { throw "Kernel-Treiber der Host-GPU liegt nicht im DriverStore: $kmd" }
+    $activePackage = ($kmd.Substring($storePrefix.Length) -split '\\')[0..1] -join '\'
+    $stamp = "$($driver.DriverProviderName) $($driver.DeviceName) $($driver.DriverVersion) $activePackage"
 
     Log "Binde Gast-Disk ein, um den GPU-Treiber zu übertragen ..."
     $disk = Mount-VHD -Path $Vhd -Passthru | Get-Disk
@@ -48,16 +56,18 @@ function Copy-GpuDriver($HostGpu, [string]$Vhd) {
         $files = Get-CimInstance Win32_PnPSignedDriverCIMDataFile |
             Where-Object { $_.Antecedent.DeviceID -eq $driver.DeviceID } |
             ForEach-Object { $_.Dependent.Name }
-        $storePrefix = "$env:SystemRoot\System32\DriverStore\"
         $copied = @{}
+        $files = @("$storePrefix$activePackage") + @($files)
         foreach ($file in $files) {
             if ($file -like "$storePrefix*") {
                 # FileRepository\<package folder>: copy the whole package once
                 $package = ($file.Substring($storePrefix.Length) -split '\\')[0..1] -join '\'
                 if (-not $copied[$package]) {
                     $target = "$hostStore\$package"
+                    # Into the parent: merges into an existing package folder
+                    # instead of nesting a copy inside it.
                     New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
-                    Copy-Item -Path "$storePrefix$package" -Destination $target -Recurse -Force
+                    Copy-Item -Path "$storePrefix$package" -Destination (Split-Path $target) -Recurse -Force
                     $copied[$package] = $true
                 }
             } elseif (Test-Path $file) {
