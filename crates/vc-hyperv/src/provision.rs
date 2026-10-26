@@ -69,11 +69,15 @@ pub fn run_powershell(script: &str, dir: &Path, env: &[(&str, String)], log: &mu
 
 pub fn provision(vm: &VmBundle, log: &mut dyn FnMut(&str)) -> Result<Provisioned> {
     let cfg = &vm.config;
-    let disks: Vec<String> = cfg
-        .disks
-        .iter()
-        .map(|d| std::path::absolute(vm.resolve(&d.file)).map(|p| p.display().to_string()))
-        .collect::<std::io::Result<_>>()?;
+    let paths = |cdrom: bool| -> std::io::Result<Vec<String>> {
+        cfg.disks
+            .iter()
+            .filter(|d| d.cdrom == cdrom)
+            .map(|d| std::path::absolute(vm.resolve(&d.file)).map(|p| p.display().to_string()))
+            .collect()
+    };
+    let disks = paths(false)?;
+    let dvds = paths(true)?;
     let iso = match &cfg.boot.iso {
         Some(p) => std::path::absolute(vm.resolve(p))?.display().to_string(),
         None => String::new(),
@@ -86,6 +90,7 @@ pub fn provision(vm: &VmBundle, log: &mut dyn FnMut(&str)) -> Result<Provisioned
         ("VC_MEMORY_MB", cfg.hardware.memory_mib.max(512).to_string()),
         ("VC_DISKS", disks.join("\n")),
         ("VC_ISO", iso),
+        ("VC_DVDS", dvds.join("\n")),
         ("VC_CD_FIRST", flag(cfg.boot.order == BootOrder::CdromFirst || cfg.disks.is_empty())),
         ("VC_GPU", flag(cfg.hardware.gpu == GpuMode::Partition)),
         ("VC_WINDOWS", flag(cfg.os == OsType::Windows)),

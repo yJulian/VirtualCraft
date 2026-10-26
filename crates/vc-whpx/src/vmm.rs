@@ -86,11 +86,11 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
                     .with_context(|| format!("Disk-Format {} wird nativ nicht unterstützt", d.format.id()))?,
                 read_only: d.readonly,
                 bus: match d.interface {
-                    DiskInterface::Virtio => DiskBus::Virtio,
+                    DiskInterface::Virtio if !d.cdrom => DiskBus::Virtio,
                     // NVMe is not emulated natively; SATA works everywhere.
-                    DiskInterface::Sata | DiskInterface::Nvme => DiskBus::Sata,
+                    _ => DiskBus::Sata,
                 },
-                cdrom: false,
+                cdrom: d.cdrom,
             })
         })
         .collect::<Result<Vec<_>>>()?;

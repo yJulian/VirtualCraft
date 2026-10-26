@@ -408,7 +408,7 @@ mod tests {
             file: external.clone(),
             format: DiskFormat::Vhdx,
             interface: DiskInterface::Virtio,
-            readonly: false,
+            readonly: false, cdrom: false
         });
         let bundle = VmBundle::create(&tmp.join("src"), cfg).unwrap();
         fs::write(bundle.root.join("nvram.fd"), b"nv").unwrap();

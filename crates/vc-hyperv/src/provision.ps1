@@ -111,6 +111,10 @@ if ($env:VC_ISO) {
     Log "DVD: $env:VC_ISO"
     $dvd = Add-VMDvdDrive -VM $vm -Path $env:VC_ISO -Passthru
 }
+foreach ($path in ($env:VC_DVDS -split "`n" | Where-Object { $_ })) {
+    Log "DVD: $path"
+    Add-VMDvdDrive -VM $vm -Path $path | Out-Null
+}
 
 # Network: keep the adapter (stable MAC for the guest), only (dis)connect it.
 $nic = Get-VMNetworkAdapter -VM $vm | Select-Object -First 1
@@ -125,8 +129,13 @@ if ($env:VC_NETWORK -eq '1') {
 }
 
 # Firmware: Secure Boot + TPM for Windows (Windows 11 ready), off otherwise.
+# Only touch the firmware when it differs: once the vTPM is initialized,
+# Hyper-V rejects even setting the same Secure Boot template again.
+$firmware = Get-VMFirmware -VM $vm
 if ($env:VC_WINDOWS -eq '1') {
-    Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows
+    if ($firmware.SecureBoot -ne 'On' -or $firmware.SecureBootTemplate -ne 'MicrosoftWindows') {
+        Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows
+    }
     if (-not (Get-VMSecurity -VM $vm).TpmEnabled) {
         try {
             Set-VMKeyProtector -VM $vm -NewLocalKeyProtector
@@ -136,7 +145,7 @@ if ($env:VC_WINDOWS -eq '1') {
             Log "Hinweis: TPM nicht verfügbar ($($_.Exception.Message))"
         }
     }
-} else {
+} elseif ($firmware.SecureBoot -ne 'Off') {
     Set-VMFirmware -VM $vm -EnableSecureBoot Off
 }
 $order = @()

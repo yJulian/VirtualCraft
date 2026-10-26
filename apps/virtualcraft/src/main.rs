@@ -532,7 +532,8 @@ impl App {
             }
             for (i, d) in c.disks.iter().enumerate() {
                 let size = std::fs::metadata(vm.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or_else(|_| "fehlt!".into());
-                row(&format!("Disk {i}"), format!("{} ({}, {}, belegt {size})", d.file.display(), d.format.id(), d.interface.id()));
+                let kind = if d.cdrom { "CD/DVD" } else { d.interface.id() };
+                row(&format!("Disk {i}"), format!("{} ({}, {kind}, belegt {size})", d.file.display(), d.format.id()));
             }
             row("Netzwerk", c.network.mode.label().into());
             row("Bundle", vm.root.display().to_string());
@@ -660,7 +661,7 @@ impl App {
                     let rel = b.next_disk_path(format);
                     backends.create_disk(&b.resolve(&rel), format, size_gib << 30)?;
                     let interface = b.config.default_disk_interface();
-                    b.config.disks.push(vc_core::Disk { file: rel.clone(), format, interface, readonly: false });
+                    b.config.disks.push(vc_core::Disk { file: rel.clone(), format, interface, readonly: false, cdrom: false });
                     b.save()?;
                     Ok(JobDone::Message(format!("Disk {} ({size_gib} GiB) hinzugefügt", rel.display())))
                 });

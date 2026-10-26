@@ -236,6 +236,9 @@ enum DiskCommand {
         image: PathBuf,
         #[arg(long)]
         copy: bool,
+        /// Als CD/DVD-Laufwerk anhängen (Standard bei .iso)
+        #[arg(long)]
+        cdrom: bool,
     },
     /// Hängt eine Disk ab (Datei bleibt erhalten)
     Detach { vm: String, index: usize },
@@ -410,13 +413,13 @@ fn run(cli: Cli) -> Result<()> {
                 if let Some(image) = &a.attach {
                     let format = DiskFormat::from_path(image).unwrap_or(DiskFormat::Raw);
                     let file = if a.copy { copy_into_bundle(&bundle, image, "disks")? } else { absolute(image)? };
-                    bundle.config.disks.push(Disk { file, format, interface, readonly: false });
+                    bundle.config.disks.push(Disk { file, format, interface, readonly: false, cdrom: false });
                 } else {
                     let size = parse_size(&a.disk_size).map_err(anyhow::Error::msg)?;
                     if size > 0 {
                         let rel = bundle.next_disk_path(a.disk_format);
                         backends.create_disk(&bundle.resolve(&rel), a.disk_format, size)?;
-                        bundle.config.disks.push(Disk { file: rel, format: a.disk_format, interface, readonly: false });
+                        bundle.config.disks.push(Disk { file: rel, format: a.disk_format, interface, readonly: false, cdrom: false });
                     }
                 }
                 bundle.save()?;
@@ -466,7 +469,8 @@ fn run(cli: Cli) -> Result<()> {
             println!("Netzwerk:    {}", c.network.mode.label());
             for (i, d) in c.disks.iter().enumerate() {
                 let size = std::fs::metadata(b.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or("fehlt".into());
-                println!("Disk {i}:      {} ({}, {}, {size})", d.file.display(), d.format.id(), d.interface.id());
+                let kind = if d.cdrom { "CD/DVD" } else { d.interface.id() };
+                println!("Disk {i}:      {} ({}, {kind}, {size})", d.file.display(), d.format.id());
             }
             for p in b.validate() {
                 println!("Problem:     {p}");
@@ -570,19 +574,20 @@ fn run(cli: Cli) -> Result<()> {
                 let bytes = parse_size(&size).map_err(anyhow::Error::msg)?;
                 backends.create_disk(&b.resolve(&rel), format, bytes)?;
                 let interface = b.config.default_disk_interface();
-                b.config.disks.push(Disk { file: rel.clone(), format, interface, readonly: false });
+                b.config.disks.push(Disk { file: rel.clone(), format, interface, readonly: false, cdrom: false });
                 b.save()?;
                 println!("Disk {} ({}) hinzugefügt.", rel.display(), format_size(bytes));
             }
-            DiskCommand::Attach { vm, image, copy } => {
+            DiskCommand::Attach { vm, image, copy, cdrom } => {
                 let mut b = lib.find(&vm)?;
                 ensure_stopped(&b)?;
                 let format = DiskFormat::from_path(&image).unwrap_or(DiskFormat::Raw);
+                let cdrom = cdrom || image.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"));
                 let file = if copy { copy_into_bundle(&b, &image, "disks")? } else { absolute(&image)? };
                 let interface = b.config.default_disk_interface();
-                b.config.disks.push(Disk { file, format, interface, readonly: false });
+                b.config.disks.push(Disk { file, format, interface, readonly: false, cdrom });
                 b.save()?;
-                println!("Image angehängt.");
+                println!("{} angehängt.", if cdrom { "CD/DVD-Image" } else { "Image" });
             }
             DiskCommand::Detach { vm, index } => {
                 let mut b = lib.find(&vm)?;

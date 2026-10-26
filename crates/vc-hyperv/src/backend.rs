@@ -124,7 +124,7 @@ impl Backend for HyperVBackend {
         if cfg.hardware.firmware != Firmware::Uefi {
             problems.push("Hyper-V-VMs sind Generation 2 und brauchen UEFI".into());
         }
-        for d in &cfg.disks {
+        for d in cfg.disks.iter().filter(|d| !d.cdrom) {
             if !matches!(d.format, DiskFormat::Vhdx | DiskFormat::Vhd) {
                 problems.push(format!("Hyper-V braucht VHDX/VHD-Disks ({} nicht möglich)", d.format.id()));
             }

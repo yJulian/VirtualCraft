@@ -160,7 +160,8 @@ impl SettingsEditor {
                         ui.label(d.format.id());
                         combo!(ui, format!("set-disk-if-{i}"), d.interface, DiskInterface);
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut d.readonly, "schreibgeschützt");
+                            ui.checkbox(&mut d.cdrom, "CD/DVD");
+                            ui.add_enabled(!d.cdrom, egui::Checkbox::new(&mut d.readonly, "schreibgeschützt"));
                             if ui.button("Abhängen").on_hover_text("Datei bleibt erhalten").clicked() {
                                 remove = Some(i);
                             }
@@ -183,12 +184,13 @@ impl SettingsEditor {
                     }
                     if ui.button("Vorhandenes Image …").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Disk-Images", &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi"])
+                            .add_filter("Disk- und CD-Images", &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi", "iso"])
                             .pick_file()
                         {
                             let format = DiskFormat::from_path(&p).unwrap_or(DiskFormat::Raw);
                             let interface = c.default_disk_interface();
-                            c.disks.push(vc_core::Disk { file: p, format, interface, readonly: false });
+                            let cdrom = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+                            c.disks.push(vc_core::Disk { file: p, format, interface, readonly: false, cdrom });
                         }
                     }
                 });

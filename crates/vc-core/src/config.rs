@@ -392,6 +392,9 @@ pub struct Disk {
     pub interface: DiskInterface,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub readonly: bool,
+    /// Attach as CD/DVD drive (ISO image, read-only) instead of a disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cdrom: bool,
 }
 
 #[cfg(test)]
@@ -405,7 +408,7 @@ mod tests {
             file: "disks/disk0.vhdx".into(),
             format: DiskFormat::Vhdx,
             interface: DiskInterface::Sata,
-            readonly: false,
+            readonly: false, cdrom: false
         });
         cfg.network.forwards.push(PortForward {
             protocol: Protocol::Tcp,

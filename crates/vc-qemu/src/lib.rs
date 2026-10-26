@@ -251,7 +251,7 @@ impl Backend for QemuBackend {
         if self.install.is_none() {
             problems.push(self.info().detail);
         }
-        let sata = vm.config.disks.iter().filter(|d| d.interface == DiskInterface::Sata).count()
+        let sata = vm.config.disks.iter().filter(|d| d.interface == DiskInterface::Sata || d.cdrom).count()
             + vm.config.boot.iso.is_some() as usize;
         if sata > 6 {
             problems.push("Höchstens 6 SATA-Geräte (inkl. CD-ROM)".into());
@@ -385,6 +385,16 @@ impl Backend for QemuBackend {
         }
         for (i, disk) in cfg.disks.iter().enumerate() {
             push("-drive".into());
+            if disk.cdrom {
+                push(format!(
+                    "file={},format=raw,media=cdrom,if=none,id=vcdisk{i},readonly=on",
+                    esc(&vm.resolve(&disk.file))
+                ));
+                push("-device".into());
+                push(format!("ide-cd,drive=vcdisk{i},bus=ide.{ahci_port}"));
+                ahci_port += 1;
+                continue;
+            }
             push(format!(
                 "file={},format={},if=none,id=vcdisk{i}{}",
                 esc(&vm.resolve(&disk.file)),
