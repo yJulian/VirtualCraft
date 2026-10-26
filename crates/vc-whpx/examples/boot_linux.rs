@@ -46,6 +46,7 @@ fn main() -> anyhow::Result<()> {
         }),
         rtc_utc_offset: 0,
             shutdown_ctrl_alt_del: true,
+            usb_tablet: env("VC_NO_USB").is_none(),
     })?;
     vm.start()?;
     if let Some(script) = env("VC_INPUT") {

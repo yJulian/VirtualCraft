@@ -27,14 +27,17 @@ pub struct VmmArgs {
 
 type CurrentVm = Arc<Mutex<Option<Arc<Vm>>>>;
 
-/// Last absolute pointer position (in guest pixels) and button state.
+/// Last absolute pointer position (normalized and in guest pixels for the
+/// PS/2 fallback) and button state.
 struct Pointer {
+    nx: f64,
+    ny: f64,
     x: f64,
     y: f64,
     buttons: u8,
 }
 
-static POINTER: Mutex<Pointer> = Mutex::new(Pointer { x: 0.0, y: 0.0, buttons: 0 });
+static POINTER: Mutex<Pointer> = Mutex::new(Pointer { nx: 0.0, ny: 0.0, x: 0.0, y: 0.0, buttons: 0 });
 
 /// Locally administered MAC derived from the VM id (stable across starts).
 pub fn mac_for(id: &[u8; 16]) -> [u8; 6] {
@@ -135,6 +138,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
     Ok(VmSpec {
         rtc_utc_offset,
         shutdown_ctrl_alt_del: cfg.os != OsType::Windows,
+        usb_tablet: cfg.display.mode == DisplayMode::Graphical,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
         memory_mib: cfg.hardware.memory_mib,
@@ -337,7 +341,7 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
             let events = args.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
             let mut pointer = POINTER.lock().unwrap();
             let (mut dx, mut dy, mut dz) = (0i32, 0i32, 0i32);
-            let mut moved = false;
+            let (mut moved, mut relative) = (false, false);
             for e in events {
                 let data = &e["data"];
                 match e.get("type").and_then(Value::as_str) {
@@ -357,6 +361,7 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
                             _ => {}
                         }
                         moved = true;
+                        relative = true;
                     }
                     Some("abs") => {
                         // The PS/2 mouse is relative: move by the difference to
@@ -365,11 +370,13 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
                         let v = data["value"].as_f64().unwrap_or(0.0) / 32767.0;
                         match data["axis"].as_str() {
                             Some("x") => {
+                                pointer.nx = v;
                                 let target = v * w as f64;
                                 dx += (target - pointer.x).round() as i32;
                                 pointer.x = target;
                             }
                             Some("y") => {
+                                pointer.ny = v;
                                 let target = v * h as f64;
                                 dy += (target - pointer.y).round() as i32;
                                 pointer.y = target;
@@ -405,7 +412,13 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
                 }
             }
             if moved {
-                vm.send_mouse(dx, dy, dz, pointer.buttons);
+                // The USB tablet places the pointer exactly; the PS/2 mouse
+                // is the fallback until the guest has a USB stack running.
+                if !relative && vm.tablet_active() {
+                    vm.send_tablet(pointer.nx, pointer.ny, -dz, pointer.buttons);
+                } else {
+                    vm.send_mouse(dx, dy, dz, pointer.buttons);
+                }
             }
             Ok(json!({}))
         }
@@ -415,6 +428,7 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
                 "backend": "native",
                 "cpus": vm.cpus(),
                 "display": vm.has_display(),
+                "usb_tablet": vm.tablet_active(),
             }))
         }
         other => bail!("Befehl {other} wird nicht unterstützt"),

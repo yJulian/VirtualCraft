@@ -40,6 +40,8 @@ mod e1000;
 #[cfg(windows)]
 mod smbios;
 #[cfg(windows)]
+mod usb;
+#[cfg(windows)]
 pub mod boot;
 #[cfg(windows)]
 pub mod bus;

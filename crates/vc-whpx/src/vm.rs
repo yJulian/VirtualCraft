@@ -28,6 +28,7 @@ use crate::devices::pit::{Pit, SpeakerPort, PIT_GSI, PIT_PORT, SPEAKER_PORT};
 use crate::devices::rtc::{Rtc, RTC_IRQ, RTC_PORT};
 use crate::e1000::E1000;
 use crate::smbios;
+use crate::usb::{self, Uhci};
 use crate::devices::serial::{Serial, SerialSink, COM1_BASE, COM1_IRQ};
 use crate::flash::Flash;
 use crate::fw_cfg::{FwCfg, FW_CFG_PORT};
@@ -91,6 +92,8 @@ pub struct VmSpec {
     /// guests without ACPI button handling; Windows would show its
     /// security screen).
     pub shutdown_ctrl_alt_del: bool,
+    /// USB tablet (absolute pointer) on a UHCI controller.
+    pub usb_tablet: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,6 +191,7 @@ pub struct Vm {
     pm: Arc<Mutex<AcpiPm>>,
     display: Display,
     flash: Option<Arc<Mutex<Flash>>>,
+    usb: Option<Arc<Mutex<Uhci>>>,
     shutdown_ctrl_alt_del: bool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -288,6 +292,12 @@ impl Vm {
             PciSlot { devfn: 1 << 3, dev: Arc::new(Mutex::new(pci::isa_bridge())) },
             PciSlot { devfn: (1 << 3) | 3, dev: Arc::new(Mutex::new(pci::pm_function())) },
         ];
+        // USB tablet on the PIIX3 UHCI function (00:01.2, INTD).
+        let usb = spec.usb_tablet.then(|| {
+            let uhci = Uhci::new(mem.clone(), ioapic.clone(), pci::intx_gsi(1, 3));
+            slots.push(PciSlot { devfn: (1 << 3) | 2, dev: uhci.clone() });
+            uhci
+        });
         let mut display = linear_fb.map_or(Display::None, Display::Linear);
         if uefi && spec.graphics {
             let vga = Arc::new(Mutex::new(StdVga::new(partition.clone())?));
@@ -464,6 +474,7 @@ impl Vm {
             pm,
             display,
             flash,
+            usb,
             shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,
             threads: Mutex::new(Vec::new()),
         }))
@@ -554,6 +565,21 @@ impl Vm {
 
     /// Relative PS/2 mouse input (`dy` > 0 = down, `dz` > 0 = wheel down);
     /// `buttons`: bit 0 left, bit 1 right, bit 2 middle.
+    /// True once the guest has configured the USB tablet; absolute pointer
+    /// input should then go to [`Vm::send_tablet`].
+    pub fn tablet_active(&self) -> bool {
+        self.usb.as_ref().is_some_and(|u| u.lock().unwrap().tablet_active())
+    }
+
+    /// Absolute pointer input: `x`, `y` in 0.0..=1.0, wheel steps
+    /// (positive = up), buttons as for [`Vm::send_mouse`].
+    pub fn send_tablet(&self, x: f64, y: f64, wheel: i32, buttons: u8) {
+        if let Some(u) = &self.usb {
+            let scale = |v: f64| (v.clamp(0.0, 1.0) * usb::TABLET_MAX as f64).round() as u16;
+            u.lock().unwrap().tablet_input(scale(x), scale(y), buttons, wheel);
+        }
+    }
+
     pub fn send_mouse(&self, dx: i32, dy: i32, dz: i32, buttons: u8) {
         self.i8042.lock().unwrap().inject_mouse(dx, dy, dz, buttons);
     }

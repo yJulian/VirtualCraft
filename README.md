@@ -76,19 +76,19 @@ muss nur `vc_core::Backend::start` implementieren.
 | ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT mit PCI-Root (`_CRS`, `_PRT`), ISA-Geräten (Tastatur, Maus, RTC, PIT, COM1), Prozessor-Objekten, `\_S5`, festem Power-Button – eigener AML-Generator; SMBIOS 3.0 (System, Gehäuse, CPUs, Speicher) |
 | UEFI | OVMF aus emuliertem CFI-Flash (Variablen persistent in `nvram/efivars.fd`), `fw_cfg` mit Speicherkarte, Bootreihenfolge und ACPI-Table-Loader |
 | Speicher | AHCI-SATA-Controller (ICH9, MSI) mit ATA-Disks und ATAPI-DVD-Laufwerk; virtio-blk über virtio-pci (MSI-X) |
-| Geräte | Intel e1000 (82540EM, Checksum-Offload, TSO) oder virtio-net, Bochs-VGA (UEFI-GOP), linearer Framebuffer (Direktstart), 16550-UART, i8042 mit PS/2-Tastatur und -Maus (Rad) |
+| Geräte | Intel e1000 (82540EM, Checksum-Offload, TSO) oder virtio-net, Bochs-VGA (UEFI-GOP), linearer Framebuffer (Direktstart), 16550-UART, i8042 mit PS/2-Tastatur und -Maus (Rad), USB-Tablet (UHCI, absolute Koordinaten) |
 | Netzwerk | eingebauter NAT wie QEMUs „user“-Netz: DHCP (Gast 10.0.2.15), DNS über den Host-Resolver (10.0.2.3), TCP/UDP über Host-Sockets, 10.0.2.2 = Host-Loopback, TCP-Portweiterleitungen |
 | Herunterfahren | Host → ACPI-Power-Button + Strg+Alt+Entf; ein dadurch ausgelöster Neustart gilt als Ausschalten. Gast-`poweroff` → ACPI S5 |
 
 ISO-Images liegen nativ in einem ATAPI-DVD-Laufwerk am AHCI-Controller; OVMF bootet sie über El Torito.
 Windows-Gäste bekommen SATA-Disks und eine e1000-Karte und kommen damit ohne Zusatztreiber aus (getestet:
 Windows Server 2022 – Setup, unbeaufsichtigte Installation). Tastatureingaben gehen als physische Tasten
-weiter, das Layout stellt man im Gast ein. Die Maus ist eine PS/2-Maus (relativ): Die absolute Position aus
-der Vorschau wird in Bewegungen umgerechnet, bei aktivierter Mausbeschleunigung im Gast kann der Zeiger
-abweichen.
+weiter, das Layout stellt man im Gast ein. Grafische VMs haben ein USB-Tablet: Der Mauszeiger im Gast steht
+genau dort, wo er in der Vorschau ist (Windows, Linux und OVMF bringen die Treiber mit). Bis der Gast seinen
+USB-Treiber geladen hat, dient eine PS/2-Maus als Ersatz.
 
 **Noch nicht nativ:** BIOS-Boot, NVMe (wird als SATA emuliert), e1000e/RTL8139 (werden als e1000 emuliert),
-Secure Boot/TPM (Windows 11 braucht dafür die bekannten Setup-Ausnahmen), absolutes Zeigegerät (USB-Tablet),
+Secure Boot/TPM (Windows 11 braucht dafür die bekannten Setup-Ausnahmen), USB-Geräte außer dem Tablet,
 UDP-Portweiterleitungen, differenzierende VHDX. Dafür das QEMU-Backend verwenden.
 
 ## Formate
@@ -149,7 +149,7 @@ cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX-Int
 
 ## Roadmap
 
-1. USB-Tablet (xHCI) für exakte Mauszeiger in der Vorschau, NVMe
+1. NVMe, USB-Durchreichung / weitere USB-Geräte
 2. Secure Boot + TPM 2.0 für Windows 11 ohne Ausnahmen
 3. KVM-Backend für Linux-Hosts (gleiches Gerätemodell wie vc-whpx)
 4. Snapshots (VHDX-Differenzierung), Dateiverknüpfung für `.vcraft`
