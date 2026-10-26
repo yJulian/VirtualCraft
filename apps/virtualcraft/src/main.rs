@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chrome;
 mod console;
 mod create;
 mod display;
@@ -30,9 +31,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VirtualCraft")
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size([1180.0, 740.0])
             .with_min_inner_size([900.0, 560.0])
+            // The app draws its own title bar (see chrome.rs).
+            .with_decorations(false)
             .with_drag_and_drop(true),
+        centered: true,
         ..Default::default()
     };
     eframe::run_native("VirtualCraft", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -127,10 +131,8 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 4.0);
-        cc.egui_ctx.set_style(style);
+        chrome::apply_theme(&cc.egui_ctx);
+        chrome::native_window_style(cc);
 
         let lib = Library::open_default().unwrap_or_else(|e| {
             eprintln!("Bibliothek konnte nicht geöffnet werden: {e:#}");
@@ -296,8 +298,30 @@ impl App {
 
     // ---------------------------------------------------------------- UI
 
-    fn menu_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+    fn title_bar(&mut self, ctx: &egui::Context) {
+        let native = self.backends.native.clone();
+        let mut show_host = false;
+        chrome::title_bar(
+            ctx,
+            "VirtualCraft",
+            |ui| self.menus(ui, ctx),
+            |ui| {
+                let ready = vc_core::Backend::info(native.as_ref()).ready;
+                let (txt, col) = if ready {
+                    ("⚡ WHPX nativ bereit", Color32::from_rgb(80, 180, 100))
+                } else {
+                    ("⚡ WHPX nicht verfügbar", Color32::from_rgb(220, 120, 60))
+                };
+                if ui.add(egui::Label::new(RichText::new(txt).color(col).small()).sense(egui::Sense::click())).clicked() {
+                    show_host = true;
+                }
+            },
+        );
+        self.show_host |= show_host;
+    }
+
+    fn menus(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("Datei", |ui| {
                     if ui.button("Neue VM …").clicked() {
@@ -334,20 +358,8 @@ impl App {
                         ui.close_menu();
                     }
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let native = self.backends.native.as_ref();
-                    let ready = vc_core::Backend::info(native).ready;
-                    let (txt, col) = if ready {
-                        ("⚡ WHPX nativ bereit", Color32::from_rgb(80, 180, 100))
-                    } else {
-                        ("⚡ WHPX nicht verfügbar", Color32::from_rgb(220, 120, 60))
-                    };
-                    if ui.add(egui::Label::new(RichText::new(txt).color(col)).sense(egui::Sense::click())).clicked() {
-                        self.show_host = true;
-                    }
-                });
             });
-        });
+        }
     }
 
     fn vm_list(&mut self, ctx: &egui::Context) {
@@ -801,12 +813,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs();
         self.handle_dropped_files(ctx);
-        self.menu_bar(ctx);
+        self.title_bar(ctx);
         self.status_bar(ctx);
         self.vm_list(ctx);
         self.central(ctx);
         self.dialogs(ctx);
         self.toasts_ui(ctx);
+        chrome::frame_and_resize(ctx);
         if !self.jobs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

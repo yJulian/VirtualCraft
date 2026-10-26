@@ -1,8 +1,8 @@
 # VirtualCraft
 
-VM-Verwaltung in Rust – mit **eigenem Hypervisor-Backend direkt auf der Windows Hypervisor Platform (WHPX)**, ohne QEMU: Linux per Kernel-Direktstart oder per **UEFI von Installations-ISOs**, mit **NAT-Netzwerk**. QEMU kann optional als zweites Backend dienen (BIOS-Boot, Windows-Setup; später auch KVM/HVF auf Linux/macOS).
+VM-Verwaltung in Rust – mit **eigenem Hypervisor-Backend direkt auf der Windows Hypervisor Platform (WHPX)**, ohne QEMU: **Windows- und Linux-Gäste** per **UEFI von Installations-ISOs** (OVMF ist eingebaut) oder Linux per Kernel-Direktstart, mit SATA/AHCI, virtio und **NAT-Netzwerk**. QEMU kann optional als zweites Backend dienen (BIOS-Boot; später auch KVM/HVF auf Linux/macOS).
 
-* `virtualcraft` – GUI: VM-Liste mit Live-Status, Live-Vorschau mit Maus-/Tastatureingabe, integrierte serielle Konsole für reine CLI-VMs, Erstellungs-Assistent, Einstellungen, Import/Export (auch per Drag & Drop)
+* `virtualcraft` – GUI mit eigener Titelleiste (randloses Fenster, dunkles Design): VM-Liste mit Live-Status, Live-Vorschau mit Maus-/Tastatureingabe, integrierte serielle Konsole für reine CLI-VMs, Erstellungs-Assistent, Einstellungen, Import/Export (auch per Drag & Drop)
 * `virtualcraft-cli` – dieselben Funktionen auf der Kommandozeile, inkl. interaktiver Konsole
 * `virtualcraft-vmm` – der native VM-Prozess (einer pro laufender VM, wird von GUI/CLI gestartet)
 
@@ -15,9 +15,9 @@ cargo build --release
 
 Voraussetzung für das native Backend: Windows-Feature **„Windows-Hypervisorplattform“** (`optionalfeatures.exe` bzw. `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`). Die DLL wird erst zur Laufzeit geladen; ohne das Feature startet VirtualCraft trotzdem und zeigt den Grund an (`virtualcraft-cli host`).
 
-Für UEFI-Boot braucht der native Backend die EDK2/OVMF-Firmware (`OVMF_CODE.fd` + `OVMF_VARS.fd`, BSD-lizenziert). Gesucht wird in
-`VIRTUALCRAFT_FIRMWARE_DIR`, im Ordner `firmware\` neben den Programmen, im Programmordner und – falls vorhanden – im
-`share`-Ordner einer QEMU-Installation (`edk2-x86_64-code.fd`/`edk2-i386-vars.fd`). QEMU selbst wird dafür nicht benutzt.
+Die UEFI-Firmware (EDK2/OVMF, BSD-lizenziert, siehe `firmware/`) ist in die Programme eingebettet. Eine eigene
+Firmware hat Vorrang: `OVMF_CODE.fd` + `OVMF_VARS.fd` in `VIRTUALCRAFT_FIRMWARE_DIR`, im Ordner `firmware\` neben den
+Programmen oder im Programmordner.
 
 ## Schnellstart (CLI)
 
@@ -26,6 +26,10 @@ Für UEFI-Boot braucht der native Backend die EDK2/OVMF-Firmware (`OVMF_CODE.fd`
 virtualcraft-cli create "Alpine" --iso alpine-virt.iso --disk-size 16G --cpus 2 --memory 2G --forward 2222:22
 virtualcraft-cli start Alpine --console      # Konsole verlassen: Strg+] oder F12
 virtualcraft-cli stop Alpine                 # sauber herunterfahren (--force = ausschalten)
+
+# Windows-Installation (Windows 10/11, Server): SATA-Disk, DVD-Laufwerk, e1000-Netzwerk, RTC in Ortszeit
+virtualcraft-cli create "Windows" --os windows --iso Win.iso --disk-size 64G --cpus 4 --memory 8G
+virtualcraft-cli start Windows               # Anzeige und Eingabe im GUI (Registerkarte „Anzeige“)
 
 # Linux per Kernel-Direktstart (ohne Firmware): Kernel + Initrd, nur Konsole
 virtualcraft-cli create "Mini" --kernel vmlinuz --initrd initramfs --copy-boot `
@@ -67,21 +71,25 @@ muss nur `vc_core::Backend::start` implementieren.
 |---|---|
 | Hypervisor | `WinHvPlatform.dll` / `WinHvEmulation.dll` (dynamisch geladen), Partition, Speicher-Mapping, vCPU-Threads |
 | CPU | Reset-Vektor (UEFI) oder 64-Bit-Einstieg (Kernel-Direktstart), SMP über die APIC-Emulation von WHPX, CPUID-/MSR-Exits |
-| Zeitgeber | TSC-/APIC-Frequenz aus WHPX (VMware-kompatible Schnittstelle für Linux), ACPI-PM-Timer, CMOS-RTC |
-| Chipsatz | i440FX/PIIX-kompatibler PCI-Bus (Config-Mechanismus #1, BARs, 0xCF9-Reset), IOAPIC, 8259-Platzhalter |
-| ACPI | RSDP/XSDT/FADT/FACS/MADT/DSDT mit PCI-Root (`_CRS`, `_PRT`), `\_S5`, festem Power-Button – eigener AML-Generator |
+| Zeitgeber | TSC-/APIC-Frequenz aus WHPX (VMware-kompatible Schnittstelle für Linux), ACPI-PM-Timer, PIT, CMOS-RTC mit periodischem Interrupt (Windows: Ortszeit) |
+| Chipsatz | i440FX/PIIX-kompatibler PCI-Bus (Config-Mechanismus #1, BARs, 0xCF9-Reset), IOAPIC mit Level-Triggering (EOI), 8254-PIT, 8259-Platzhalter |
+| ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT mit PCI-Root (`_CRS`, `_PRT`), ISA-Geräten (Tastatur, Maus, RTC, PIT, COM1), Prozessor-Objekten, `\_S5`, festem Power-Button – eigener AML-Generator; SMBIOS 3.0 (System, Gehäuse, CPUs, Speicher) |
 | UEFI | OVMF aus emuliertem CFI-Flash (Variablen persistent in `nvram/efivars.fd`), `fw_cfg` mit Speicherkarte, Bootreihenfolge und ACPI-Table-Loader |
-| Geräte | virtio-blk und virtio-net über virtio-pci (MSI-X), Bochs-VGA (UEFI-GOP), linearer Framebuffer (Direktstart), 16550-UART, i8042-Tastatur |
+| Speicher | AHCI-SATA-Controller (ICH9, MSI) mit ATA-Disks und ATAPI-DVD-Laufwerk; virtio-blk über virtio-pci (MSI-X) |
+| Geräte | Intel e1000 (82540EM, Checksum-Offload, TSO) oder virtio-net, Bochs-VGA (UEFI-GOP), linearer Framebuffer (Direktstart), 16550-UART, i8042 mit PS/2-Tastatur und -Maus (Rad) |
 | Netzwerk | eingebauter NAT wie QEMUs „user“-Netz: DHCP (Gast 10.0.2.15), DNS über den Host-Resolver (10.0.2.3), TCP/UDP über Host-Sockets, 10.0.2.2 = Host-Loopback, TCP-Portweiterleitungen |
 | Herunterfahren | Host → ACPI-Power-Button + Strg+Alt+Entf; ein dadurch ausgelöster Neustart gilt als Ausschalten. Gast-`poweroff` → ACPI S5 |
 
-ISO-Images werden nativ als schreibgeschütztes virtio-Laufwerk eingebunden. OVMF bootet sie über El Torito
-bzw. die Hybrid-Partitionstabelle, Linux-Installer finden ihr Medium über `virtio_blk`. Tastatureingaben
-gehen als physische Tasten weiter, das Tastaturlayout stellt man im Gast ein (z.B. `loadkeys de`).
+ISO-Images liegen nativ in einem ATAPI-DVD-Laufwerk am AHCI-Controller; OVMF bootet sie über El Torito.
+Windows-Gäste bekommen SATA-Disks und eine e1000-Karte und kommen damit ohne Zusatztreiber aus (getestet:
+Windows Server 2022 – Setup, unbeaufsichtigte Installation). Tastatureingaben gehen als physische Tasten
+weiter, das Layout stellt man im Gast ein. Die Maus ist eine PS/2-Maus (relativ): Die absolute Position aus
+der Vorschau wird in Bewegungen umgerechnet, bei aktivierter Mausbeschleunigung im Gast kann der Zeiger
+abweichen.
 
-**Noch nicht nativ:** BIOS-Boot, Windows-Setup (braucht SATA/AHCI oder NVMe – Windows hat keine
-virtio-Treiber an Bord), Maus/Tablet, UDP-Portweiterleitungen, differenzierende VHDX. Dafür das
-QEMU-Backend verwenden (`--backend qemu` bzw. Backend „QEMU“ im Assistenten).
+**Noch nicht nativ:** BIOS-Boot, NVMe (wird als SATA emuliert), e1000e/RTL8139 (werden als e1000 emuliert),
+Secure Boot/TPM (Windows 11 braucht dafür die bekannten Setup-Ausnahmen), absolutes Zeigegerät (USB-Tablet),
+UDP-Portweiterleitungen, differenzierende VHDX. Dafür das QEMU-Backend verwenden.
 
 ## Formate
 
@@ -131,13 +139,17 @@ cargo test --workspace
 cargo run -p vc-whpx --example boot_linux -- <bzImage> <initrd> <sekunden> "rdinit=/bin/sh"
 #   Umgebungsvariablen: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="befehl1;befehl2"
 cargo run -p vc-whpx --example boot_uefi -- OVMF_CODE.fd vars.fd <sekunden> shot.png [disk.vhdx|install.iso ...]
-#   VC_TRACE=<n> protokolliert die ersten n VM-Exits sowie Flash- und virtio-blk-Zugriffe
+#   .iso = DVD-Laufwerk; VC_SATA, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (Screenshot alle n s),
+#   VC_KEYS="5:spc;30:ret" (Tasten nach Zeitplan), VC_KEYS_AFTER=<Text> (Zeitplan ab serieller Ausgabe)
+#   Gast-Neustarts starten die VM neu – komplette Installationen laufen durch
+#   VC_TRACE=<n> protokolliert die ersten n VM-Exits sowie Flash- und virtio-blk-Zugriffe,
+#   VC_TRACE_AHCI alle AHCI-Befehle und Interrupts
 cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX-Interop-Tests
 ```
 
 ## Roadmap
 
-1. AHCI/NVMe-Controller, damit Windows-Setup nativ läuft (plus SMBIOS-Tabellen)
-2. virtio-input bzw. USB-Tablet für Maus in der Vorschau
+1. USB-Tablet (xHCI) für exakte Mauszeiger in der Vorschau, NVMe
+2. Secure Boot + TPM 2.0 für Windows 11 ohne Ausnahmen
 3. KVM-Backend für Linux-Hosts (gleiches Gerätemodell wie vc-whpx)
 4. Snapshots (VHDX-Differenzierung), Dateiverknüpfung für `.vcraft`

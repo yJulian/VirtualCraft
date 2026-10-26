@@ -71,7 +71,7 @@ impl Backend for NativeBackend {
                     Some(fw) => AcceleratorStatus {
                         name: "UEFI-Firmware".into(),
                         available: true,
-                        detail: fw.code.display().to_string(),
+                        detail: fw.describe(),
                     },
                     None => AcceleratorStatus {
                         name: "UEFI-Firmware".into(),
@@ -156,8 +156,22 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
     if cfg.boot.iso.is_some() && cfg.boot.kernel.is_some() {
         notes.push("ISO-Image wird beim nativen Kernel-Start ignoriert".into());
     }
-    if cfg.boot.kernel.is_none() {
-        notes.push("Nativer UEFI-Boot: Disks erscheinen als VirtIO – Windows-Setup braucht dafür VirtIO-Treiber".into());
+    if cfg.boot.kernel.is_none()
+        && cfg.os == vc_core::OsType::Windows
+        && cfg.disks.iter().any(|d| d.interface == vc_core::DiskInterface::Virtio)
+    {
+        notes.push("VirtIO-Disks brauchen unter Windows extra Treiber – für Windows SATA verwenden".into());
+    }
+    if cfg.disks.iter().any(|d| d.interface == vc_core::DiskInterface::Nvme) {
+        notes.push("NVMe wird nativ noch nicht emuliert – die Disk erscheint als SATA-Laufwerk".into());
+    }
+    if cfg.network.mode == NetworkMode::User
+        && matches!(cfg.network.model, vc_core::NicModel::E1000e | vc_core::NicModel::Rtl8139)
+    {
+        notes.push(format!(
+            "Netzwerkkarte {} wird nativ als Intel E1000 (82540EM) emuliert",
+            cfg.network.model.label()
+        ));
     }
     notes
 }

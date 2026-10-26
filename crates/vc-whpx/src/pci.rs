@@ -177,6 +177,23 @@ impl PciConfig {
         self.data[0x3D]
     }
 
+    /// Adds a 64-bit capable MSI capability with one vector; returns its offset.
+    pub fn add_msi_capability(&mut self) -> usize {
+        let mut cap = vec![0x05, 0, 0x80, 0x00];
+        cap.resize(14, 0);
+        // control (enable), address low/high, data
+        self.add_capability(&cap, &[2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+    }
+
+    /// The MSI message `(address, data)` if the capability at `cap` is enabled.
+    pub fn msi_message(&self, cap: usize) -> Option<(u64, u32)> {
+        if self.data[cap + 2] & 1 == 0 {
+            return None;
+        }
+        let addr = self.u32_at(cap + 4) as u64 | (self.u32_at(cap + 8) as u64) << 32;
+        Some((addr, self.u16_at(cap + 12) as u32))
+    }
+
     pub fn read(&self, offset: usize, data: &mut [u8]) {
         for (i, b) in data.iter_mut().enumerate() {
             *b = self.data.get(offset + i).copied().unwrap_or(0);

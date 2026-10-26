@@ -3724,6 +3724,7 @@ name = "vc-whpx"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "flate2",
  "serde_json",
  "smoltcp",
@@ -3744,6 +3745,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "eframe",
+ "raw-window-handle",
  "rfd",
  "vc-backends",
  "vc-core",

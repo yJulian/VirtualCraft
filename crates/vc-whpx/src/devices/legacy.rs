@@ -39,9 +39,12 @@ impl AcpiPm {
     /// Fixed-feature ACPI power button press.
     pub fn press_power_button(&mut self) {
         self.status |= PWRBTN;
-        if self.enable & PWRBTN != 0 {
-            self.sci.trigger();
-        }
+        self.update_sci();
+    }
+
+    /// SCI is level triggered: asserted while an enabled event is pending.
+    fn update_sci(&self) {
+        self.sci.set_level(self.status & self.enable & PWRBTN != 0);
     }
 
     fn timer(&self) -> u32 {
@@ -85,6 +88,7 @@ impl PioDevice for AcpiPm {
         } else {
             *reg = (*reg & !mask) | (shifted & mask);
         }
+        self.update_sci();
         if is_control {
             let control = self.control;
             self.control &= !SLP_EN;

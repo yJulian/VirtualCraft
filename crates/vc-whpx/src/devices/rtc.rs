@@ -1,28 +1,53 @@
-//! MC146818 CMOS real time clock (read-only wall clock in UTC).
+//! MC146818 CMOS real time clock: wall clock (UTC or local time, settable by
+//! the guest), CMOS memory and the periodic interrupt on IRQ 8.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bus::PioDevice;
+use super::timer::Timer;
+use crate::bus::{IrqLine, PioDevice};
 
 pub const RTC_PORT: u16 = 0x70;
+pub const RTC_IRQ: u8 = 8;
+
+const REG_A: u8 = 0x0A;
+const REG_B: u8 = 0x0B;
+const REG_C: u8 = 0x0C;
+const B_SET: u8 = 0x80;
+const B_PIE: u8 = 0x40;
+const B_BINARY: u8 = 0x04;
+const B_24H: u8 = 0x02;
+const C_IRQF: u8 = 0x80;
+const C_PF: u8 = 0x40;
 
 pub struct Rtc {
     index: u8,
     nvram: [u8; 128],
+    /// Guest clock minus host UTC, in seconds (time zone + guest adjustments).
+    offset: i64,
+    /// Register C flags, shared with the periodic timer thread.
+    flags: Arc<AtomicU8>,
+    timer: Option<Timer>,
 }
 
 impl Rtc {
     pub fn new() -> Self {
+        let mut nvram = [0u8; 128];
+        nvram[REG_A as usize] = 0x26; // 32.768 kHz, 1024 Hz periodic rate
+        nvram[REG_B as usize] = B_24H;
         Rtc {
             index: 0,
-            nvram: [0; 128],
+            nvram,
+            offset: 0,
+            flags: Arc::new(AtomicU8::new(0)),
+            timer: None,
         }
     }
-}
 
-impl Rtc {
     /// RTC whose CMOS also reports the memory size (read by firmware).
-    pub fn with_memory(low_end: u64, high_size: u64) -> Self {
+    /// `utc_offset`: seconds added to UTC (Windows keeps the RTC in local time).
+    pub fn with_memory(low_end: u64, high_size: u64, utc_offset: i64, irq: IrqLine) -> Self {
         let mut rtc = Rtc::new();
         let set16 = |n: &mut [u8; 128], i: usize, v: u64| {
             let v = v.min(0xFFFF) as u16;
@@ -37,7 +62,79 @@ impl Rtc {
         rtc.nvram[0x5B] = high as u8;
         rtc.nvram[0x5C] = (high >> 8) as u8;
         rtc.nvram[0x5D] = (high >> 16) as u8;
+        rtc.offset = utc_offset;
+        let flags = rtc.flags.clone();
+        rtc.timer = Some(Timer::new("rtc", move || {
+            let old = flags.fetch_or(C_PF | C_IRQF, Ordering::SeqCst);
+            // IRQ 8 is edge triggered: a new edge only after register C was read.
+            if old & C_IRQF == 0 {
+                irq.trigger();
+            }
+        }));
         rtc
+    }
+
+    fn now(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            + self.offset
+    }
+
+    fn encode(&self, v: u32) -> u8 {
+        if self.nvram[REG_B as usize] & B_BINARY != 0 {
+            v as u8
+        } else {
+            (((v / 10) << 4) | (v % 10)) as u8
+        }
+    }
+
+    fn decode(&self, v: u8) -> u32 {
+        if self.nvram[REG_B as usize] & B_BINARY != 0 {
+            v as u32
+        } else {
+            (v >> 4) as u32 * 10 + (v & 0x0F) as u32
+        }
+    }
+
+    fn update_periodic(&mut self) {
+        let Some(timer) = &self.timer else { return };
+        let rate = self.nvram[REG_A as usize] & 0x0F;
+        if self.nvram[REG_B as usize] & B_PIE == 0 || rate == 0 {
+            timer.disarm();
+            return;
+        }
+        // rate 1 and 2 are aliases for 256 and 128 Hz
+        let rate = if rate < 3 { rate + 7 } else { rate };
+        let hz = 32_768u64 >> (rate - 1);
+        let period = Duration::from_nanos(1_000_000_000 / hz);
+        timer.arm(Instant::now() + period, Some(period));
+    }
+
+    /// Applies a guest write to a time/date register by adjusting the offset.
+    fn set_time_field(&mut self, index: u8, raw: u8) {
+        let secs = self.now();
+        let days = secs.div_euclid(86_400);
+        let tod = secs.rem_euclid(86_400);
+        let (mut year, mut month, mut day) = civil_from_days(days);
+        let (mut h, mut m, mut s) = (tod / 3600, tod / 60 % 60, tod % 60);
+        let v = self.decode(raw & if index == 0x04 { 0x7F } else { 0xFF }) as i64;
+        match index {
+            0x00 => s = v,
+            0x02 => m = v,
+            0x04 => h = v,
+            0x07 => day = v as u32,
+            0x08 => month = v as u32,
+            0x09 => year = year / 100 * 100 + v,
+            0x32 => year = v * 100 + year % 100,
+            _ => return,
+        }
+        if !(1..=12).contains(&month) || day == 0 || day > 31 {
+            return;
+        }
+        let new = days_from_civil(year, month, day) * 86_400 + h * 3600 + m * 60 + s;
+        self.offset += new - secs;
     }
 }
 
@@ -45,10 +142,6 @@ impl Default for Rtc {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn bcd(v: u32) -> u8 {
-    (((v / 10) << 4) | (v % 10)) as u8
 }
 
 /// Converts days since 1970-01-01 to (year, month, day). (H. Hinnant's algorithm)
@@ -65,6 +158,16 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 impl PioDevice for Rtc {
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         data.fill(0);
@@ -72,26 +175,22 @@ impl PioDevice for Rtc {
             data[0] = self.index;
             return;
         }
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0) as i64;
+        let secs = self.now();
         let days = secs.div_euclid(86_400);
         let tod = secs.rem_euclid(86_400) as u32;
         let (year, month, day) = civil_from_days(days);
         data[0] = match self.index {
-            0x00 => bcd(tod % 60),
-            0x02 => bcd(tod / 60 % 60),
-            0x04 => bcd(tod / 3600),
-            0x06 => bcd(((days + 4).rem_euclid(7) + 1) as u32),
-            0x07 => bcd(day),
-            0x08 => bcd(month),
-            0x09 => bcd((year % 100) as u32),
-            0x32 => bcd((year / 100) as u32),
-            0x0A => 0x26,       // 32.768 kHz, update not in progress
-            0x0B => 0x02,       // 24h mode, BCD
-            0x0C => 0x00,
-            0x0D => 0x80,       // battery ok
+            0x00 => self.encode(tod % 60),
+            0x02 => self.encode(tod / 60 % 60),
+            0x04 => self.encode(tod / 3600),
+            0x06 => self.encode(((days + 4).rem_euclid(7) + 1) as u32),
+            0x07 => self.encode(day),
+            0x08 => self.encode(month),
+            0x09 => self.encode((year % 100) as u32),
+            0x32 => self.encode((year / 100) as u32),
+            REG_A => self.nvram[REG_A as usize] & 0x7F, // update not in progress
+            REG_C => self.flags.swap(0, Ordering::SeqCst),
+            0x0D => 0x80, // battery ok
             i => self.nvram[(i & 0x7F) as usize],
         };
     }
@@ -99,17 +198,49 @@ impl PioDevice for Rtc {
     fn pio_write(&mut self, offset: u16, data: &[u8]) {
         if offset == 0 {
             self.index = data[0] & 0x7F; // bit 7 = NMI disable
-        } else if self.index >= 0x0E {
-            self.nvram[self.index as usize] = data[0];
+            return;
+        }
+        let v = data[0];
+        match self.index {
+            0x00 | 0x02 | 0x04 | 0x07 | 0x08 | 0x09 | 0x32 => self.set_time_field(self.index, v),
+            0x06 | REG_C | 0x0D => {}
+            REG_A => {
+                self.nvram[REG_A as usize] = v & 0x7F;
+                self.update_periodic();
+            }
+            REG_B => {
+                // 12-hour mode is not supported; keep 24h.
+                self.nvram[REG_B as usize] = (v & !B_SET) | B_24H;
+                self.update_periodic();
+            }
+            i => self.nvram[i as usize] = v,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn civil() {
-        assert_eq!(super::civil_from_days(0), (1970, 1, 1));
-        assert_eq!(super::civil_from_days(20_386), (2025, 10, 25));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_386), (2025, 10, 25));
+        assert_eq!(days_from_civil(2025, 10, 25), 20_386);
+        assert_eq!(days_from_civil(2000, 2, 29), civil_days(2000, 2, 29));
+    }
+
+    fn civil_days(y: i64, m: u32, d: u32) -> i64 {
+        (0..40_000).find(|&n| civil_from_days(n) == (y, m, d)).unwrap()
+    }
+
+    #[test]
+    fn guest_can_set_hours() {
+        let mut rtc = Rtc::new();
+        rtc.pio_write(0, &[0x04]);
+        rtc.pio_write(1, &[0x23]); // BCD 23h
+        let mut b = [0u8];
+        rtc.pio_read(1, &mut b);
+        assert_eq!(b[0], 0x23);
     }
 }

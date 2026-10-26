@@ -1,14 +1,16 @@
 //! Native VirtualCraft hypervisor on the Windows Hypervisor Platform.
 //!
 //! This crate is a small virtual machine monitor (VMM) that talks to
-//! `WinHvPlatform.dll` directly – no QEMU involved. It boots Linux guests
-//! via the Linux boot protocol and provides a minimal PC device model
-//! (16550 UART, IOAPIC, virtio-mmio block device, linear framebuffer).
+//! `WinHvPlatform.dll` directly – no QEMU involved. It boots Linux via the
+//! Linux boot protocol or any UEFI OS (Linux, Windows) through OVMF, on a
+//! PC device model: i440FX/PIIX PCI, IOAPIC, PIT, RTC, i8042 keyboard and
+//! mouse, 16550 UART, AHCI (SATA disks, ATAPI DVD), virtio-blk/-net,
+//! e1000, Bochs VGA, ACPI and SMBIOS.
 
 pub mod backend;
 pub mod firmware;
 #[cfg(windows)]
-mod keymap;
+pub mod keymap;
 #[cfg(windows)]
 pub mod png;
 #[cfg(windows)]
@@ -28,7 +30,15 @@ pub fn native_disk_format(format: vc_core::DiskFormat) -> Option<vc_disk::Native
 #[cfg(windows)]
 mod acpi;
 #[cfg(windows)]
+mod ahci;
+#[cfg(windows)]
 mod aml;
+#[cfg(windows)]
+mod ata;
+#[cfg(windows)]
+mod e1000;
+#[cfg(windows)]
+mod smbios;
 #[cfg(windows)]
 pub mod boot;
 #[cfg(windows)]

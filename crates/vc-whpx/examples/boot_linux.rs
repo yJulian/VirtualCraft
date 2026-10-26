@@ -2,14 +2,14 @@
 //! stdout. Usage: boot_linux <bzImage> [initrd] [seconds] [extra cmdline]
 //!
 //! Environment: `VC_CPUS` (vCPU count), `VC_DISK` (attach .vhdx/.img),
-//! `VC_FB` (enable framebuffer), `VC_NET` (NAT network),
+//! `VC_FB` (enable framebuffer), `VC_NET` (NAT network), `VC_NIC=e1000`, `VC_SATA` (disk on AHCI),
 //! `VC_INPUT` ("cmd1;cmd2" typed after `VC_INPUT_DELAY` s, default 3).
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::Arc;
-    use vc_whpx::vm::{BootSpec, DiskSpec, NetSpec, StopReason, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     let kernel = std::fs::read(&args[1])?;
@@ -34,10 +34,18 @@ fn main() -> anyhow::Result<()> {
                 format: if p.ends_with(".vhdx") { vc_disk::NativeFormat::Vhdx } else { vc_disk::NativeFormat::Raw },
                 path: p.into(),
                 read_only: false,
+                bus: if env("VC_SATA").is_some() { DiskBus::Sata } else { DiskBus::Virtio },
+                cdrom: false,
             })
             .into_iter()
             .collect(),
-        network: env("VC_NET").map(|_| NetSpec { mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], tcp_forwards: vec![(18022, 22)] }),
+        network: env("VC_NET").map(|_| NetSpec {
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            tcp_forwards: vec![(18022, 22)],
+            model: if env("VC_NIC").as_deref() == Some("e1000") { NicModel::E1000 } else { NicModel::VirtioNet },
+        }),
+        rtc_utc_offset: 0,
+            shutdown_ctrl_alt_del: true,
     })?;
     vm.start()?;
     if let Some(script) = env("VC_INPUT") {

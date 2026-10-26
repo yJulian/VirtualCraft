@@ -94,7 +94,7 @@ impl Bus {
     }
 }
 
-/// An interrupt line wired to one IOAPIC pin (edge triggered).
+/// An interrupt line wired to one IOAPIC pin.
 #[derive(Clone)]
 pub struct IrqLine {
     ioapic: Arc<Mutex<IoApic>>,
@@ -106,8 +106,15 @@ impl IrqLine {
         IrqLine { ioapic, pin }
     }
 
+    /// Signals one edge (ISA style devices).
     pub fn trigger(&self) {
         self.ioapic.lock().unwrap().trigger(self.pin);
+    }
+
+    /// Drives the line level (PCI INTx, SCI): level triggered pins are
+    /// re-delivered after EOI while the line stays asserted.
+    pub fn set_level(&self, high: bool) {
+        self.ioapic.lock().unwrap().set_level(self.pin, high);
     }
 
     pub fn pin(&self) -> u8 {

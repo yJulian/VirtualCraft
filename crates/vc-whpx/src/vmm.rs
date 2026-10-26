@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use vc_core::config::{BootOrder, DisplayMode, NetworkMode, Protocol};
+use vc_core::config::{BootOrder, DiskInterface, DisplayMode, NetworkMode, OsType, Protocol};
 use vc_core::{runtime, VmBundle};
 
-use crate::vm::{BootSpec, DiskSpec, NetSpec, RunState, StopReason, Vm, VmSpec};
+use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, StopReason, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png};
 
 pub struct VmmArgs {
@@ -26,6 +26,15 @@ pub struct VmmArgs {
 }
 
 type CurrentVm = Arc<Mutex<Option<Arc<Vm>>>>;
+
+/// Last absolute pointer position (in guest pixels) and button state.
+struct Pointer {
+    x: f64,
+    y: f64,
+    buttons: u8,
+}
+
+static POINTER: Mutex<Pointer> = Mutex::new(Pointer { x: 0.0, y: 0.0, buttons: 0 });
 
 /// Locally administered MAC derived from the VM id (stable across starts).
 pub fn mac_for(id: &[u8; 16]) -> [u8; 6] {
@@ -53,11 +62,11 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             let vars_path = bundle.nvram_dir().join("efivars.fd");
             if !vars_path.exists() {
                 std::fs::create_dir_all(bundle.nvram_dir())?;
-                std::fs::copy(&fw.vars_template, &vars_path).context("UEFI-Variablen anlegen")?;
+                std::fs::write(&vars_path, fw.vars_template()?).context("UEFI-Variablen anlegen")?;
             }
-            eprintln!("UEFI-Firmware: {}", fw.code.display());
+            eprintln!("UEFI-Firmware: {}", fw.describe());
             BootSpec::Uefi {
-                code: std::fs::read(&fw.code).context("UEFI-Firmware lesen")?,
+                code: fw.code().context("UEFI-Firmware lesen")?,
                 vars: std::fs::read(&vars_path).context("UEFI-Variablen lesen")?,
                 vars_path,
             }
@@ -73,16 +82,24 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
                 format: native_disk_format(d.format)
                     .with_context(|| format!("Disk-Format {} wird nativ nicht unterstützt", d.format.id()))?,
                 read_only: d.readonly,
+                bus: match d.interface {
+                    DiskInterface::Virtio => DiskBus::Virtio,
+                    // NVMe is not emulated natively; SATA works everywhere.
+                    DiskInterface::Sata | DiskInterface::Nvme => DiskBus::Sata,
+                },
+                cdrom: false,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // Installation media: the ISO is attached as read-only virtio disk;
-    // UEFI boots it via El Torito or its hybrid GPT.
+    // Installation media: the ISO is a DVD in an ATAPI drive on the AHCI
+    // controller; UEFI boots it via El Torito.
     if let (Some(iso), true) = (&cfg.boot.iso, matches!(boot, BootSpec::Uefi { .. })) {
         let iso = DiskSpec {
             path: bundle.resolve(iso),
             format: vc_disk::NativeFormat::Raw,
             read_only: true,
+            bus: DiskBus::Sata,
+            cdrom: true,
         };
         if cfg.boot.order == BootOrder::CdromFirst || disks.is_empty() {
             disks.insert(0, iso);
@@ -100,9 +117,24 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             .filter(|f| f.protocol == Protocol::Tcp)
             .map(|f| (f.host_port, f.guest_port))
             .collect(),
+        model: match cfg.network.model {
+            vc_core::NicModel::VirtioNet => NicModel::VirtioNet,
+            // e1000e and RTL8139 are not emulated natively; the 82540EM
+            // has drivers in the same systems.
+            _ => NicModel::E1000,
+        },
     });
 
+    // Windows keeps the hardware clock in local time, everything else in UTC.
+    let rtc_utc_offset = if cfg.os == OsType::Windows {
+        chrono::Local::now().offset().local_minus_utc() as i64
+    } else {
+        0
+    };
+
     Ok(VmSpec {
+        rtc_utc_offset,
+        shutdown_ctrl_alt_del: cfg.os != OsType::Windows,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
         memory_mib: cfg.hardware.memory_mib,
@@ -303,17 +335,77 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
         "input-send-event" => {
             let vm = need_vm()?;
             let events = args.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut pointer = POINTER.lock().unwrap();
+            let (mut dx, mut dy, mut dz) = (0i32, 0i32, 0i32);
+            let mut moved = false;
             for e in events {
-                if e.get("type").and_then(Value::as_str) != Some("key") {
-                    continue; // pointer devices are not emulated natively yet
-                }
                 let data = &e["data"];
-                let down = data["down"].as_bool().unwrap_or(false);
-                if let Some(q) = data["key"]["data"].as_str() {
-                    if let Some(bytes) = keymap::encode(q, down) {
-                        vm.send_scancodes(&bytes);
+                match e.get("type").and_then(Value::as_str) {
+                    Some("key") => {
+                        let down = data["down"].as_bool().unwrap_or(false);
+                        if let Some(q) = data["key"]["data"].as_str() {
+                            if let Some(bytes) = keymap::encode(q, down) {
+                                vm.send_scancodes(&bytes);
+                            }
+                        }
                     }
+                    Some("rel") => {
+                        let v = data["value"].as_i64().unwrap_or(0) as i32;
+                        match data["axis"].as_str() {
+                            Some("x") => dx += v,
+                            Some("y") => dy += v,
+                            _ => {}
+                        }
+                        moved = true;
+                    }
+                    Some("abs") => {
+                        // The PS/2 mouse is relative: move by the difference to
+                        // the last absolute position, scaled to the screen.
+                        let (w, h) = vm.screen_size().unwrap_or((1024, 768));
+                        let v = data["value"].as_f64().unwrap_or(0.0) / 32767.0;
+                        match data["axis"].as_str() {
+                            Some("x") => {
+                                let target = v * w as f64;
+                                dx += (target - pointer.x).round() as i32;
+                                pointer.x = target;
+                            }
+                            Some("y") => {
+                                let target = v * h as f64;
+                                dy += (target - pointer.y).round() as i32;
+                                pointer.y = target;
+                            }
+                            _ => {}
+                        }
+                        moved = true;
+                    }
+                    Some("btn") => {
+                        let down = data["down"].as_bool().unwrap_or(false);
+                        let bit = match data["button"].as_str() {
+                            Some("left") => 1,
+                            Some("right") => 2,
+                            Some("middle") => 4,
+                            Some("wheel-up") => {
+                                dz -= down as i32;
+                                0
+                            }
+                            Some("wheel-down") => {
+                                dz += down as i32;
+                                0
+                            }
+                            _ => 0,
+                        };
+                        if down {
+                            pointer.buttons |= bit;
+                        } else {
+                            pointer.buttons &= !bit;
+                        }
+                        moved = true;
+                    }
+                    _ => {}
                 }
+            }
+            if moved {
+                vm.send_mouse(dx, dy, dz, pointer.buttons);
             }
             Ok(json!({}))
         }

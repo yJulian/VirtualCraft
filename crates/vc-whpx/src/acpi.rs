@@ -72,8 +72,27 @@ fn facs() -> Vec<u8> {
     t
 }
 
-/// DSDT: PCI root bridge (resources + INTx routing) and `\_S5`.
-fn dsdt(pci_mem_start: u32) -> Vec<u8> {
+/// Legacy devices behind the PIIX ISA bridge. Windows only binds i8042prt,
+/// the RTC and serial drivers to devices described here.
+fn isa_devices() -> Vec<u8> {
+    let dev = |name: &str, hid: &str, crs: Vec<u8>| {
+        let mut d = aml::name("_HID", aml::eisa_id(hid));
+        d.extend(aml::name("_CRS", crs));
+        aml::device(name, &d)
+    };
+    let mut isa = aml::name("_ADR", aml::integer(0x0001_0000));
+    isa.extend(dev("KBD_", "PNP0303", Resources::default().io_fixed(0x60, 1).io_fixed(0x64, 1).irq(1).finish()));
+    isa.extend(dev("MOU_", "PNP0F13", Resources::default().irq(12).finish()));
+    isa.extend(dev("RTC_", "PNP0B00", Resources::default().io_fixed(0x70, 2).irq(8).finish()));
+    isa.extend(dev("TMR_", "PNP0100", Resources::default().io_fixed(0x40, 4).irq(0).finish()));
+    isa.extend(dev("SPKR", "PNP0800", Resources::default().io_fixed(0x61, 1).finish()));
+    isa.extend(dev("COM1", "PNP0501", Resources::default().io_fixed(0x3F8, 8).irq(4).finish()));
+    isa
+}
+
+/// DSDT: PCI root bridge (resources + INTx routing), ISA devices,
+/// processors and `\_S5`.
+fn dsdt(cpus: u32, pci_mem_start: u32) -> Vec<u8> {
     let crs = Resources::default()
         .bus_numbers(0, 0xFF)
         .io_fixed(pci::CONFIG_ADDRESS_PORT, 8)
@@ -99,9 +118,19 @@ fn dsdt(pci_mem_start: u32) -> Vec<u8> {
     pci0.extend(aml::name("_UID", aml::integer(0)));
     pci0.extend(aml::name("_CRS", crs));
     pci0.extend(aml::name("_PRT", aml::package(&prt)));
+    pci0.extend(aml::device("ISA_", &isa_devices()));
+
+    let mut sb = aml::device("PCI0", &pci0);
+    // Processor objects for every MADT entry (Windows only starts CPUs it
+    // finds in the namespace).
+    for cpu in 0..cpus {
+        let mut c = aml::name("_HID", aml::string("ACPI0007"));
+        c.extend(aml::name("_UID", aml::integer(cpu as u64)));
+        sb.extend(aml::device(&format!("C{cpu:03X}"), &c));
+    }
 
     let mut t = header(b"DSDT", 2);
-    t.extend(aml::scope_root("_SB_", &aml::device("PCI0", &pci0)));
+    t.extend(aml::scope_root("_SB_", &sb));
     // Name (\_S5, Package () { 5, 5 })
     let typ = S5_SLEEP_TYPE as u8;
     t.extend_from_slice(&[0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, typ, 0x0A, typ]);
@@ -193,7 +222,7 @@ impl AcpiTables {
         };
 
         let facs_off = place(&mut tables, facs(), 64);
-        let dsdt_t = dsdt(pci_mem_start);
+        let dsdt_t = dsdt(cpus, pci_mem_start);
         let dsdt_len = dsdt_t.len();
         let dsdt_off = place(&mut tables, dsdt_t, 8);
         checksums.push((false, dsdt_off + 9, dsdt_off, dsdt_len));

@@ -78,6 +78,11 @@ impl StdVga {
         }
     }
 
+    /// Visible resolution while a graphics mode is active.
+    pub fn resolution(&self) -> Option<(u32, u32)> {
+        (self.dispi[4] & DISPI_ENABLED != 0).then(|| (self.dispi[1] as u32, self.dispi[2] as u32))
+    }
+
     /// Current picture as RGBA, if a linear graphics mode is active.
     pub fn snapshot(&self) -> Option<(u32, u32, Vec<u8>)> {
         if self.dispi[4] & DISPI_ENABLED == 0 || self.dispi[3] != 32 {

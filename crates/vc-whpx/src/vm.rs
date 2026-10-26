@@ -17,12 +17,17 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result};
 
 use crate::acpi::{self, AcpiTables};
+use crate::ahci::{self, Ahci};
+use crate::ata::{AtaDrive, DriveKind};
 use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
 use crate::bus::{Bus, IrqLine};
 use crate::devices::i8042::{self, I8042};
 use crate::devices::ioapic::{IoApic, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::legacy::{AcpiPm, Pic};
-use crate::devices::rtc::{Rtc, RTC_PORT};
+use crate::devices::pit::{Pit, SpeakerPort, PIT_GSI, PIT_PORT, SPEAKER_PORT};
+use crate::devices::rtc::{Rtc, RTC_IRQ, RTC_PORT};
+use crate::e1000::E1000;
+use crate::smbios;
 use crate::devices::serial::{Serial, SerialSink, COM1_BASE, COM1_IRQ};
 use crate::flash::Flash;
 use crate::fw_cfg::{FwCfg, FW_CFG_PORT};
@@ -77,9 +82,24 @@ pub struct VmSpec {
     /// Graphical output: simple framebuffer (Linux) or Bochs VGA (UEFI).
     pub graphics: bool,
     pub serial_sink: SerialSink,
-    /// virtio-blk disks in boot order.
+    /// Disks and CD/DVD drives in boot order.
     pub disks: Vec<DiskSpec>,
     pub network: Option<NetSpec>,
+    /// Seconds the guest's RTC runs ahead of UTC (Windows expects local time).
+    pub rtc_utc_offset: i64,
+    /// Also send Ctrl+Alt+Del on a graceful shutdown request (for Linux
+    /// guests without ACPI button handling; Windows would show its
+    /// security screen).
+    pub shutdown_ctrl_alt_del: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiskBus {
+    /// virtio-blk (fast, needs drivers on Windows)
+    #[default]
+    Virtio,
+    /// SATA port on the AHCI controller (drivers everywhere)
+    Sata,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +107,17 @@ pub struct DiskSpec {
     pub path: PathBuf,
     pub format: vc_disk::NativeFormat,
     pub read_only: bool,
+    pub bus: DiskBus,
+    /// ATAPI CD/DVD drive with an ISO image (SATA only).
+    pub cdrom: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NicModel {
+    #[default]
+    VirtioNet,
+    /// Intel 82540EM, supported by Windows out of the box
+    E1000,
 }
 
 #[derive(Debug, Clone)]
@@ -94,9 +125,12 @@ pub struct NetSpec {
     pub mac: [u8; 6],
     /// TCP port forwards: host port → guest port.
     pub tcp_forwards: Vec<(u16, u16)>,
+    pub model: NicModel,
 }
 
 const MAX_DISKS: usize = 16;
+/// AHCI controller position (like the ICH9 SATA function on real boards).
+const SLOT_AHCI: u8 = 0x1F;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
@@ -127,6 +161,7 @@ struct Shared {
     // Field order matters for drop: devices (holding partition references)
     // first, then the partition, then guest memory.
     bus: Bus,
+    ioapic: Arc<Mutex<IoApic>>,
     partition: Arc<Partition>,
     control: Control,
     cpus: u32,
@@ -153,6 +188,7 @@ pub struct Vm {
     pm: Arc<Mutex<AcpiPm>>,
     display: Display,
     flash: Option<Arc<Mutex<Flash>>>,
+    shutdown_ctrl_alt_del: bool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -217,16 +253,31 @@ impl Vm {
         )));
         let i8042 = Arc::new(Mutex::new(I8042::new(
             IrqLine::new(ioapic.clone(), i8042::KBD_IRQ),
+            IrqLine::new(ioapic.clone(), i8042::MOUSE_IRQ),
             stopper(StopReason::Reboot),
         )));
         let pm = Arc::new(Mutex::new(AcpiPm::new(
             stopper(StopReason::PowerOff),
             IrqLine::new(ioapic.clone(), acpi::SCI_IRQ),
         )));
+        let pit = Arc::new(Mutex::new(Pit::new(IrqLine::new(ioapic.clone(), PIT_GSI))));
         let mut bus = Bus::default();
         bus.add_pio(COM1_BASE, 8, serial.clone());
+        // Port 0x61 sits inside the i8042's 0x60-0x64 range; the first
+        // registered device wins.
+        bus.add_pio(SPEAKER_PORT, 1, Arc::new(Mutex::new(SpeakerPort::new(pit.clone()))));
         bus.add_pio(i8042::DATA_PORT, 5, i8042.clone());
-        bus.add_pio(RTC_PORT, 2, Arc::new(Mutex::new(Rtc::with_memory(layout.low_end, layout.high_size))));
+        bus.add_pio(PIT_PORT, 4, pit);
+        bus.add_pio(
+            RTC_PORT,
+            2,
+            Arc::new(Mutex::new(Rtc::with_memory(
+                layout.low_end,
+                layout.high_size,
+                spec.rtc_utc_offset,
+                IrqLine::new(ioapic.clone(), RTC_IRQ),
+            ))),
+        );
         bus.add_pio(0x20, 2, Arc::new(Mutex::new(Pic::default())));
         bus.add_pio(0xA0, 2, Arc::new(Mutex::new(Pic::default())));
         bus.add_pio(acpi::PM_IO_BASE, acpi::PM_PORT_COUNT, pm.clone());
@@ -246,29 +297,63 @@ impl Vm {
         let mut net_parts = None;
         if let Some(n) = &spec.network {
             let (to_backend, from_guest) = mpsc::channel();
-            let (dev, rx) = Net::new(n.mac, to_backend);
-            let transport = Arc::new(Mutex::new(VirtioPci::new(
-                Box::new(dev),
-                mem.clone(),
-                partition.clone(),
-                Some((ioapic.clone(), pci::intx_gsi(SLOT_NET, 0))),
-            )));
-            slots.push(PciSlot { devfn: SLOT_NET << 3, dev: transport.clone() });
-            net_parts = Some((transport, rx, from_guest, n.clone()));
+            let gsi = pci::intx_gsi(SLOT_NET, 0);
+            let sink = match n.model {
+                NicModel::VirtioNet => {
+                    let (dev, rx) = Net::new(n.mac, to_backend);
+                    let transport = Arc::new(Mutex::new(VirtioPci::new(
+                        Box::new(dev),
+                        mem.clone(),
+                        partition.clone(),
+                        Some((ioapic.clone(), gsi)),
+                    )));
+                    slots.push(PciSlot { devfn: SLOT_NET << 3, dev: transport.clone() });
+                    virtio_frame_sink(transport, rx)
+                }
+                NicModel::E1000 => {
+                    let (dev, rx) = E1000::new(n.mac, mem.clone(), ioapic.clone(), gsi, to_backend);
+                    let dev = Arc::new(Mutex::new(dev));
+                    slots.push(PciSlot { devfn: SLOT_NET << 3, dev: dev.clone() });
+                    e1000_frame_sink(dev, rx)
+                }
+            };
+            net_parts = Some((sink, from_guest, n.clone()));
         }
+
+        // Disks: virtio-blk functions from SLOT_FIRST_DISK, SATA drives on
+        // the ports of one AHCI controller. Boot order follows `spec.disks`.
         let mut boot_order = String::new();
+        let mut sata = Vec::new();
+        let mut virtio_slot = SLOT_FIRST_DISK;
         for (i, d) in spec.disks.iter().enumerate() {
-            let image = vc_disk::open(&d.path, d.format, d.read_only)
+            let image = vc_disk::open(&d.path, d.format, d.read_only || d.cdrom)
                 .with_context(|| format!("Disk {} öffnen", d.path.display()))?;
-            let slot = SLOT_FIRST_DISK + i as u8;
-            let transport = VirtioPci::new(
-                Box::new(Block::new(image, format!("vcraft-disk{i}"))),
-                mem.clone(),
-                partition.clone(),
-                Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
-            );
-            slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
-            boot_order.push_str(&format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
+            if d.bus == DiskBus::Sata || d.cdrom {
+                let port = sata.len();
+                if port >= ahci::MAX_PORTS {
+                    anyhow::bail!("höchstens {} SATA-Laufwerke werden unterstützt", ahci::MAX_PORTS);
+                }
+                let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
+                sata.push(AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1])));
+                boot_order.push_str(&format!("/pci@i0cf8/pci8086,2922@{SLOT_AHCI:x}/drive@{port:x}/disk@0\n"));
+            } else {
+                let slot = virtio_slot;
+                virtio_slot += 1;
+                let transport = VirtioPci::new(
+                    Box::new(Block::new(image, format!("vcraft-disk{i}"))),
+                    mem.clone(),
+                    partition.clone(),
+                    Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
+                );
+                slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
+                boot_order.push_str(&format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
+            }
+        }
+        if !sata.is_empty() || uefi {
+            // Firmware boots always find a SATA controller (like real boards),
+            // even without drives.
+            let ahci = Ahci::new(sata, mem.clone(), partition.clone(), ioapic.clone(), pci::intx_gsi(SLOT_AHCI, 0));
+            slots.push(PciSlot { devfn: SLOT_AHCI << 3, dev: Arc::new(Mutex::new(ahci)) });
         }
         let pci_bus = PciBus::new(slots);
         bus.add_pio(pci::CONFIG_ADDRESS_PORT, 8, Arc::new(Mutex::new(PciConfigPorts::new(
@@ -276,7 +361,7 @@ impl Vm {
             stopper(StopReason::Reboot),
         ))));
         bus.set_pci(pci_bus.clone());
-        bus.add_mmio(IOAPIC_BASE, IOAPIC_SIZE, ioapic);
+        bus.add_mmio(IOAPIC_BASE, IOAPIC_SIZE, ioapic.clone());
 
         for vp in 0..spec.cpus {
             partition.create_vcpu(vp)?;
@@ -327,6 +412,12 @@ impl Vm {
                 }
                 fw.add_file("etc/e820", e820);
                 fw.add_file("bootorder", boot_order.into_bytes());
+                smbios::add_to_fw_cfg(
+                    &mut fw,
+                    spec.uuid,
+                    spec.cpus,
+                    &[(0, layout.low_end), (HIGH_MEM_START, layout.high_size)],
+                );
                 acpi_tables.add_to_fw_cfg(&mut fw);
                 bus.add_pio(FW_CFG_PORT, 2, Arc::new(Mutex::new(fw)));
                 // Architectural reset state: CS = F000 with base FFFF0000, so
@@ -342,6 +433,7 @@ impl Vm {
 
         let shared = Arc::new(Shared {
             bus,
+            ioapic,
             partition,
             control: Control {
                 state: Mutex::new((RunState::Running, None)),
@@ -356,8 +448,7 @@ impl Vm {
         *shared_slot.lock().unwrap() = Some(Arc::downgrade(&shared));
 
         let net = match net_parts {
-            Some((transport, rx, from_guest, cfg)) => {
-                let sink = guest_frame_sink(transport, rx);
+            Some((sink, from_guest, cfg)) => {
                 let thread = nat::spawn(NatConfig { tcp_forwards: cfg.tcp_forwards }, from_guest, sink)
                     .context("Netzwerk (NAT) starten – Port für Weiterleitung belegt?")?;
                 Some(NetHandle { _thread: thread })
@@ -373,6 +464,7 @@ impl Vm {
             pm,
             display,
             flash,
+            shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,
             threads: Mutex::new(Vec::new()),
         }))
     }
@@ -439,13 +531,15 @@ impl Vm {
         self.shared.request_stop(reason);
     }
 
-    /// Graceful shutdown: ACPI power button (systemd, Windows) plus
-    /// Ctrl+Alt+Del (minimal Linux inits); a resulting reboot counts as
-    /// power off.
+    /// Graceful shutdown: ACPI power button (systemd, Windows) plus, if
+    /// enabled, Ctrl+Alt+Del (minimal Linux inits); a resulting reboot
+    /// counts as power off.
     pub fn request_shutdown(&self) {
         self.shared.shutdown_requested.store(true, Ordering::SeqCst);
         self.pm.lock().unwrap().press_power_button();
-        self.ctrl_alt_del();
+        if self.shutdown_ctrl_alt_del {
+            self.ctrl_alt_del();
+        }
     }
 
     /// Sends Ctrl+Alt+Del to the guest.
@@ -458,9 +552,24 @@ impl Vm {
         self.i8042.lock().unwrap().inject_scancodes(codes);
     }
 
+    /// Relative PS/2 mouse input (`dy` > 0 = down, `dz` > 0 = wheel down);
+    /// `buttons`: bit 0 left, bit 1 right, bit 2 middle.
+    pub fn send_mouse(&self, dx: i32, dy: i32, dz: i32, buttons: u8) {
+        self.i8042.lock().unwrap().inject_mouse(dx, dy, dz, buttons);
+    }
+
     /// Sends bytes to the guest's serial console.
     pub fn serial_input(&self, bytes: &[u8]) {
         self.serial.lock().unwrap().push_input(bytes);
+    }
+
+    /// Current display resolution.
+    pub fn screen_size(&self) -> Option<(u32, u32)> {
+        match &self.display {
+            Display::None => None,
+            Display::Vga(vga) => vga.lock().unwrap().resolution(),
+            Display::Linear(fb) => Some((fb.width, fb.height)),
+        }
     }
 
     pub fn has_display(&self) -> bool {
@@ -489,11 +598,30 @@ impl Vm {
     }
 }
 
+// The NAT thread only holds weak references to the NIC: the NIC owns the
+// channel sender, so once the VM drops it, the channel closes and the NAT
+// thread ends (a strong reference would keep the whole VM – partition and
+// guest memory – alive across reboots).
+
 /// Delivers frames from the NAT thread into the virtio-net RX queue.
-fn guest_frame_sink(transport: Arc<Mutex<VirtioPci>>, rx: RxQueue) -> nat::FrameSink {
+fn virtio_frame_sink(transport: Arc<Mutex<VirtioPci>>, rx: RxQueue) -> nat::FrameSink {
+    let transport = Arc::downgrade(&transport);
     Box::new(move |frame| {
-        Net::queue_frame(&rx, frame);
-        transport.lock().unwrap().kick(0);
+        if let Some(t) = transport.upgrade() {
+            Net::queue_frame(&rx, frame);
+            t.lock().unwrap().kick(0);
+        }
+    })
+}
+
+/// Delivers frames from the NAT thread into the e1000 receive ring.
+fn e1000_frame_sink(dev: Arc<Mutex<E1000>>, rx: crate::e1000::RxQueue) -> nat::FrameSink {
+    let dev = Arc::downgrade(&dev);
+    Box::new(move |frame| {
+        if let Some(d) = dev.upgrade() {
+            E1000::queue_frame(&rx, frame);
+            d.lock().unwrap().poll_rx();
+        }
     })
 }
 
@@ -636,7 +764,8 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
                     }
                 }
             }
-            exit_reason::X64_APIC_EOI | exit_reason::X64_INTERRUPT_WINDOW => {}
+            exit_reason::X64_APIC_EOI => shared.ioapic.lock().unwrap().eoi(exit.first_u32() as u8),
+            exit_reason::X64_INTERRUPT_WINDOW => {}
             exit_reason::CANCELED => {}
             exit_reason::UNRECOVERABLE_EXCEPTION => {
                 // Triple fault: real hardware resets.

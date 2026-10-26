@@ -253,7 +253,8 @@ impl VmConfig {
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;
             cfg.hardware.firmware = Firmware::Uefi;
-            cfg.network.model = NicModel::E1000e;
+            // Inbox driver in every Windows version, emulated by both backends.
+            cfg.network.model = NicModel::E1000;
         }
         cfg
     }

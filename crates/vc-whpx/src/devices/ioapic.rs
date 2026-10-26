@@ -11,6 +11,8 @@ pub const IOAPIC_SIZE: u64 = 0x1000;
 pub const NUM_PINS: usize = 24;
 
 const MASKED: u64 = 1 << 16;
+const LEVEL: u64 = 1 << 15;
+const REMOTE_IRR: u64 = 1 << 14;
 
 pub struct IoApic {
     partition: Arc<Partition>,
@@ -19,6 +21,8 @@ pub struct IoApic {
     redirection: [u64; NUM_PINS],
     /// Edges that arrived while the pin was masked.
     pending: u32,
+    /// Current level of each input line (see [`IoApic::set_level`]).
+    lines: u32,
 }
 
 impl IoApic {
@@ -29,9 +33,11 @@ impl IoApic {
             select: 0,
             redirection: [MASKED; NUM_PINS],
             pending: 0,
+            lines: 0,
         }
     }
 
+    /// Edge on `pin`.
     pub fn trigger(&mut self, pin: u8) {
         let pin = pin as usize;
         if pin >= NUM_PINS {
@@ -44,10 +50,51 @@ impl IoApic {
         self.deliver(pin);
     }
 
+    /// Sets the level of `pin`. Level-triggered entries deliver while the
+    /// line is high and no EOI is outstanding; edge-triggered entries fire
+    /// on the rising edge.
+    pub fn set_level(&mut self, pin: u8, high: bool) {
+        let pin = pin as usize;
+        if pin >= NUM_PINS {
+            return;
+        }
+        let was_high = self.lines & (1 << pin) != 0;
+        if high {
+            self.lines |= 1 << pin;
+        } else {
+            self.lines &= !(1 << pin);
+        }
+        if self.redirection[pin] & LEVEL != 0 {
+            self.service_level(pin);
+        } else if high && !was_high {
+            self.trigger(pin as u8);
+        }
+    }
+
+    fn service_level(&mut self, pin: usize) {
+        let entry = self.redirection[pin];
+        if self.lines & (1 << pin) != 0 && entry & (MASKED | REMOTE_IRR) == 0 {
+            self.redirection[pin] |= REMOTE_IRR;
+            self.deliver(pin);
+        }
+    }
+
+    /// End of interrupt for `vector` (local APIC EOI of a level interrupt).
+    pub fn eoi(&mut self, vector: u8) {
+        for pin in 0..NUM_PINS {
+            let entry = self.redirection[pin];
+            if entry & REMOTE_IRR != 0 && (entry & 0xFF) as u8 == vector {
+                self.redirection[pin] &= !REMOTE_IRR;
+                self.service_level(pin);
+            }
+        }
+    }
+
     fn deliver(&mut self, pin: usize) {
         let entry = self.redirection[pin];
         let vector = (entry & 0xFF) as u8;
         if vector < 0x10 {
+            self.redirection[pin] &= !REMOTE_IRR;
             return;
         }
         let delivery_mode = (entry >> 8) & 0x7;
@@ -93,9 +140,17 @@ impl IoApic {
                 } else {
                     *entry = (*entry & 0xFFFF_FFFF) | ((value as u64) << 32);
                 }
-                if *entry & MASKED == 0 && self.pending & (1 << pin) != 0 {
-                    self.pending &= !(1 << pin);
-                    self.deliver(pin);
+                if *entry & LEVEL == 0 {
+                    *entry &= !REMOTE_IRR;
+                }
+                if *entry & MASKED == 0 {
+                    if *entry & LEVEL != 0 {
+                        self.pending &= !(1 << pin);
+                        self.service_level(pin);
+                    } else if self.pending & (1 << pin) != 0 {
+                        self.pending &= !(1 << pin);
+                        self.deliver(pin);
+                    }
                 }
             }
             _ => {}
@@ -118,9 +173,7 @@ impl MmioDevice for IoApic {
         match offset {
             0x00 => self.select = value as u8,
             0x10 => self.write_register(value),
-            0x40 => {
-                // EOI register (version 0x20+); edge triggered only, nothing to do.
-            }
+            0x40 => self.eoi(value as u8), // EOI register (version 0x20+)
             _ => {}
         }
     }

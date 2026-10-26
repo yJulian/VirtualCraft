@@ -1,15 +1,22 @@
 //! Boots OVMF on the native WHPX VMM. Serial console goes to stdout, a
-//! screenshot is written at the end.
+//! screenshot is written at the end. Guest reboots restart the VM (like
+//! `virtualcraft-vmm`), so whole OS installations can run through.
 //! Usage: boot_uefi <OVMF_CODE.fd> <vars.fd (will be modified)> <seconds> <screenshot.png> [disk|iso ...]
 //!
-//! Environment: `VC_NET` (NAT network), `VC_INPUT` ("cmd1;cmd2" typed after
-//! `VC_INPUT_DELAY` seconds on the serial console).
+//! `.iso` files become ATAPI DVD drives, other images disks (virtio, or
+//! SATA with `VC_SATA`). Environment: `VC_CPUS`, `VC_MEM` (MiB), `VC_NET`
+//! (NAT network), `VC_NIC=e1000`, `VC_INPUT` ("cmd1;cmd2" typed after
+//! `VC_INPUT_DELAY` seconds on the serial console), `VC_KEYS`
+//! ("5:spc;30:ret,tab" – at second 5 press space, at 30 Enter then Tab),
+//! `VC_SHOTS=<n>` (additional screenshot every n seconds, numbered), `VC_KEYS_AFTER=<text>`
+//! (`VC_KEYS` times count from the first serial output containing the text).
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use std::io::Write;
-    use std::sync::Arc;
-    use vc_whpx::vm::{BootSpec, DiskSpec, NetSpec, StopReason, Vm, VmSpec};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     let code = std::fs::read(&args[1])?;
@@ -17,54 +24,154 @@ fn main() -> anyhow::Result<()> {
     let seconds: u64 = args[3].parse()?;
     let shot = args[4].clone();
     let env = |k: &str| std::env::var(k).ok();
-    let disks = args[5..]
+    let sata = env("VC_SATA").is_some();
+    let disks: Vec<DiskSpec> = args[5..]
         .iter()
-        .map(|p| DiskSpec {
-            format: if p.ends_with(".vhdx") { vc_disk::NativeFormat::Vhdx } else { vc_disk::NativeFormat::Raw },
-            read_only: p.ends_with(".iso"),
-            path: p.into(),
+        .map(|p| {
+            let iso = p.to_ascii_lowercase().ends_with(".iso");
+            DiskSpec {
+                format: if p.ends_with(".vhdx") { vc_disk::NativeFormat::Vhdx } else { vc_disk::NativeFormat::Raw },
+                read_only: iso,
+                path: p.into(),
+                bus: if sata || iso { DiskBus::Sata } else { DiskBus::Virtio },
+                cdrom: iso,
+            }
         })
         .collect();
 
-    let vm = Vm::new(&VmSpec {
-        uuid: [9; 16],
-        cpus: 2,
-        memory_mib: 1024,
-        boot: BootSpec::Uefi { code, vars: std::fs::read(&vars_path)?, vars_path },
-        graphics: true,
-        serial_sink: Arc::new(|b: &[u8]| {
-            let mut out = std::io::stdout().lock();
-            let _ = out.write_all(b);
-            let _ = out.flush();
-        }),
-        disks,
-        network: env("VC_NET").map(|_| NetSpec { mac: [0x52, 0x54, 0, 0x12, 0x34, 0x57], tcp_forwards: vec![] }),
-    })?;
-    vm.start()?;
+    let current: Arc<Mutex<Option<Arc<Vm>>>> = Arc::default();
+    let with_vm = {
+        let current = current.clone();
+        move |f: &dyn Fn(&Vm)| {
+            if let Some(vm) = current.lock().unwrap().clone() {
+                f(&vm);
+            }
+        }
+    };
+    let start = Instant::now();
+    let keys_start: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(env("VC_KEYS_AFTER").is_none().then_some(start)));
+    let trigger = env("VC_KEYS_AFTER").unwrap_or_default();
+    let serial_text = Arc::new(Mutex::new(String::new()));
+    let quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
     if let Some(script) = env("VC_INPUT") {
         let delay: u64 = env("VC_INPUT_DELAY").and_then(|v| v.parse().ok()).unwrap_or(10);
-        let vm = vm.clone();
+        let with_vm = with_vm.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(delay));
+            std::thread::sleep(Duration::from_secs(delay));
             for cmd in script.split(';') {
-                vm.serial_input(format!("{cmd}\r").as_bytes());
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                with_vm(&|vm| vm.serial_input(format!("{cmd}\r").as_bytes()));
+                std::thread::sleep(Duration::from_millis(1500));
             }
         });
     }
-    let watchdog = vm.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(seconds));
-        if let Some((w, h, rgba)) = watchdog.framebuffer_rgba() {
-            let _ = std::fs::write(&shot, vc_whpx::png::encode_rgb(w, h, &rgba));
-            eprintln!("\n[Screenshot {w}x{h} gespeichert]");
-        } else {
-            eprintln!("\n[keine Grafikausgabe aktiv]");
+    if let Some(script) = env("VC_KEYS") {
+        let with_vm = with_vm.clone();
+        let keys_start = keys_start.clone();
+        std::thread::spawn(move || {
+            let start = loop {
+                if let Some(t) = *keys_start.lock().unwrap() {
+                    break t;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            for entry in script.split(';') {
+                let Some((at, keys)) = entry.split_once(':') else { continue };
+                let at = Duration::from_secs(at.trim().parse().unwrap_or(0));
+                if let Some(wait) = at.checked_sub(start.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+                for key in keys.split(',') {
+                    // "shift+tab": hold modifiers while pressing the key
+                    let parts: Vec<&str> = key.trim().split('+').collect();
+                    with_vm(&|vm| {
+                        for p in &parts {
+                            if let Some(b) = vc_whpx::keymap::encode(p, true) {
+                                vm.send_scancodes(&b);
+                            }
+                        }
+                        for p in parts.iter().rev() {
+                            if let Some(b) = vc_whpx::keymap::encode(p, false) {
+                                vm.send_scancodes(&b);
+                            }
+                        }
+                    });
+                    eprintln!("[Taste {key} bei {:?}]", start.elapsed());
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        });
+    }
+    let save = move |vm: &Vm, path: &str| {
+        if let Some((w, h, rgba)) = vm.framebuffer_rgba() {
+            let _ = std::fs::write(path, vc_whpx::png::encode_rgb(w, h, &rgba));
+            eprintln!("[Screenshot {w}x{h}: {path} nach {:?}]", start.elapsed());
         }
-        watchdog.stop(StopReason::HostQuit);
-    });
-    let reason = vm.wait();
-    println!("\n[VM beendet: {reason:?}]");
+    };
+    if let Some(every) = env("VC_SHOTS").and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0) {
+        let with_vm = with_vm.clone();
+        let base = shot.trim_end_matches(".png").to_string();
+        std::thread::spawn(move || {
+            for i in 1.. {
+                std::thread::sleep(Duration::from_secs(every));
+                with_vm(&|vm| save(vm, &format!("{base}-{:05}.png", i * every)));
+            }
+        });
+    }
+    {
+        let current = current.clone();
+        let quit = quit.clone();
+        let shot = shot.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(seconds));
+            quit.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(vm) = current.lock().unwrap().clone() {
+                save(&vm, &shot);
+                vm.stop(StopReason::HostQuit);
+            }
+        });
+    }
+
+    loop {
+        let vm = Vm::new(&VmSpec {
+            uuid: [9; 16],
+            cpus: env("VC_CPUS").and_then(|v| v.parse().ok()).unwrap_or(2),
+            memory_mib: env("VC_MEM").and_then(|v| v.parse().ok()).unwrap_or(1024),
+            boot: BootSpec::Uefi { code: code.clone(), vars: std::fs::read(&vars_path)?, vars_path: vars_path.clone() },
+            graphics: true,
+            serial_sink: {
+                let (keys_start, trigger, serial_text) = (keys_start.clone(), trigger.clone(), serial_text.clone());
+                Arc::new(move |b: &[u8]| {
+                if keys_start.lock().unwrap().is_none() {
+                    let mut t = serial_text.lock().unwrap();
+                    t.push_str(&String::from_utf8_lossy(b));
+                    if t.contains(&trigger) {
+                        *keys_start.lock().unwrap() = Some(Instant::now());
+                    }
+                }
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(b);
+                let _ = out.flush();
+            })
+            },
+            disks: disks.clone(),
+            network: env("VC_NET").map(|_| NetSpec {
+                mac: [0x52, 0x54, 0, 0x12, 0x34, 0x57],
+                tcp_forwards: vec![],
+                model: if env("VC_NIC").as_deref() == Some("e1000") { NicModel::E1000 } else { NicModel::VirtioNet },
+            }),
+            rtc_utc_offset: 0,
+            shutdown_ctrl_alt_del: true,
+        })?;
+        *current.lock().unwrap() = Some(vm.clone());
+        vm.start()?;
+        let reason = vm.wait();
+        *current.lock().unwrap() = None;
+        println!("\n[VM beendet: {reason:?} nach {:?}]", start.elapsed());
+        if reason != StopReason::Reboot || quit.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+    }
     Ok(())
 }
 

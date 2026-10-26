@@ -62,6 +62,14 @@ pub fn integer(v: u64) -> Vec<u8> {
     }
 }
 
+/// String constant.
+pub fn string(s: &str) -> Vec<u8> {
+    let mut v = vec![0x0D];
+    v.extend_from_slice(s.as_bytes());
+    v.push(0);
+    v
+}
+
 /// Compressed EISA id, e.g. `PNP0A03`.
 pub fn eisa_id(id: &str) -> Vec<u8> {
     let b = id.as_bytes();
@@ -130,6 +138,13 @@ impl Resources {
         self.0.extend_from_slice(&base.to_le_bytes());
         self.0.extend_from_slice(&base.to_le_bytes());
         self.0.extend_from_slice(&[0x01, len]);
+        self
+    }
+
+    /// `IRQNoFlags () { irq }` (ISA: edge triggered, active high).
+    pub fn irq(mut self, irq: u8) -> Self {
+        self.0.push(0x22);
+        self.0.extend_from_slice(&(1u16 << irq).to_le_bytes());
         self
     }
 
