@@ -1,0 +1,15 @@
+[package]
+name = "vc-hyperv"
+description = "VirtualCraft Hyper-V backend (generation 2 VMs, GPU partitioning)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+vc-core.workspace = true
+vc-whpx.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wmi = { version = "0.18", default-features = false }

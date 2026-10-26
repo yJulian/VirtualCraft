@@ -1,4 +1,5 @@
-//! `virtualcraft-vmm` – runs a single VM on the native WHPX backend.
+//! `virtualcraft-vmm` – runs a single VM: natively on WHPX, or with
+//! `--hyperv` as stand-in process for a Hyper-V VM.
 //! Normally started by `virtualcraft` / `virtualcraft-cli`, not by hand.
 
 use std::path::PathBuf;
@@ -6,7 +7,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(version, about = "VirtualCraft nativer VM-Prozess (WHPX)")]
+#[command(version, about = "VirtualCraft VM-Prozess (nativ auf WHPX oder Hyper-V)")]
 struct Args {
     /// VM bundle directory (*.vcvm)
     #[arg(long)]
@@ -17,21 +18,58 @@ struct Args {
     session_port: u16,
     #[arg(long)]
     serial_port: u16,
+    /// Run the bundle as Hyper-V VM instead of on the native VMM.
+    #[arg(long)]
+    hyperv: bool,
+    /// Write stdout/stderr to this file (used when started elevated).
+    #[arg(long)]
+    log: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+fn redirect_output(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let err = file.try_clone()?;
+    // SAFETY: the handles stay open for the life of the process.
+    unsafe {
+        SetStdHandle(STD_OUTPUT_HANDLE, file.into_raw_handle());
+        SetStdHandle(STD_ERROR_HANDLE, err.into_raw_handle());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let a = Args::parse();
-    vc_whpx::vmm::run(vc_whpx::vmm::VmmArgs {
-        bundle: a.bundle,
-        qmp_port: a.qmp_port,
-        session_port: a.session_port,
-        serial_port: a.serial_port,
-    })
+    if let Some(log) = &a.log {
+        redirect_output(log)?;
+    }
+    if a.hyperv {
+        vc_hyperv::proxy::run(vc_hyperv::proxy::ProxyArgs {
+            bundle: a.bundle,
+            qmp_port: a.qmp_port,
+            session_port: a.session_port,
+            serial_port: a.serial_port,
+        })
+    } else {
+        vc_whpx::vmm::run(vc_whpx::vmm::VmmArgs {
+            bundle: a.bundle,
+            qmp_port: a.qmp_port,
+            session_port: a.session_port,
+            serial_port: a.serial_port,
+        })
+    }
 }
 
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
     let _ = Args::parse();
-    anyhow::bail!("Das native Backend benötigt Windows (WHPX)")
+    anyhow::bail!("Der VM-Prozess benötigt Windows (WHPX oder Hyper-V)")
 }

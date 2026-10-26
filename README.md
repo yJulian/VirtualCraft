@@ -56,6 +56,7 @@ crates/
                        ACPI-Tabellen, Monitor-Server
   vc-disk/             Disk-Images in reinem Rust: VHDX (lesen/schreiben/erstellen), RAW
   vc-qemu/             optionales QEMU-Backend (WHPX/KVM/HVF/TCG)
+  vc-hyperv/           Hyper-V-Backend (Generation 2, GPU-Partitionierung, Secure Boot/TPM)
   vc-backends/         Backend-Auswahl für GUI/CLI
 ```
 
@@ -90,6 +91,32 @@ USB-Treiber geladen hat, dient eine PS/2-Maus als Ersatz.
 **Noch nicht nativ:** BIOS-Boot, NVMe (wird als SATA emuliert), e1000e/RTL8139 (werden als e1000 emuliert),
 Secure Boot/TPM (Windows 11 braucht dafür die bekannten Setup-Ausnahmen), USB-Geräte außer dem Tablet,
 UDP-Portweiterleitungen, differenzierende VHDX. Dafür das QEMU-Backend verwenden.
+
+### Hyper-V-Backend (GPU-Partitionierung)
+
+Mit `backend = "hyperv"` (bzw. `--backend hyperv`, oder automatisch bei `--gpu partition`) läuft ein Bundle als
+Hyper-V-VM der Generation 2. Damit gibt es, was WHPX nicht bietet:
+
+* **GPU-P** – ein Anteil der Host-GPU für den Gast (`Get-VMHostPartitionableGpu` muss die GPU listen). Für
+  Windows-Gäste kopiert VirtualCraft vor jedem Start bei Bedarf den Host-Grafiktreiber in den Gast
+  (`System32\HostDriverStore`), auch nach Treiber-Updates.
+* Secure Boot und ein virtuelles TPM für Windows-Gäste (Windows 11 ohne Setup-Ausnahmen).
+
+VirtualCraft legt die Hyper-V-VM beim ersten Start an (Konfiguration im Bundle unter `.runtime\hyperv`, Notiz
+`virtualcraft-id:<ID>`) und gleicht sie bei jedem Start mit `vm.toml` ab: CPUs, RAM, Disks, ISO, Netzwerk
+(„Default Switch“), Bootreihenfolge, COM1 und GPU-Partition. Während die VM läuft, übersetzt ein
+`virtualcraft-vmm --hyperv`-Prozess das VirtualCraft-Monitorprotokoll in Hyper-V-WMI: Status, Pause,
+Herunterfahren über den Integrationsdienst, Vorschau über Hyper-V-Thumbnails, Tastatur (Scancodes) und
+absolute Maus über die synthetischen Geräte, serielle Konsole über eine Named Pipe. GUI und CLI funktionieren
+deshalb unverändert.
+
+Hyper-V braucht Administratorrechte: Ohne weitere Einrichtung fragt Windows beim VM-Start per UAC nach.
+`virtualcraft-cli hyperv-setup` (bzw. *Datei → Hyper-V einrichten*) nimmt das Konto einmalig in die Gruppe
+„Hyper-V-Administratoren“ auf; nach dem nächsten Anmelden starten VMs ohne Abfrage.
+
+Bisher getestet mit Intel Iris Xe auf Windows 11 (Build 26300): VM-Anlage, Treiber-Übertragung, Boot von einer
+VirtualCraft-VHDX, Vorschau, Tastatur, Herunterfahren. Ein Windows-Server-2022-Gast erkennt die GPU-Partition,
+der Treiber startet dort aber nicht (Code 43) – GPU-P ist für Windows-10/11-Clients als Gast vorgesehen.
 
 ## Formate
 

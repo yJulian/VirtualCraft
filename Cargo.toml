@@ -5,6 +5,7 @@ members = [
     "crates/vc-disk",
     "crates/vc-whpx",
     "crates/vc-qemu",
+    "crates/vc-hyperv",
     "crates/vc-backends",
     "apps/virtualcraft",
     "apps/virtualcraft-vmm",
@@ -22,6 +23,7 @@ vc-core = { path = "crates/vc-core" }
 vc-disk = { path = "crates/vc-disk" }
 vc-whpx = { path = "crates/vc-whpx" }
 vc-qemu = { path = "crates/vc-qemu" }
+vc-hyperv = { path = "crates/vc-hyperv" }
 vc-backends = { path = "crates/vc-backends" }
 
 anyhow = "1"

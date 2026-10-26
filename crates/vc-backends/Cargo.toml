@@ -10,4 +10,5 @@ anyhow.workspace = true
 vc-core.workspace = true
 vc-disk.workspace = true
 vc-qemu.workspace = true
+vc-hyperv.workspace = true
 vc-whpx.workspace = true

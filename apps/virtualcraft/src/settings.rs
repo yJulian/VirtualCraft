@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, RichText};
 use vc_core::{
-    Accelerator, BackendKind, BootOrder, DiskFormat, DiskInterface, DisplayMode, Firmware,
+    Accelerator, BackendKind, BootOrder, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
     NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
 };
 
@@ -109,8 +109,16 @@ impl SettingsEditor {
                     ui.label("Arbeitsspeicher");
                     ui.add(egui::DragValue::new(&mut c.hardware.memory_mib).range(64..=1_048_576).speed(64).suffix(" MiB"));
                     ui.end_row();
-                    ui.label("Firmware (QEMU)");
+                    ui.label("Firmware");
                     combo!(ui, "set-fw", c.hardware.firmware, Firmware);
+                    ui.end_row();
+                    ui.label("GPU-Beschleunigung");
+                    ui.horizontal(|ui| {
+                        combo!(ui, "set-gpu", c.hardware.gpu, GpuMode);
+                        if c.hardware.gpu == GpuMode::Partition {
+                            ui.label(RichText::new("startet mit Hyper-V").weak());
+                        }
+                    });
                     ui.end_row();
                     ui.label("Anzeige");
                     combo!(ui, "set-display", c.display.mode, DisplayMode);

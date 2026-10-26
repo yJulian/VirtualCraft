@@ -347,6 +347,22 @@ impl App {
                         let _ = std::fs::create_dir_all(&dir);
                         open_in_file_manager(&dir);
                     }
+                    #[cfg(windows)]
+                    if ui
+                        .button("Hyper-V einrichten …")
+                        .on_hover_text("Konto zur Gruppe „Hyper-V-Administratoren“ hinzufügen, damit Hyper-V-VMs ohne Administrator-Abfrage starten")
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.spawn(ctx, "Hyper-V einrichten", |_| {
+                            vc_backends::grant_hyperv_access()?;
+                            Ok(JobDone::Message(
+                                "Konto ist jetzt Hyper-V-Administrator – nach dem nächsten Abmelden/Anmelden starten \
+                                 Hyper-V-VMs ohne Administrator-Abfrage"
+                                    .into(),
+                            ))
+                        });
+                    }
                     ui.separator();
                     if ui.button("Beenden").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -530,10 +546,8 @@ impl App {
                 ui.colored_label(Color32::from_rgb(220, 120, 60), format!("⚠ {p}"));
             }
         }
-        if self.backends.select(vm).is_ok_and(|b| b.kind() == BackendKind::Native) {
-            for n in vc_backends::native_notes(vm) {
-                ui.label(RichText::new(format!("ℹ {n}")).weak());
-            }
+        for n in self.backends.notes(vm) {
+            ui.label(RichText::new(format!("ℹ {n}")).weak());
         }
         if !c.description.is_empty() {
             ui.add_space(8.0);

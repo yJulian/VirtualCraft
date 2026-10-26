@@ -190,8 +190,18 @@ labeled_enum! {
         Auto => ("auto", "Automatisch"),
         Native => ("native", "Nativ (WHPX, ohne QEMU)"),
         Qemu => ("qemu", "QEMU"),
+        HyperV => ("hyperv", "Hyper-V (mit GPU-Partitionierung)"),
     }
     default = Auto
+}
+
+labeled_enum! {
+    /// Graphics acceleration for the guest.
+    pub enum GpuMode {
+        None => ("none", "Keine (emulierte Grafik)"),
+        Partition => ("partition", "GPU-Partition (GPU-P, nur Hyper-V)"),
+    }
+    default = None
 }
 
 labeled_enum! {
@@ -285,6 +295,13 @@ pub struct Hardware {
     /// CPU model override; `None` lets the backend pick the best model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_model: Option<String>,
+    /// Host GPU share for the guest (Hyper-V GPU partitioning).
+    #[serde(default, skip_serializing_if = "is_default_gpu")]
+    pub gpu: GpuMode,
+}
+
+fn is_default_gpu(g: &GpuMode) -> bool {
+    *g == GpuMode::None
 }
 
 fn default_machine() -> String {
@@ -299,6 +316,7 @@ impl Default for Hardware {
             firmware: Firmware::default(),
             machine: default_machine(),
             cpu_model: None,
+            gpu: GpuMode::None,
         }
     }
 }

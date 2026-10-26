@@ -113,6 +113,40 @@ pub struct Launch {
     pub args: Vec<OsString>,
     pub ports: Ports,
     pub accelerator: String,
+    /// Start with administrator rights (UAC prompt). The program gets
+    /// `--log <process.log>` appended, since it cannot inherit our handles.
+    pub elevated: bool,
+    /// How long the process may take until its monitor answers.
+    pub start_timeout: Option<Duration>,
+}
+
+enum Spawned {
+    Child(std::process::Child),
+    Elevated(u32),
+}
+
+impl Spawned {
+    fn id(&self) -> u32 {
+        match self {
+            Spawned::Child(c) => c.id(),
+            Spawned::Elevated(pid) => *pid,
+        }
+    }
+
+    /// Exit status text if the process has ended.
+    fn exited(&mut self) -> Result<Option<String>> {
+        Ok(match self {
+            Spawned::Child(c) => c.try_wait()?.map(|s| s.to_string()),
+            Spawned::Elevated(pid) => (!process::process_alive(*pid)).then(|| "beendet".to_string()),
+        })
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Spawned::Child(c) => drop(c.kill()),
+            Spawned::Elevated(pid) => drop(process::kill_process(*pid)),
+        }
+    }
 }
 
 /// Spawns the VM process detached from the caller and waits for its monitor.
@@ -123,16 +157,32 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
     fs::create_dir_all(vm.runtime_dir())?;
     let log_path = process_log_path(vm);
     let log = File::create(&log_path)?;
-    let mut cmd = Command::new(&launch.program);
-    cmd.args(&launch.args)
-        .current_dir(&vm.root)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-    process::detach(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("{} starten", launch.program.display()))?;
+    let mut child = if launch.elevated {
+        drop(log);
+        let mut args = launch.args.clone();
+        args.push("--log".into());
+        args.push(log_path.clone().into_os_string());
+        let pid = process::spawn_elevated(&launch.program, &args, &vm.root).map_err(|e| {
+            if e.raw_os_error() == Some(1223) {
+                anyhow::anyhow!("Start abgebrochen: Administratorrechte wurden nicht erteilt")
+            } else {
+                anyhow::Error::new(e).context(format!("{} mit Administratorrechten starten", launch.program.display()))
+            }
+        })?;
+        Spawned::Elevated(pid)
+    } else {
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.args)
+            .current_dir(&vm.root)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        process::detach(&mut cmd);
+        Spawned::Child(
+            cmd.spawn()
+                .with_context(|| format!("{} starten", launch.program.display()))?,
+        )
+    };
 
     let info = RuntimeInfo {
         backend: launch.backend,
@@ -146,9 +196,9 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
     };
     fs::write(runtime_file(vm), serde_json::to_string_pretty(&info)?)?;
 
-    let deadline = Instant::now() + START_TIMEOUT;
+    let deadline = Instant::now() + launch.start_timeout.unwrap_or(START_TIMEOUT);
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = child.exited()? {
             cleanup(vm);
             bail!(
                 "VM-Prozess beendet ({status}):\n{}",
@@ -159,7 +209,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
             return Ok(());
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
+            child.kill();
             cleanup(vm);
             bail!("VM-Prozess antwortet nicht:\n{}", tail(&log_path, 4096).trim());
         }

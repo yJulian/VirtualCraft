@@ -44,6 +44,130 @@ mod imp {
             ok != 0
         }
     }
+
+    #[repr(C)]
+    struct ShellExecuteInfo {
+        size: u32,
+        mask: u32,
+        hwnd: *mut c_void,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+        inst_app: *mut c_void,
+        id_list: *mut c_void,
+        class: *const u16,
+        hkey_class: *mut c_void,
+        hot_key: u32,
+        icon_or_monitor: *mut c_void,
+        process: *mut c_void,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcessId(h: *mut c_void) -> u32;
+        fn GetLastError() -> u32;
+    }
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Starts `program` with administrator rights (UAC prompt), hidden.
+    pub fn spawn_elevated(
+        program: &std::path::Path,
+        args: &[std::ffi::OsString],
+        dir: &std::path::Path,
+    ) -> std::io::Result<u32> {
+        const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
+        const SEE_MASK_NO_CONSOLE: u32 = 0x8000;
+        let params = args.iter().map(|a| super::quote_arg(&a.to_string_lossy())).collect::<Vec<_>>().join(" ");
+        let verb = wide("runas".as_ref());
+        let file = wide(program.as_os_str());
+        let params = wide(params.as_ref());
+        let dir = wide(dir.as_os_str());
+        let mut info = ShellExecuteInfo {
+            size: std::mem::size_of::<ShellExecuteInfo>() as u32,
+            mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE,
+            hwnd: std::ptr::null_mut(),
+            verb: verb.as_ptr(),
+            file: file.as_ptr(),
+            parameters: params.as_ptr(),
+            directory: dir.as_ptr(),
+            show: 0, // SW_HIDE
+            inst_app: std::ptr::null_mut(),
+            id_list: std::ptr::null_mut(),
+            class: std::ptr::null(),
+            hkey_class: std::ptr::null_mut(),
+            hot_key: 0,
+            icon_or_monitor: std::ptr::null_mut(),
+            process: std::ptr::null_mut(),
+        };
+        // SAFETY: all pointers reference live, NUL-terminated buffers.
+        unsafe {
+            if ShellExecuteExW(&mut info) == 0 {
+                return Err(std::io::Error::from_raw_os_error(GetLastError() as i32));
+            }
+            let pid = GetProcessId(info.process);
+            CloseHandle(info.process);
+            Ok(pid)
+        }
+    }
+}
+
+/// Quotes one argument for a Windows command line (CommandLineToArgvW rules).
+pub fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Starts a program with administrator rights (Windows UAC prompt); returns
+/// its process id. The program cannot inherit handles, so it has to write
+/// its own log.
+#[cfg(windows)]
+pub fn spawn_elevated(
+    program: &std::path::Path,
+    args: &[std::ffi::OsString],
+    dir: &std::path::Path,
+) -> std::io::Result<u32> {
+    imp::spawn_elevated(program, args, dir)
+}
+
+#[cfg(not(windows))]
+pub fn spawn_elevated(
+    _program: &std::path::Path,
+    _args: &[std::ffi::OsString],
+    _dir: &std::path::Path,
+) -> std::io::Result<u32> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "nur unter Windows"))
 }
 
 #[cfg(not(windows))]

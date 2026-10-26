@@ -4,15 +4,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use vc_core::{Backend, BackendKind, DiskFormat, Library, StartOptions, VmBundle};
+use vc_core::{Backend, BackendKind, DiskFormat, GpuMode, Library, StartOptions, VmBundle};
+use vc_hyperv::HyperVBackend;
 use vc_qemu::QemuBackend;
 use vc_whpx::NativeBackend;
 
+pub use vc_hyperv::hyperv_notes;
+#[cfg(windows)]
+pub use vc_hyperv::grant_hyperv_access;
 pub use vc_whpx::backend::native_notes;
 
 pub struct Backends {
     pub native: Arc<NativeBackend>,
     pub qemu: Arc<QemuBackend>,
+    pub hyperv: Arc<HyperVBackend>,
 }
 
 impl Backends {
@@ -20,33 +25,44 @@ impl Backends {
         Backends {
             native: Arc::new(NativeBackend::new()),
             qemu: Arc::new(QemuBackend::new(library.config.qemu_dir.as_deref())),
+            hyperv: Arc::new(HyperVBackend::new()),
         }
     }
 
     pub fn all(&self) -> Vec<Arc<dyn Backend>> {
-        vec![self.native.clone(), self.qemu.clone()]
+        vec![self.native.clone(), self.qemu.clone(), self.hyperv.clone()]
     }
 
     pub fn get(&self, kind: BackendKind) -> Option<Arc<dyn Backend>> {
         match kind {
             BackendKind::Native => Some(self.native.clone()),
             BackendKind::Qemu => Some(self.qemu.clone()),
+            BackendKind::HyperV => Some(self.hyperv.clone()),
             BackendKind::Auto => None,
         }
     }
 
     /// Picks the backend for a VM: the configured one, or for `Auto` the
-    /// native backend if it can run the VM, otherwise QEMU.
+    /// native backend if it can run the VM, otherwise QEMU. GPU partitioning
+    /// always means Hyper-V.
     pub fn select(&self, vm: &VmBundle) -> Result<Arc<dyn Backend>> {
-        if let Some(b) = self.get(vm.config.backend.kind) {
-            let problems = b.check(vm);
+        let kind = match vm.config.backend.kind {
+            BackendKind::Auto if vm.config.hardware.gpu == GpuMode::Partition => BackendKind::HyperV,
+            k => k,
+        };
+        if let Some(b) = self.get(kind) {
+            let mut problems = b.check(vm);
+            if vm.config.hardware.gpu == GpuMode::Partition && kind != BackendKind::HyperV {
+                problems.push("GPU-Partitionierung gibt es nur mit dem Hyper-V-Backend".into());
+            }
             if !problems.is_empty() {
                 bail!("{}", problems.join("\n"));
             }
             return Ok(b);
         }
         let mut reasons = Vec::new();
-        for b in self.all() {
+        let candidates: [Arc<dyn Backend>; 2] = [self.native.clone(), self.qemu.clone()];
+        for b in candidates {
             let problems = b.check(vm);
             if problems.is_empty() {
                 return Ok(b);
@@ -64,6 +80,15 @@ impl Backends {
         let backend = self.select(vm)?;
         backend.start(vm, opts)?;
         Ok(backend.kind())
+    }
+
+    /// Notes for the overview, depending on the backend that would run the VM.
+    pub fn notes(&self, vm: &VmBundle) -> Vec<String> {
+        match self.select(vm).map(|b| b.kind()) {
+            Ok(BackendKind::Native) => native_notes(vm),
+            Ok(BackendKind::HyperV) => hyperv_notes(vm),
+            _ => Vec::new(),
+        }
     }
 
     /// Creates a disk image: VHDX/RAW natively, other formats via qemu-img.

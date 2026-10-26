@@ -452,6 +452,8 @@ impl Backend for QemuBackend {
                 args: a,
                 ports,
                 accelerator: accel.label().into(),
+                elevated: false,
+                start_timeout: None,
             },
         )
     }

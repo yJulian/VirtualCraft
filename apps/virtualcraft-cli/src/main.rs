@@ -12,7 +12,7 @@ use vc_backends::Backends;
 use vc_core::package::{self, PackOptions};
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
-    runtime, Accelerator, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, Library,
+    runtime, Accelerator, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, Library,
     NetworkMode, OsType, StartOptions, VmBundle, VmConfig, VmState,
 };
 
@@ -104,6 +104,9 @@ enum Command {
     },
     /// Registriert ein vorhandenes VM-Bundle (*.vcvm) in der Bibliothek
     Add { bundle: PathBuf },
+    /// Nimmt das Konto in die Gruppe „Hyper-V-Administratoren“ auf (einmalig,
+    /// mit Administrator-Abfrage), damit Hyper-V-VMs ohne Abfrage starten
+    HypervSetup,
     /// Entfernt eine VM aus der Bibliothek
     Remove {
         vm: String,
@@ -153,6 +156,9 @@ struct CreateArgs {
     headless: bool,
     #[arg(long, default_value = "auto")]
     backend: BackendKind,
+    /// GPU-Beschleunigung: none oder partition (GPU-P, startet mit Hyper-V)
+    #[arg(long)]
+    gpu: Option<GpuMode>,
     /// Kein Netzwerk (Standard: NAT mit DHCP, Gast 10.0.2.15)
     #[arg(long)]
     no_network: bool,
@@ -201,6 +207,9 @@ struct SetArgs {
     cmdline: Option<String>,
     #[arg(long)]
     backend: Option<BackendKind>,
+    /// GPU-Beschleunigung: none oder partition (GPU-P, Hyper-V)
+    #[arg(long)]
+    gpu: Option<GpuMode>,
     #[arg(long)]
     accelerator: Option<Accelerator>,
     #[arg(long)]
@@ -369,6 +378,9 @@ fn run(cli: Cli) -> Result<()> {
                 cfg.display.mode = DisplayMode::Headless;
             }
             cfg.backend.kind = a.backend;
+            if let Some(g) = a.gpu {
+                cfg.hardware.gpu = g;
+            }
             if a.no_network {
                 cfg.network.mode = NetworkMode::None;
             }
@@ -436,6 +448,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("Firmware:    {}", c.hardware.firmware.label());
             println!("Anzeige:     {}", c.display.mode.label());
             println!("Backend:     {}", c.backend.kind.label());
+            if c.hardware.gpu != GpuMode::None {
+                println!("GPU:         {}", c.hardware.gpu.label());
+            }
             if let Some(k) = &c.boot.kernel {
                 println!("Kernel:      {}", k.display());
             }
@@ -459,10 +474,8 @@ fn run(cli: Cli) -> Result<()> {
             if let Err(e) = backends.select(&b) {
                 println!("Hinweis:     {e:#}");
             }
-            for n in vc_backends::native_notes(&b) {
-                if backends.select(&b).map(|x| x.kind() == BackendKind::Native).unwrap_or(false) {
-                    println!("Hinweis:     {n}");
-                }
+            for n in backends.notes(&b) {
+                println!("Hinweis:     {n}");
             }
         }
 
@@ -499,6 +512,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(acc) = a.accelerator {
                 c.backend.accelerator = acc;
+            }
+            if let Some(g) = a.gpu {
+                c.hardware.gpu = g;
             }
             if a.headless {
                 c.display.mode = DisplayMode::Headless;
@@ -642,6 +658,17 @@ fn run(cli: Cli) -> Result<()> {
             let b = VmBundle::open(&bundle)?;
             lib.add(&b.root)?;
             println!("„{}“ hinzugefügt.", b.config.name);
+        }
+
+        Command::HypervSetup => {
+            #[cfg(windows)]
+            {
+                vc_backends::grant_hyperv_access()?;
+                println!("Konto ist jetzt in der Gruppe „Hyper-V-Administratoren“.");
+                println!("Nach dem nächsten Abmelden/Anmelden starten Hyper-V-VMs ohne Administrator-Abfrage.");
+            }
+            #[cfg(not(windows))]
+            bail!("Hyper-V gibt es nur unter Windows");
         }
 
         Command::Remove { vm, delete_files } => {

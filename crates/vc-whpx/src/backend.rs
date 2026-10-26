@@ -141,6 +141,8 @@ impl Backend for NativeBackend {
                 args,
                 ports,
                 accelerator: "WHPX (nativ)".into(),
+                elevated: false,
+                start_timeout: None,
             },
         )
     }

@@ -6,14 +6,14 @@ use anyhow::{bail, Context, Result};
 use eframe::egui::{self, RichText};
 use vc_backends::Backends;
 use vc_core::{
-    BackendKind, Disk, DiskFormat, DisplayMode, Firmware, NetworkMode, OsType, VmBundle, VmConfig,
+    BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, NetworkMode, OsType, VmBundle, VmConfig,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BootMode {
     /// Linux kernel + initrd, runs natively on WHPX without QEMU.
     Kernel,
-    /// BIOS/UEFI boot from ISO or an existing disk (QEMU backend).
+    /// UEFI/BIOS boot from ISO or an existing disk.
     Firmware,
 }
 
@@ -44,6 +44,7 @@ pub struct CreateRequest {
     pub copy_boot: bool,
     pub iso: String,
     pub firmware: Firmware,
+    pub gpu: GpuMode,
     pub network: NetworkMode,
     pub location: String,
 }
@@ -90,6 +91,7 @@ impl CreateDialog {
                 copy_boot: true,
                 iso: String::new(),
                 firmware: Firmware::Uefi,
+                gpu: GpuMode::None,
                 network: NetworkMode::User,
                 location: vm_dir.display().to_string(),
             },
@@ -182,6 +184,19 @@ impl CreateDialog {
                             }
                         });
                         ui.end_row();
+                        ui.label("GPU");
+                        let mut gpu = r.gpu == GpuMode::Partition;
+                        if ui.checkbox(&mut gpu, "Host-GPU teilen (GPU-Partitionierung, startet mit Hyper-V)").changed() {
+                            r.gpu = if gpu { GpuMode::Partition } else { GpuMode::None };
+                            if gpu {
+                                r.backend = BackendKind::HyperV;
+                                r.firmware = Firmware::Uefi;
+                                r.disk_format = DiskFormat::Vhdx;
+                            } else if r.backend == BackendKind::HyperV {
+                                r.backend = BackendKind::Auto;
+                            }
+                        }
+                        ui.end_row();
                     }
 
                     ui.label("Netzwerk");
@@ -234,7 +249,8 @@ impl CreateDialog {
                 ui.add_space(6.0);
                 let hint = match r.mode {
                     BootMode::Kernel => "Läuft nativ auf der Windows Hypervisor Platform. Disks (VHDX/RAW) erscheinen als /dev/vda…, Konsole auf ttyS0, Netzwerk per NAT (DHCP, Gast 10.0.2.15).",
-                    BootMode::Firmware => "Mit UEFI läuft die VM nativ (OVMF-Firmware, ISO als virtio-Laufwerk, NAT-Netzwerk) – ideal für Linux-Installations-ISOs. BIOS-Boot und Windows-Setup (braucht SATA/NVMe) übernimmt das optionale QEMU-Backend.",
+                    BootMode::Firmware if r.backend == BackendKind::HyperV => "Läuft als Hyper-V-VM (Generation 2): Windows-Gäste mit Secure Boot und TPM, optional mit geteilter Host-GPU. Netzwerk über den „Default Switch“.",
+                    BootMode::Firmware => "Mit UEFI läuft die VM nativ (eingebaute OVMF-Firmware, ISO als DVD-Laufwerk, NAT-Netzwerk) – für Linux und Windows. BIOS-Boot übernimmt das optionale QEMU-Backend.",
                 };
                 ui.label(RichText::new(hint).weak());
                 if let Some(e) = &self.error {
@@ -286,6 +302,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
         }
         BootMode::Firmware => {
             cfg.hardware.firmware = req.firmware;
+            cfg.hardware.gpu = req.gpu;
             cfg.boot.iso = opt_path(&req.iso).map(|p| std::path::absolute(p)).transpose()?;
             if cfg.boot.iso.is_some() {
                 cfg.boot.order = vc_core::BootOrder::CdromFirst;
