@@ -10,6 +10,10 @@ use vc_core::{BootOrder, GpuMode, NetworkMode, OsType, VmBundle};
 
 const SCRIPT: &str = include_str!("provision.ps1");
 
+/// Share of the host GPU (VRAM, compute, en-/decode) a partition gets;
+/// 0 keeps Hyper-V's defaults for the partition.
+const GPU_SHARE_PERCENT: u32 = 0;
+
 /// Named pipe of the VM's COM1 (bridged to the serial console port).
 pub fn serial_pipe(vm: &VmBundle) -> String {
     format!(r"\\.\pipe\virtualcraft-{}", vm.config.id)
@@ -93,6 +97,7 @@ pub fn provision(vm: &VmBundle, log: &mut dyn FnMut(&str)) -> Result<Provisioned
         ("VC_DVDS", dvds.join("\n")),
         ("VC_CD_FIRST", flag(cfg.boot.order == BootOrder::CdromFirst || cfg.disks.is_empty())),
         ("VC_GPU", flag(cfg.hardware.gpu == GpuMode::Partition)),
+        ("VC_GPU_SHARE", GPU_SHARE_PERCENT.to_string()),
         ("VC_WINDOWS", flag(cfg.os == OsType::Windows)),
         ("VC_NETWORK", flag(cfg.network.mode != NetworkMode::None)),
         ("VC_PIPE", serial_pipe(vm)),

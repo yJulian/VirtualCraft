@@ -162,15 +162,27 @@ $gpuAdapters = @(Get-VMGpuPartitionAdapter -VM $vm)
 if ($env:VC_GPU -eq '1') {
     $hostGpu = Get-VMHostPartitionableGpu | Select-Object -First 1
     if (-not $hostGpu) { throw 'Keine partitionierbare GPU auf diesem Rechner' }
-    if ($gpuAdapters.Count -eq 0) {
-        Log "GPU-Partition hinzufügen: $($hostGpu.Name)"
-        Add-VMGpuPartitionAdapter -VM $vm
+    # Re-create the partition on every start so stale resource settings
+    # never stick.
+    $gpuAdapters | Remove-VMGpuPartitionAdapter
+    Log "GPU-Partition: $($hostGpu.Name)"
+    Add-VMGpuPartitionAdapter -VM $vm
+    $sharePercent = [int]$env:VC_GPU_SHARE
+    if ($sharePercent -gt 0 -and $sharePercent -lt 100) {
+        $share = $sharePercent / 100.0
+        $vram = [uint64]([double]$hostGpu.MaxPartitionVRAM * $share)
+        $encode = [uint64]([double]$hostGpu.MaxPartitionEncode * $share)
+        $decode = [uint64]([double]$hostGpu.MaxPartitionDecode * $share)
+        $compute = [uint64]([double]$hostGpu.MaxPartitionCompute * $share)
+        Log "GPU-Anteil: $sharePercent %"
+        Set-VMGpuPartitionAdapter -VM $vm `
+            -MinPartitionVRAM $vram -MaxPartitionVRAM $vram -OptimalPartitionVRAM $vram `
+            -MinPartitionEncode $encode -MaxPartitionEncode $encode -OptimalPartitionEncode $encode `
+            -MinPartitionDecode $decode -MaxPartitionDecode $decode -OptimalPartitionDecode $decode `
+            -MinPartitionCompute $compute -MaxPartitionCompute $compute -OptimalPartitionCompute $compute
+    } else {
+        Log 'GPU-Anteil: Hyper-V-Vorgabe'
     }
-    Set-VMGpuPartitionAdapter -VM $vm `
-        -MinPartitionVRAM $hostGpu.MinPartitionVRAM -MaxPartitionVRAM $hostGpu.MaxPartitionVRAM -OptimalPartitionVRAM $hostGpu.OptimalPartitionVRAM `
-        -MinPartitionEncode $hostGpu.MinPartitionEncode -MaxPartitionEncode $hostGpu.MaxPartitionEncode -OptimalPartitionEncode $hostGpu.OptimalPartitionEncode `
-        -MinPartitionDecode $hostGpu.MinPartitionDecode -MaxPartitionDecode $hostGpu.MaxPartitionDecode -OptimalPartitionDecode $hostGpu.OptimalPartitionDecode `
-        -MinPartitionCompute $hostGpu.MinPartitionCompute -MaxPartitionCompute $hostGpu.MaxPartitionCompute -OptimalPartitionCompute $hostGpu.OptimalPartitionCompute
     Set-VM -VM $vm -GuestControlledCacheTypes $true -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB
 
     if ($env:VC_WINDOWS -eq '1' -and $disks.Count -gt 0) {
