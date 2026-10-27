@@ -164,9 +164,6 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
     {
         notes.push("VirtIO disks need extra drivers on Windows – use SATA for Windows".into());
     }
-    if cfg.disks.iter().any(|d| d.interface == vc_core::DiskInterface::Nvme) {
-        notes.push("NVMe is not emulated natively yet – the disk appears as a SATA drive".into());
-    }
     if cfg.network.mode == NetworkMode::User
         && matches!(cfg.network.model, vc_core::NicModel::E1000e | vc_core::NicModel::Rtl8139)
     {

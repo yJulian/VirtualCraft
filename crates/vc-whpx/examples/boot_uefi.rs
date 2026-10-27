@@ -4,7 +4,7 @@
 //! Usage: boot_uefi <OVMF_CODE.fd> <vars.fd (will be modified)> <seconds> <screenshot.png> [disk|iso ...]
 //!
 //! `.iso` files become ATAPI DVD drives, other images disks (virtio, or
-//! SATA with `VC_SATA`). Environment: `VC_CPUS`, `VC_MEM` (MiB), `VC_NET`
+//! SATA with `VC_SATA`, NVMe with `VC_NVME`). Environment: `VC_CPUS`, `VC_MEM` (MiB), `VC_NET`
 //! (NAT network), `VC_NIC=e1000`, `VC_INPUT` ("cmd1;cmd2" typed after
 //! `VC_INPUT_DELAY` seconds on the serial console), `VC_KEYS`
 //! ("5:spc;30:ret,tab" – at second 5 press space, at 30 Enter then Tab),
@@ -25,6 +25,7 @@ fn main() -> anyhow::Result<()> {
     let shot = args[4].clone();
     let env = |k: &str| std::env::var(k).ok();
     let sata = env("VC_SATA").is_some();
+    let nvme = env("VC_NVME").is_some();
     let disks: Vec<DiskSpec> = args[5..]
         .iter()
         .map(|p| {
@@ -33,7 +34,15 @@ fn main() -> anyhow::Result<()> {
                 format: if p.ends_with(".vhdx") { vc_disk::NativeFormat::Vhdx } else { vc_disk::NativeFormat::Raw },
                 read_only: iso,
                 path: p.into(),
-                bus: if sata || iso { DiskBus::Sata } else { DiskBus::Virtio },
+                bus: if iso {
+                    DiskBus::Sata
+                } else if nvme {
+                    DiskBus::Nvme
+                } else if sata {
+                    DiskBus::Sata
+                } else {
+                    DiskBus::Virtio
+                },
                 cdrom: iso,
             }
         })

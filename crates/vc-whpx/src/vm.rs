@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 
 use crate::acpi::{self, AcpiTables};
 use crate::ahci::{self, Ahci};
+use crate::nvme::Nvme;
 use crate::ata::{AtaDrive, DriveKind};
 use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
 use crate::bus::{Bus, IrqLine};
@@ -103,6 +104,8 @@ pub enum DiskBus {
     Virtio,
     /// SATA port on the AHCI controller (drivers everywhere)
     Sata,
+    /// NVMe controller with one namespace (own PCI function per disk)
+    Nvme,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +137,9 @@ pub struct NetSpec {
 const MAX_DISKS: usize = 16;
 /// AHCI controller position (like the ICH9 SATA function on real boards).
 const SLOT_AHCI: u8 = 0x1F;
+/// NVMe controllers occupy the slots below the AHCI function.
+const SLOT_FIRST_NVME: u8 = 0x18;
+const MAX_NVME: usize = (SLOT_AHCI - SLOT_FIRST_NVME) as usize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
@@ -335,6 +341,7 @@ impl Vm {
         let mut boot_order = String::new();
         let mut sata = Vec::new();
         let mut virtio_slot = SLOT_FIRST_DISK;
+        let mut nvme_count = 0;
         for (i, d) in spec.disks.iter().enumerate() {
             let image = vc_disk::open(&d.path, d.format, d.read_only || d.cdrom)
                 .with_context(|| format!("open disk {}", d.path.display()))?;
@@ -346,6 +353,16 @@ impl Vm {
                 let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
                 sata.push(AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1])));
                 boot_order.push_str(&format!("/pci@i0cf8/pci8086,2922@{SLOT_AHCI:x}/drive@{port:x}/disk@0\n"));
+            } else if d.bus == DiskBus::Nvme {
+                if nvme_count >= MAX_NVME {
+                    anyhow::bail!("at most {MAX_NVME} NVMe disks are supported");
+                }
+                let slot = SLOT_FIRST_NVME + nvme_count as u8;
+                nvme_count += 1;
+                let serial = format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]);
+                let nvme = Nvme::new(image, serial, mem.clone(), partition.clone(), ioapic.clone(), pci::intx_gsi(slot, 0));
+                slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(nvme)) });
+                boot_order.push_str(&format!("/pci@i0cf8/pci1b36,10@{slot:x}/namespace@1,0\n"));
             } else {
                 let slot = virtio_slot;
                 virtio_slot += 1;

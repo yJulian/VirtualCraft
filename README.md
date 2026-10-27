@@ -75,7 +75,7 @@ code. A new backend (e.g. Hyper-V/WMI or libvirt) only has to implement `vc_core
 | Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT, 8259 placeholder |
 | ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects, `\_S5`, fixed power button – own AML generator; SMBIOS 3.0 (system, chassis, CPUs, memory) |
 | UEFI | OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`), `fw_cfg` with memory map, boot order and ACPI table loader |
-| Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; virtio-blk over virtio-pci (MSI-X) |
+| Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP), linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
 | Network | built-in NAT like QEMU's “user” network: DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
@@ -87,7 +87,7 @@ guest. Graphical VMs have a USB tablet: the mouse pointer in the guest sits exac
 (Windows, Linux and OVMF ship the drivers). Until the guest has loaded its USB driver, a PS/2 mouse serves as a
 fallback.
 
-**Not native yet:** BIOS boot, NVMe (emulated as SATA), e1000e/RTL8139 (emulated as e1000),
+**Not native yet:** BIOS boot, e1000e/RTL8139 (emulated as e1000),
 Secure Boot/TPM (Windows 11 needs the well-known setup workarounds for this), USB devices other than the tablet,
 UDP port forwards, differencing VHDX. Use the QEMU backend for these.
 
@@ -165,7 +165,7 @@ cargo test --workspace
 cargo run -p vc-whpx --example boot_linux -- <bzImage> <initrd> <seconds> "rdinit=/bin/sh"
 #   Environment variables: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2"
 cargo run -p vc-whpx --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.png [disk.vhdx|install.iso ...]
-#   .iso = DVD drive; VC_SATA, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (screenshot every n s),
+#   .iso = DVD drive; VC_SATA, VC_NVME, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (screenshot every n s),
 #   VC_KEYS="5:spc;30:ret" (keys on a schedule), VC_KEYS_AFTER=<text> (schedule starts after serial output)
 #   Guest reboots restart the VM – complete installations run through
 #   VC_TRACE=<n> logs the first n VM exits plus flash and virtio-blk accesses,
@@ -175,7 +175,7 @@ cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX int
 
 ## Roadmap
 
-1. NVMe, USB passthrough / more USB devices
+1. USB passthrough / more USB devices
 2. Secure Boot + TPM 2.0 for Windows 11 without workarounds
 3. KVM backend for Linux hosts (same device model as vc-whpx)
 4. Snapshots (VHDX differencing), file association for `.vcraft`

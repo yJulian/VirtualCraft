@@ -1,8 +1,8 @@
 //! Boots a Linux kernel on the native WHPX VMM with the serial console on
 //! stdout. Usage: boot_linux <bzImage> [initrd] [seconds] [extra cmdline]
 //!
-//! Environment: `VC_CPUS` (vCPU count), `VC_DISK` (attach .vhdx/.img),
-//! `VC_FB` (enable framebuffer), `VC_NET` (NAT network), `VC_NIC=e1000`, `VC_SATA` (disk on AHCI),
+//! Environment: `VC_CPUS` (vCPU count), `VC_MEM` (MiB, default 512), `VC_DISK` (attach .vhdx/.img),
+//! `VC_FB` (enable framebuffer), `VC_NET` (NAT network), `VC_NIC=e1000`, `VC_SATA` (disk on AHCI), `VC_NVME` (disk on NVMe),
 //! `VC_INPUT` ("cmd1;cmd2" typed after `VC_INPUT_DELAY` s, default 3).
 
 #[cfg(windows)]
@@ -21,7 +21,7 @@ fn main() -> anyhow::Result<()> {
     let vm = Vm::new(&VmSpec {
         uuid: [7; 16],
         cpus: env("VC_CPUS").and_then(|v| v.parse().ok()).unwrap_or(1),
-        memory_mib: 512,
+        memory_mib: env("VC_MEM").and_then(|v| v.parse().ok()).unwrap_or(512),
         boot: BootSpec::Linux { kernel, initrd, cmdline },
         graphics: env("VC_FB").is_some(),
         serial_sink: Arc::new(|b: &[u8]| {
@@ -34,7 +34,13 @@ fn main() -> anyhow::Result<()> {
                 format: if p.ends_with(".vhdx") { vc_disk::NativeFormat::Vhdx } else { vc_disk::NativeFormat::Raw },
                 path: p.into(),
                 read_only: false,
-                bus: if env("VC_SATA").is_some() { DiskBus::Sata } else { DiskBus::Virtio },
+                bus: if env("VC_NVME").is_some() {
+                    DiskBus::Nvme
+                } else if env("VC_SATA").is_some() {
+                    DiskBus::Sata
+                } else {
+                    DiskBus::Virtio
+                },
                 cdrom: false,
             })
             .into_iter()

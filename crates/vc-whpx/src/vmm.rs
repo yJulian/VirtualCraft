@@ -87,7 +87,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
                 read_only: d.readonly,
                 bus: match d.interface {
                     DiskInterface::Virtio if !d.cdrom => DiskBus::Virtio,
-                    // NVMe is not emulated natively; SATA works everywhere.
+                    DiskInterface::Nvme if !d.cdrom => DiskBus::Nvme,
                     _ => DiskBus::Sata,
                 },
                 cdrom: d.cdrom,

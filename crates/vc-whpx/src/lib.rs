@@ -38,6 +38,8 @@ mod ata;
 #[cfg(windows)]
 mod e1000;
 #[cfg(windows)]
+mod nvme;
+#[cfg(windows)]
 mod smbios;
 #[cfg(windows)]
 mod usb;
