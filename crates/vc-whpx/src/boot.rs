@@ -114,7 +114,7 @@ pub fn load_linux(mem: &GuestMemory, layout: &MemoryLayout, image: &BootImage) -
     if load_addr + init_size.max(payload.len() as u64) > layout.low_end {
         bail!("Not enough memory for the kernel");
     }
-    mem.write(load_addr, payload).context("Kernel laden")?;
+    mem.write(load_addr, payload).context("load kernel")?;
 
     // --- zero page -------------------------------------------------------
     let mut bp = vec![0u8; 4096];
@@ -142,7 +142,7 @@ pub fn load_linux(mem: &GuestMemory, layout: &MemoryLayout, image: &BootImage) -
         if addr < load_addr + init_size {
             bail!("Not enough memory for the initrd");
         }
-        mem.write(addr, initrd).context("Initrd laden")?;
+        mem.write(addr, initrd).context("load initrd")?;
         bp[0x218..0x21C].copy_from_slice(&(addr as u32).to_le_bytes());
         bp[0x21C..0x220].copy_from_slice(&(initrd.len() as u32).to_le_bytes());
     }

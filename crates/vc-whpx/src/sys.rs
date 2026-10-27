@@ -479,7 +479,7 @@ pub fn api() -> Result<&'static Api, String> {
 /// Converts an HRESULT into a `Result`.
 pub fn check(hr: Hresult, what: &str) -> anyhow::Result<()> {
     if hr < 0 {
-        anyhow::bail!("{what} fehlgeschlagen (HRESULT 0x{:08X})", hr as u32)
+        anyhow::bail!("{what} failed (HRESULT 0x{:08X})", hr as u32)
     }
     Ok(())
 }

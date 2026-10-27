@@ -67,7 +67,7 @@ pub fn attach(vm: &VmBundle) -> Result<()> {
             let _ = out.write_all(&buf[..n]);
             let _ = out.flush();
         }
-        eprintln!("\r\n[Konsole getrennt – VM beendet?]\r");
+        eprintln!("\r\n[Console disconnected – VM stopped?]\r");
     });
 
     terminal::enable_raw_mode()?;
@@ -90,6 +90,6 @@ pub fn attach(vm: &VmBundle) -> Result<()> {
         Ok(())
     })();
     terminal::disable_raw_mode()?;
-    eprintln!("\nKonsole getrennt.");
+    eprintln!("\nConsole disconnected.");
     result
 }

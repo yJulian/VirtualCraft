@@ -197,7 +197,7 @@ impl VhdxDisk {
                 })
             })
         };
-        let params = item(FILE_PARAMETERS_GUID).context("VHDX: FileParameters fehlen")?;
+        let params = item(FILE_PARAMETERS_GUID).context("VHDX: FileParameters missing")?;
         let block_size = le32(params, 0) as u64;
         let has_parent = le32(params, 4) & 0x2 != 0;
         if has_parent || item(PARENT_LOCATOR_GUID).is_some() {
@@ -393,7 +393,7 @@ pub fn create_dynamic(path: &Path, size: u64, block_size: u32) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(path)
-        .with_context(|| format!("{} anlegen", path.display()))?;
+        .with_context(|| format!("create {}", path.display()))?;
 
     // File type identifier
     let mut ident = vec![0u8; 64 * KB as usize];

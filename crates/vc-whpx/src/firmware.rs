@@ -38,7 +38,7 @@ impl UefiFirmware {
     /// The firmware code volume (`OVMF_CODE.fd`).
     pub fn code(&self) -> Result<Vec<u8>> {
         match &self.source {
-            Source::Files { code, .. } => std::fs::read(code).with_context(|| format!("{} lesen", code.display())),
+            Source::Files { code, .. } => std::fs::read(code).with_context(|| format!("read {}", code.display())),
             #[cfg(feature = "bundled-firmware")]
             Source::Bundled => Ok(BUNDLED_CODE.to_vec()),
         }
@@ -48,7 +48,7 @@ impl UefiFirmware {
     pub fn vars_template(&self) -> Result<Vec<u8>> {
         match &self.source {
             Source::Files { vars_template, .. } => {
-                std::fs::read(vars_template).with_context(|| format!("{} lesen", vars_template.display()))
+                std::fs::read(vars_template).with_context(|| format!("read {}", vars_template.display()))
             }
             #[cfg(feature = "bundled-firmware")]
             Source::Bundled => Ok(BUNDLED_VARS.to_vec()),
@@ -60,7 +60,7 @@ impl UefiFirmware {
         match &self.source {
             Source::Files { code, .. } => code.display().to_string(),
             #[cfg(feature = "bundled-firmware")]
-            Source::Bundled => "OVMF (in VirtualCraft enthalten)".into(),
+            Source::Bundled => "OVMF (bundled with VirtualCraft)".into(),
         }
     }
 }

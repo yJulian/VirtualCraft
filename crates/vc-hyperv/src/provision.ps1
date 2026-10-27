@@ -96,13 +96,13 @@ if ($vm -and $vm.State -ne 'Off') {
 
 $memory = [int64]$env:VC_MEMORY_MB * 1MB
 if (-not $vm) {
-    Log "Lege Hyper-V-VM '$env:VC_NAME' an ..."
+    Log "Creating Hyper-V VM '$env:VC_NAME' ..."
     New-Item -ItemType Directory -Force -Path $env:VC_VM_DIR | Out-Null
     $vm = New-VM -Name $env:VC_NAME -Generation 2 -MemoryStartupBytes $memory -NoVHD -Path $env:VC_VM_DIR
     Set-VM -VM $vm -Notes "Managed by VirtualCraft – please change settings in VirtualCraft.`n$tag"
 }
 
-Log "Konfiguriere: $env:VC_CPUS vCPU, $env:VC_MEMORY_MB MiB"
+Log "Configuring: $env:VC_CPUS vCPU, $env:VC_MEMORY_MB MiB"
 if ($vm.Name -ne $env:VC_NAME) { Rename-VM -VM $vm -NewName $env:VC_NAME }
 Set-VMProcessor -VM $vm -Count ([int]$env:VC_CPUS)
 Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes $memory
@@ -184,14 +184,14 @@ if ($env:VC_GPU -eq '1') {
         $encode = [uint64]([double]$hostGpu.MaxPartitionEncode * $share)
         $decode = [uint64]([double]$hostGpu.MaxPartitionDecode * $share)
         $compute = [uint64]([double]$hostGpu.MaxPartitionCompute * $share)
-        Log "GPU-Anteil: $sharePercent %"
+        Log "GPU share: $sharePercent %"
         Set-VMGpuPartitionAdapter -VM $vm `
             -MinPartitionVRAM $vram -MaxPartitionVRAM $vram -OptimalPartitionVRAM $vram `
             -MinPartitionEncode $encode -MaxPartitionEncode $encode -OptimalPartitionEncode $encode `
             -MinPartitionDecode $decode -MaxPartitionDecode $decode -OptimalPartitionDecode $decode `
             -MinPartitionCompute $compute -MaxPartitionCompute $compute -OptimalPartitionCompute $compute
     } else {
-        Log 'GPU-Anteil: Hyper-V-Vorgabe'
+        Log 'GPU share: Hyper-V default'
     }
     Set-VM -VM $vm -GuestControlledCacheTypes $true -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB
 
@@ -199,7 +199,7 @@ if ($env:VC_GPU -eq '1') {
         Copy-GpuDriver -HostGpu $hostGpu -Vhd $disks[0].Path
     }
 } elseif ($gpuAdapters.Count -gt 0) {
-    Log 'GPU-Partition entfernen'
+    Log 'Removing GPU partition'
     $gpuAdapters | Remove-VMGpuPartitionAdapter
 }
 

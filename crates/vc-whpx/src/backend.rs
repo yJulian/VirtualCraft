@@ -54,7 +54,7 @@ impl Backend for NativeBackend {
         }
         BackendInfo {
             kind: BackendKind::Native,
-            name: "VirtualCraft nativ (WHPX)".into(),
+            name: "VirtualCraft native (WHPX)".into(),
             version: Some(vc_core::VERSION.into()),
             ready: probe.available && self.vmm.is_some(),
             detail,
@@ -140,7 +140,7 @@ impl Backend for NativeBackend {
                 program,
                 args,
                 ports,
-                accelerator: "WHPX (nativ)".into(),
+                accelerator: "WHPX (native)".into(),
                 elevated: false,
                 start_timeout: None,
             },

@@ -49,9 +49,9 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
     let boot = match &cfg.boot.kernel {
         Some(kernel_path) => {
             let kernel = std::fs::read(bundle.resolve(kernel_path))
-                .with_context(|| format!("Kernel {} lesen", kernel_path.display()))?;
+                .with_context(|| format!("read kernel {}", kernel_path.display()))?;
             let initrd = match &cfg.boot.initrd {
-                Some(p) => Some(std::fs::read(bundle.resolve(p)).with_context(|| format!("Initrd {} lesen", p.display()))?),
+                Some(p) => Some(std::fs::read(bundle.resolve(p)).with_context(|| format!("read initrd {}", p.display()))?),
                 None => None,
             };
             let mut cmdline = cfg.boot.cmdline.clone();
@@ -65,12 +65,12 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             let vars_path = bundle.nvram_dir().join("efivars.fd");
             if !vars_path.exists() {
                 std::fs::create_dir_all(bundle.nvram_dir())?;
-                std::fs::write(&vars_path, fw.vars_template()?).context("UEFI-Variablen anlegen")?;
+                std::fs::write(&vars_path, fw.vars_template()?).context("create UEFI variable store")?;
             }
             eprintln!("UEFI-Firmware: {}", fw.describe());
             BootSpec::Uefi {
-                code: fw.code().context("UEFI-Firmware lesen")?,
-                vars: std::fs::read(&vars_path).context("UEFI-Variablen lesen")?,
+                code: fw.code().context("read UEFI firmware")?,
+                vars: std::fs::read(&vars_path).context("read UEFI variable store")?,
                 vars_path,
             }
         }
@@ -180,10 +180,10 @@ pub fn run(args: VmmArgs) -> Result<()> {
     let current: CurrentVm = Arc::new(Mutex::new(None));
     let quit = Arc::new(AtomicBool::new(false));
 
-    let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("Serial-Port belegen")?;
+    let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("bind serial port")?;
     spawn_serial_server(serial_listener, clients, current.clone());
     for port in [args.session_port, args.qmp_port] {
-        let listener = TcpListener::bind(("127.0.0.1", port)).context("Monitor-Port belegen")?;
+        let listener = TcpListener::bind(("127.0.0.1", port)).context("bind monitor port")?;
         spawn_monitor_server(listener, current.clone(), quit.clone());
     }
 
@@ -203,7 +203,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
                 if reboots.len() > 5 {
                     bail!("Guest keeps rebooting (kernel panic?) – aborted");
                 }
-                let _ = log.lock().unwrap().write_all(b"\r\n[VirtualCraft: Neustart]\r\n");
+                let _ = log.lock().unwrap().write_all(b"\r\n[VirtualCraft: restart]\r\n");
             }
             StopReason::Crash(e) => bail!("VM crashed: {e}"),
             _ => break,
@@ -294,7 +294,7 @@ fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBo
 
 fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
     let vm = current.lock().unwrap().clone();
-    let need_vm = || vm.clone().context("VM startet gerade neu");
+    let need_vm = || vm.clone().context("VM is restarting");
     match cmd {
         "qmp_capabilities" | "quit" => Ok(json!({})),
         "query-status" => Ok(match vm.map(|v| v.state()) {
@@ -324,7 +324,7 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
             let filename = args
                 .get("filename")
                 .and_then(Value::as_str)
-                .context("filename fehlt")?;
+                .context("filename missing")?;
             let (w, h, rgba) = vm
                 .framebuffer_rgba()
                 .context("No display – the VM runs in console mode")?;

@@ -1,4 +1,4 @@
-//! "Neue VM" dialog.
+//! "New VM" dialog.
 
 use std::path::{Path, PathBuf};
 
@@ -73,7 +73,7 @@ impl CreateDialog {
     pub fn new(vm_dir: &Path) -> Self {
         CreateDialog {
             req: CreateRequest {
-                name: "Neue VM".into(),
+                name: "New VM".into(),
                 os: OsType::Linux,
                 mode: BootMode::Kernel,
                 backend: BackendKind::Auto,

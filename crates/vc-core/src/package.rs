@@ -121,7 +121,7 @@ pub fn pack(bundle: &VmBundle, output: &Path, opts: &PackOptions, progress: Prog
             return Ok(());
         }
         let abs = bundle.resolve(path);
-        let meta = fs::metadata(&abs).with_context(|| format!("{} fehlt", abs.display()))?;
+        let meta = fs::metadata(&abs).with_context(|| format!("{} is missing", abs.display()))?;
         let rel = embed_name(dir, &abs, sources);
         sources.push(Source {
             rel: rel.clone(),
@@ -168,7 +168,7 @@ pub fn pack(bundle: &VmBundle, output: &Path, opts: &PackOptions, progress: Prog
 
     let tmp = output.with_extension(format!("{PACKAGE_EXTENSION}.partial"));
     let result = (|| -> Result<()> {
-        let file = BufWriter::new(File::create(&tmp).with_context(|| format!("{} anlegen", tmp.display()))?);
+        let file = BufWriter::new(File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?);
         if opts.compress {
             let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
             let mut builder = tar::Builder::new(enc);
@@ -237,7 +237,7 @@ fn write_entries<W: Write>(
 
     let mut done = config_bytes.len() as u64;
     for src in sources {
-        let file = File::open(&src.abs).with_context(|| format!("{} lesen", src.abs.display()))?;
+        let file = File::open(&src.abs).with_context(|| format!("read {}", src.abs.display()))?;
         let mut reader = HashingReader {
             inner: BufReader::with_capacity(BUF_SIZE, file),
             hasher: Sha256::new(),
@@ -247,7 +247,7 @@ fn write_entries<W: Write>(
         };
         builder
             .append_data(&mut header(src.size), format!("{dir}/{}", src.rel), &mut reader)
-            .with_context(|| format!("{} packen", src.abs.display()))?;
+            .with_context(|| format!("pack {}", src.abs.display()))?;
         checksums.push_str(&format!("{:x}  {}\n", reader.hasher.finalize(), src.rel));
     }
     builder.append_data(&mut header(checksums.len() as u64), CHECKSUMS_NAME, checksums.as_bytes())?;
@@ -403,7 +403,7 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         fs::write(&external, vec![7u8; 300_000]).unwrap();
 
-        let mut cfg = VmConfig::new("Paket Test", OsType::Linux);
+        let mut cfg = VmConfig::new("Package Test", OsType::Linux);
         cfg.disks.push(Disk {
             file: external.clone(),
             format: DiskFormat::Vhdx,

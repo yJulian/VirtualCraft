@@ -46,7 +46,7 @@ impl Qmp {
             line.clear();
             let n = self.reader.read_line(&mut line)?;
             if n == 0 {
-                bail!("Monitor-Verbindung geschlossen");
+                bail!("monitor connection closed");
             }
             if !line.trim().is_empty() {
                 return serde_json::from_str(line.trim())

@@ -135,14 +135,14 @@ fn probe_windows() -> WhpxProbe {
         0 => "AMD",
         1 => "Intel",
         2 => "Hygon",
-        _ => "unbekannt",
+        _ => "unknown",
     });
     let tsc = capability::<u64>(api, sys::capability::PROCESSOR_CLOCK_FREQUENCY).filter(|&f| f > 0);
     let apic = capability::<u64>(api, sys::capability::INTERRUPT_CLOCK_FREQUENCY).filter(|&f| f > 0);
     WhpxProbe {
         available: present,
         detail: if present {
-            format!("Windows Hypervisor Platform aktiv ({})", vendor.unwrap_or("?"))
+            format!("Windows Hypervisor Platform active ({})", vendor.unwrap_or("?"))
         } else {
             "WinHvPlatform.dll present, but no hypervisor is active (enable virtualization in the BIOS/UEFI?)"
                 .into()

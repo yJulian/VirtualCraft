@@ -68,7 +68,7 @@ pub fn locate(override_dir: Option<&Path>) -> Option<QemuInstall> {
     let img = dir.join(exe("qemu-img"));
     let version = run_capture(&system, &["--version"])
         .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
-        .unwrap_or_else(|| "QEMU (Version unbekannt)".into());
+        .unwrap_or_else(|| "QEMU (unknown version)".into());
     let accelerators = run_capture(&system, &["-accel", "help"])
         .map(|s| {
             s.lines()
@@ -150,7 +150,7 @@ impl QemuBackend {
         cmd.args(["create", "-q", "-f", qemu_format(format)]);
         cmd.arg(path).arg(size.to_string());
         vc_core::process::no_window(&mut cmd);
-        let out = cmd.output().context("qemu-img starten")?;
+        let out = cmd.output().context("start qemu-img")?;
         if !out.status.success() {
             bail!("qemu-img: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -342,7 +342,7 @@ impl Backend for QemuBackend {
             let vars = vm.nvram_dir().join("efivars.fd");
             if !vars.exists() {
                 fs::create_dir_all(vm.nvram_dir())?;
-                fs::copy(&vars_template, &vars).context("UEFI-Variablen anlegen")?;
+                fs::copy(&vars_template, &vars).context("create UEFI variable store")?;
             }
             push("-drive".into());
             push(format!("if=pflash,format=raw,readonly=on,file={}", esc(&code)));

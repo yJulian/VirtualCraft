@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
                 partition.set_register(0, reg::RIP, RegisterValue::u64(rip))?;
             }
             exit_reason::X64_HALT => break,
-            other => anyhow::bail!("unerwarteter Exit {other:#x}"),
+            other => anyhow::bail!("unexpected exit {other:#x}"),
         }
     }
     print!("Guest output: {out}");

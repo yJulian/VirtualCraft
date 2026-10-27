@@ -13,7 +13,7 @@ fn default_format_version() -> u32 {
     CONFIG_FORMAT_VERSION
 }
 
-/// Declares a simple enum with a stable serialized name and a German UI label.
+/// Declares a simple enum with a stable serialized name and a UI label.
 macro_rules! labeled_enum {
     (
         $(#[$meta:meta])*

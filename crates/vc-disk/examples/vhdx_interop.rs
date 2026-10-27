@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
             for off in OFFSETS {
                 let mut buf = vec![0u8; 65536];
                 d.read_at(off, &mut buf)?;
-                anyhow::ensure!(buf == pattern(65536), "Muster bei {off:#x} falsch");
+                anyhow::ensure!(buf == pattern(65536), "pattern at {off:#x} is wrong");
             }
             println!("verify ok, size={}", d.size());
         }

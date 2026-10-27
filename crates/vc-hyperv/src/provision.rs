@@ -45,7 +45,7 @@ pub fn run_powershell(script: &str, dir: &Path, env: &[(&str, String)], log: &mu
         cmd.env(k, v);
     }
     vc_core::process::no_window(&mut cmd);
-    let mut child = cmd.spawn().context("powershell.exe starten")?;
+    let mut child = cmd.spawn().context("start powershell.exe")?;
     let mut stdout = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
         let mut s = String::new();
@@ -107,7 +107,7 @@ pub fn provision(vm: &VmBundle, log: &mut dyn FnMut(&str)) -> Result<Provisioned
     let line = out.lines().rev().find(|l| l.trim_start().starts_with('{')).context("no response from the Hyper-V script")?;
     let v: serde_json::Value = serde_json::from_str(line.trim())?;
     Ok(Provisioned {
-        vm_id: v["id"].as_str().context("VM-Id fehlt")?.to_string(),
+        vm_id: v["id"].as_str().context("VM ID missing")?.to_string(),
         started: v["started"].as_bool().unwrap_or(true),
     })
 }

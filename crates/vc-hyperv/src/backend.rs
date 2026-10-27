@@ -54,7 +54,7 @@ fn probe() -> &'static Probe {
         let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
         let installed = system.join("System32").join("vmms.exe").is_file();
         #[cfg(windows)]
-        let access = if installed { crate::host::check_access().map_err(|e| format!("{e:#}")) } else { Err("Hyper-V fehlt".into()) };
+        let access = if installed { crate::host::check_access().map_err(|e| format!("{e:#}")) } else { Err("Hyper-V missing".into()) };
         #[cfg(not(windows))]
         let access: Result<(), String> = Err("Windows only".into());
         #[cfg(windows)]
@@ -80,23 +80,23 @@ impl Backend for HyperVBackend {
         } else if self.vmm.is_none() {
             (false, format!("{VMM_BINARY} not found (expected next to the application)"))
         } else if p.access.is_ok() {
-            (true, "Hyper-V bereit".to_string())
+            (true, "Hyper-V ready".to_string())
         } else {
             (true, NO_ACCESS_HINT.to_string())
         };
         let gpu = match &p.gpus {
             Some(list) if !list.is_empty() => AcceleratorStatus {
-                name: "GPU-Partitionierung (GPU-P)".into(),
+                name: "GPU partitioning (GPU-P)".into(),
                 available: true,
                 detail: list.join(", "),
             },
             Some(_) => AcceleratorStatus {
-                name: "GPU-Partitionierung (GPU-P)".into(),
+                name: "GPU partitioning (GPU-P)".into(),
                 available: false,
                 detail: "no partitionable GPU (driver does not support GPU-P)".into(),
             },
             None => AcceleratorStatus {
-                name: "GPU-Partitionierung (GPU-P)".into(),
+                name: "GPU partitioning (GPU-P)".into(),
                 available: p.installed,
                 detail: "checked at start (needs Hyper-V rights)".into(),
             },

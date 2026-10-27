@@ -113,10 +113,10 @@ impl DisplayView {
         }
 
         ui.horizontal(|ui| {
-            if ui.button("Strg+Alt+Entf senden").clicked() {
+            if ui.button("Send Ctrl+Alt+Del").clicked() {
                 self.send_ctrl_alt_del();
             }
-            ui.checkbox(&mut self.scale_to_fit, "An Fenster anpassen");
+            ui.checkbox(&mut self.scale_to_fit, "Fit to window");
             if let Some(f) = &frame {
                 ui.label(RichText::new(format!("{}×{}", f.width, f.height)).weak());
             }

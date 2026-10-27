@@ -137,7 +137,7 @@ impl Spawned {
     fn exited(&mut self) -> Result<Option<String>> {
         Ok(match self {
             Spawned::Child(c) => c.try_wait()?.map(|s| s.to_string()),
-            Spawned::Elevated(pid) => (!process::process_alive(*pid)).then(|| "beendet".to_string()),
+            Spawned::Elevated(pid) => (!process::process_alive(*pid)).then(|| "exited".to_string()),
         })
     }
 
@@ -180,7 +180,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         process::detach(&mut cmd);
         Spawned::Child(
             cmd.spawn()
-                .with_context(|| format!("{} starten", launch.program.display()))?,
+                .with_context(|| format!("start {}", launch.program.display()))?,
         )
     };
 
@@ -201,7 +201,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         if let Some(status) = child.exited()? {
             cleanup(vm);
             bail!(
-                "VM-Prozess beendet ({status}):\n{}",
+                "VM process exited ({status}):\n{}",
                 tail(&log_path, 4096).trim()
             );
         }

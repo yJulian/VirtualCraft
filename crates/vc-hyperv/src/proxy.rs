@@ -61,8 +61,8 @@ impl Worker {
 
     fn run(&self, job: impl FnOnce(&HyperV) -> Result<Value> + Send + 'static) -> Result<Value> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx.send((Box::new(job), reply_tx)).map_err(|_| anyhow::anyhow!("WMI-Thread beendet"))?;
-        reply_rx.recv().context("WMI-Thread beendet")?
+        self.tx.send((Box::new(job), reply_tx)).map_err(|_| anyhow::anyhow!("WMI thread exited"))?;
+        reply_rx.recv().context("WMI thread exited")?
     }
 }
 
@@ -96,11 +96,11 @@ pub fn run(args: ProxyArgs) -> Result<()> {
     let (serial_in_tx, serial_in_rx) = mpsc::channel::<Vec<u8>>();
     let quit = Arc::new(AtomicBool::new(false));
     spawn_pipe_bridge(provision::serial_pipe(&bundle), log, clients.clone(), serial_in_rx, quit.clone());
-    let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("Serial-Port belegen")?;
+    let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("bind serial port")?;
     spawn_serial_server(serial_listener, clients, serial_in_tx);
 
     for port in [args.session_port, args.qmp_port] {
-        let listener = TcpListener::bind(("127.0.0.1", port)).context("Monitor-Port belegen")?;
+        let listener = TcpListener::bind(("127.0.0.1", port)).context("bind monitor port")?;
         spawn_monitor_server(listener, worker.clone(), quit.clone());
     }
 
@@ -118,7 +118,7 @@ pub fn run(args: ProxyArgs) -> Result<()> {
         }
     }
     quit.store(true, Ordering::SeqCst);
-    eprintln!("Hyper-V-VM ausgeschaltet");
+    eprintln!("Hyper-V VM powered off");
     Ok(())
 }
 
@@ -292,7 +292,7 @@ fn execute(cmd: &str, args: Value, worker: &Worker, quit: &AtomicBool, pointer: 
             worker.run(|hv| hv.request_state(state::OFF).map(|_| json!({})))
         }
         "screendump" => {
-            let filename = args.get("filename").and_then(Value::as_str).context("filename fehlt")?.to_string();
+            let filename = args.get("filename").and_then(Value::as_str).context("filename missing")?.to_string();
             let png = args.get("format").and_then(Value::as_str) == Some("png");
             worker.run(move |hv| {
                 let (w, h) = hv.resolution().unwrap_or((1024, 768));

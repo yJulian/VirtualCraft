@@ -112,7 +112,7 @@ pub struct HyperV {
 
 impl HyperV {
     pub fn connect(vm_id: &str) -> Result<Self> {
-        let con = WMIConnection::with_namespace_path(NAMESPACE).context("Hyper-V-WMI verbinden")?;
+        let con = WMIConnection::with_namespace_path(NAMESPACE).context("connect to Hyper-V WMI")?;
         Ok(HyperV {
             con,
             id: vm_id.to_string(),
@@ -160,7 +160,7 @@ impl HyperV {
             if let Ok(rv) = o.get_property("ReturnValue") {
                 match as_i64(&rv) {
                     Some(0) | Some(4096) | None => {}
-                    Some(code) => bail!("{class}.{method} fehlgeschlagen (Code {code})"),
+                    Some(code) => bail!("{class}.{method} failed (code {code})"),
                 }
             }
         }

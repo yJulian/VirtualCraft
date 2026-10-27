@@ -76,7 +76,7 @@ impl Library {
     /// Opens a library in `base_dir`; in portable mode VMs live next to it.
     pub fn open_at(base_dir: PathBuf, portable: bool) -> Result<Self> {
         fs::create_dir_all(&base_dir)
-            .with_context(|| format!("{} anlegen", base_dir.display()))?;
+            .with_context(|| format!("create {}", base_dir.display()))?;
         let path = base_dir.join(LIBRARY_FILE);
         let config = if path.exists() {
             let text = fs::read_to_string(&path)?;

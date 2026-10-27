@@ -34,7 +34,7 @@ impl VmBundle {
     /// Creates a new bundle directory below `parent` and writes the config.
     pub fn create(parent: &Path, config: VmConfig) -> Result<Self> {
         fs::create_dir_all(parent)
-            .with_context(|| format!("Verzeichnis {} anlegen", parent.display()))?;
+            .with_context(|| format!("create directory {}", parent.display()))?;
         let dir_name = format!("{}.{BUNDLE_EXTENSION}", sanitize_file_name(&config.name));
         let root = std::path::absolute(unique_path(parent, &dir_name))?;
         fs::create_dir_all(root.join(DISKS_DIR))?;
@@ -52,7 +52,7 @@ impl VmBundle {
         };
         let cfg_path = root.join(CONFIG_FILE);
         let text = fs::read_to_string(&cfg_path)
-            .with_context(|| format!("{} lesen", cfg_path.display()))?;
+            .with_context(|| format!("read {}", cfg_path.display()))?;
         let config: VmConfig =
             toml::from_str(&text).with_context(|| format!("{} is invalid", cfg_path.display()))?;
         if config.format_version > CONFIG_FORMAT_VERSION {
@@ -72,7 +72,7 @@ impl VmBundle {
     pub fn save(&self) -> Result<()> {
         let text = toml::to_string_pretty(&self.config)?;
         let tmp = self.root.join(format!("{CONFIG_FILE}.tmp"));
-        fs::write(&tmp, text).with_context(|| format!("{} schreiben", tmp.display()))?;
+        fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
         fs::rename(&tmp, self.config_path())?;
         Ok(())
     }
@@ -144,7 +144,7 @@ impl VmBundle {
         for disk in &self.config.disks {
             let p = self.resolve(&disk.file);
             if !p.is_file() {
-                problems.push(format!("Disk-Image fehlt: {}", p.display()));
+                problems.push(format!("Disk image missing: {}", p.display()));
             }
         }
         let boot = &self.config.boot;
@@ -152,7 +152,7 @@ impl VmBundle {
             if let Some(path) = path {
                 let p = self.resolve(path);
                 if !p.is_file() {
-                    problems.push(format!("{label} fehlt: {}", p.display()));
+                    problems.push(format!("{label} missing: {}", p.display()));
                 }
             }
         }
@@ -163,7 +163,7 @@ impl VmBundle {
             problems.push("At least one CPU is required".into());
         }
         if self.config.hardware.memory_mib < 16 {
-            problems.push("Zu wenig Arbeitsspeicher".into());
+            problems.push("Not enough memory".into());
         }
         problems
     }

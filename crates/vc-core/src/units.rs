@@ -17,7 +17,7 @@ pub fn parse_size(input: &str) -> Result<u64, String> {
         "m" | "mb" | "mib" => 1 << 20,
         "g" | "gb" | "gib" => 1 << 30,
         "t" | "tb" | "tib" => 1 << 40,
-        other => return Err(format!("unbekannte Einheit '{other}' in '{input}'")),
+        other => return Err(format!("unknown unit '{other}' in '{input}'")),
     };
     if value < 0.0 {
         return Err(format!("negative size: '{input}'"));

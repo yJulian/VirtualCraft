@@ -509,7 +509,7 @@ impl Vm {
                         shared.request_stop(StopReason::Crash(format!("vCPU {vp}: {e:#}")));
                     }
                 })
-                .context("vCPU-Thread starten")?;
+                .context("start vCPU thread")?;
             threads.push(handle);
         }
         Ok(())
@@ -820,7 +820,7 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
             exit_reason::UNSUPPORTED_FEATURE => {
                 anyhow::bail!("function not supported by the hypervisor ({:#x})", exit.first_u32())
             }
-            other => anyhow::bail!("unbekannter VM-Exit {other:#x} bei RIP {:#x}", exit.vp_context.rip),
+            other => anyhow::bail!("unknown VM exit {other:#x} at RIP {:#x}", exit.vp_context.rip),
         }
     }
     Ok(())
@@ -1002,7 +1002,7 @@ fn emulate(emulator: &Emulator, ctx: &mut EmuContext, exit: &RunVpExitContext, i
     if status & sys::EMULATOR_STATUS_SUCCESS == 0 {
         let gpa = if io { 0 } else { exit.memory_access().gpa };
         anyhow::bail!(
-            "Instruktions-Emulation fehlgeschlagen (Status {status:#x}, RIP {:#x}, GPA {gpa:#x})",
+            "instruction emulation failed (status {status:#x}, RIP {:#x}, GPA {gpa:#x})",
             exit.vp_context.rip
         );
     }

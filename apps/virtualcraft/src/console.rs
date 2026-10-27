@@ -218,10 +218,10 @@ impl ConsoleView {
         ui.horizontal(|ui| {
             ui.label(RichText::new(status).weak());
             ui.separator();
-            if ui.button("Strg+C").clicked() {
+            if ui.button("Ctrl+C").clicked() {
                 self.send(&[0x03]);
             }
-            if ui.button("Leeren").clicked() {
+            if ui.button("Clear").clicked() {
                 self.shared.lock().unwrap().term.clear();
                 self.cached.clear();
             }
@@ -282,7 +282,7 @@ impl ConsoleView {
                     .desired_width(ui.available_width() - 80.0),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.add_enabled(connected, egui::Button::new("Senden")).clicked() || enter) && connected {
+            if (ui.add_enabled(connected, egui::Button::new("Send")).clicked() || enter) && connected {
                 let mut bytes = std::mem::take(&mut self.line).into_bytes();
                 bytes.push(b'\r');
                 self.send(&bytes);
@@ -344,7 +344,7 @@ fn console_worker(vm: VmBundle, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
                         first = false;
                     }
                     s.writer = Some(stream);
-                    s.status = "Verbunden (serielle Konsole ttyS0 / COM1)".into();
+                    s.status = "Connected (serial console ttyS0 / COM1)".into();
                     s.dirty = true;
                 }
                 ctx.request_repaint();
@@ -363,12 +363,12 @@ fn console_worker(vm: VmBundle, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
                 }
                 let mut s = shared.lock().unwrap();
                 s.writer = None;
-                s.status = "Getrennt – VM beendet?".into();
+                s.status = "Disconnected – VM stopped?".into();
                 ctx.request_repaint();
             }
             Err(e) => {
                 let mut s = shared.lock().unwrap();
-                s.status = format!("Nicht verbunden: {e:#}");
+                s.status = format!("Not connected: {e:#}");
                 if first {
                     let history = runtime::tail(&runtime::serial_log_path(&vm), 64 * 1024);
                     if !history.is_empty() {

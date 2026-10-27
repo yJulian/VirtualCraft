@@ -105,7 +105,7 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                     });
-                    eprintln!("[Taste {key} bei {:?}]", start.elapsed());
+                    eprintln!("[Key {key} at {:?}]", start.elapsed());
                     std::thread::sleep(Duration::from_millis(250));
                 }
             }

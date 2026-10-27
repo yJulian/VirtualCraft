@@ -26,7 +26,7 @@ impl RawDisk {
 
 /// Creates a sparse-friendly raw image (the file is extended, not written).
 pub fn create(path: &Path, size: u64) -> Result<()> {
-    let file = File::create(path).with_context(|| format!("{} anlegen", path.display()))?;
+    let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
     file.set_len(size)?;
     Ok(())
 }
