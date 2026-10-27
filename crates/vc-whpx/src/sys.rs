@@ -2,7 +2,7 @@
 //! its instruction emulator (`WinHvEmulation.dll`).
 //!
 //! The DLLs are loaded at runtime so that VirtualCraft still starts on hosts
-//! where the optional Windows feature "Windows-Hypervisorplattform" is not
+//! where the optional Windows feature "Windows Hypervisor Platform" is not
 //! installed; [`api()`] then returns a descriptive error instead.
 //!
 //! Layouts follow `WinHvPlatformDefs.h` / `WinHvEmulation.h` of the Windows SDK.
@@ -424,8 +424,8 @@ fn load_library(name: &str) -> Result<Handle, String> {
     let h = unsafe { LoadLibraryW(w.as_ptr()) };
     if h.is_null() {
         Err(format!(
-            "{name} nicht gefunden – bitte das Windows-Feature \"Windows-Hypervisorplattform\" aktivieren \
-             (optionalfeatures.exe oder: Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform)"
+            "{name} not found – please enable the Windows feature \"Windows Hypervisor Platform\" \
+             (optionalfeatures.exe or: Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform)"
         ))
     } else {
         Ok(h)
@@ -436,7 +436,7 @@ unsafe fn symbol<T: Copy>(module: Handle, name: &str) -> Result<T, String> {
     let c = format!("{name}\0");
     let p = GetProcAddress(module, c.as_ptr());
     if p.is_null() {
-        return Err(format!("Funktion {name} fehlt in der WHPX-DLL (Windows zu alt?)"));
+        return Err(format!("Function {name} is missing from the WHPX DLL (Windows too old?)"));
     }
     Ok(std::mem::transmute_copy(&p))
 }

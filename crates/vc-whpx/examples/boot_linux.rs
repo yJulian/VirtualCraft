@@ -66,7 +66,7 @@ fn main() -> anyhow::Result<()> {
         watchdog.stop(StopReason::HostQuit);
     });
     let reason = vm.wait();
-    println!("\n[VM beendet: {reason:?}]");
+    println!("\n[VM stopped: {reason:?}]");
     Ok(())
 }
 

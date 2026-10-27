@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(version, about = "VirtualCraft VM-Prozess (nativ auf WHPX oder Hyper-V)")]
+#[command(version, about = "VirtualCraft VM process (native on WHPX or Hyper-V)")]
 struct Args {
     /// VM bundle directory (*.vcvm)
     #[arg(long)]
@@ -71,5 +71,5 @@ fn main() -> anyhow::Result<()> {
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
     let _ = Args::parse();
-    anyhow::bail!("Der VM-Prozess benötigt Windows (WHPX oder Hyper-V)")
+    anyhow::bail!("The VM process requires Windows (WHPX or Hyper-V)")
 }

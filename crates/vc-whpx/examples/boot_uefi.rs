@@ -105,7 +105,7 @@ fn main() -> anyhow::Result<()> {
     let save = move |vm: &Vm, path: &str| {
         if let Some((w, h, rgba)) = vm.framebuffer_rgba() {
             let _ = std::fs::write(path, vc_whpx::png::encode_rgb(w, h, &rgba));
-            eprintln!("[Screenshot {w}x{h}: {path} nach {:?}]", start.elapsed());
+            eprintln!("[Screenshot {w}x{h}: {path} after {:?}]", start.elapsed());
         }
     };
     if let Some(every) = env("VC_SHOTS").and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0) {
@@ -168,7 +168,7 @@ fn main() -> anyhow::Result<()> {
         vm.start()?;
         let reason = vm.wait();
         *current.lock().unwrap() = None;
-        println!("\n[VM beendet: {reason:?} nach {:?}]", start.elapsed());
+        println!("\n[VM stopped: {reason:?} after {:?}]", start.elapsed());
         if reason != StopReason::Reboot || quit.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }

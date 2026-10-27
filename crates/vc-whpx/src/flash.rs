@@ -54,7 +54,7 @@ impl Flash {
     /// Places `vars` + `code` so that the code volume ends at 4 GiB.
     pub fn new(partition: Arc<Partition>, code: &[u8], vars: Vec<u8>, vars_path: PathBuf) -> Result<Self> {
         if code.len() % BLOCK_SIZE != 0 || vars.len() % BLOCK_SIZE != 0 {
-            bail!("Firmware-Dateien haben keine gültige Größe (Vielfaches von 4 KiB erwartet)");
+            bail!("Firmware files have an invalid size (multiple of 4 KiB expected)");
         }
         let total = code.len() + vars.len();
         let buf = HostBuffer::new(total)?;
@@ -81,7 +81,7 @@ impl Flash {
         f.update_mapping(0);
         f.update_mapping(1);
         if !f.banks[1].mapped {
-            bail!("Firmware konnte nicht eingeblendet werden");
+            bail!("Firmware could not be mapped");
         }
         Ok(f)
     }

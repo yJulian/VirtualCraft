@@ -56,7 +56,7 @@ fn probe() -> &'static Probe {
         #[cfg(windows)]
         let access = if installed { crate::host::check_access().map_err(|e| format!("{e:#}")) } else { Err("Hyper-V fehlt".into()) };
         #[cfg(not(windows))]
-        let access: Result<(), String> = Err("nur unter Windows".into());
+        let access: Result<(), String> = Err("Windows only".into());
         #[cfg(windows)]
         let gpus = access.is_ok().then(crate::host::partitionable_gpus).and_then(Result::ok);
         #[cfg(not(windows))]
@@ -65,8 +65,8 @@ fn probe() -> &'static Probe {
     })
 }
 
-const NO_ACCESS_HINT: &str = "VMs starten mit Administrator-Abfrage. Ohne Abfrage: Konto in die Gruppe \
-     „Hyper-V-Administratoren“ aufnehmen (Datei → Hyper-V einrichten) und neu anmelden.";
+const NO_ACCESS_HINT: &str = "VMs start with an elevation prompt. To avoid the prompt: add your account to the \
+     “Hyper-V Administrators” group (File → Set up Hyper-V) and sign in again.";
 
 impl Backend for HyperVBackend {
     fn kind(&self) -> BackendKind {
@@ -76,9 +76,9 @@ impl Backend for HyperVBackend {
     fn info(&self) -> BackendInfo {
         let p = probe();
         let (ready, detail) = if !p.installed {
-            (false, "Hyper-V ist nicht installiert (Windows-Feature „Hyper-V“, ab Windows Pro)".to_string())
+            (false, "Hyper-V is not installed (Windows feature “Hyper-V”, Windows Pro or later)".to_string())
         } else if self.vmm.is_none() {
-            (false, format!("{VMM_BINARY} nicht gefunden (neben der Anwendung erwartet)"))
+            (false, format!("{VMM_BINARY} not found (expected next to the application)"))
         } else if p.access.is_ok() {
             (true, "Hyper-V bereit".to_string())
         } else {
@@ -93,12 +93,12 @@ impl Backend for HyperVBackend {
             Some(_) => AcceleratorStatus {
                 name: "GPU-Partitionierung (GPU-P)".into(),
                 available: false,
-                detail: "keine partitionierbare GPU (Treiber unterstützt GPU-P nicht)".into(),
+                detail: "no partitionable GPU (driver does not support GPU-P)".into(),
             },
             None => AcceleratorStatus {
                 name: "GPU-Partitionierung (GPU-P)".into(),
                 available: p.installed,
-                detail: "wird beim Start geprüft (braucht Hyper-V-Rechte)".into(),
+                detail: "checked at start (needs Hyper-V rights)".into(),
             },
         };
         BackendInfo {
@@ -119,18 +119,18 @@ impl Backend for HyperVBackend {
         }
         let cfg = &vm.config;
         if cfg.boot.kernel.is_some() {
-            problems.push("Hyper-V kann keinen Linux-Kernel direkt starten – UEFI-Boot verwenden".into());
+            problems.push("Hyper-V cannot boot a Linux kernel directly – use UEFI boot".into());
         }
         if cfg.hardware.firmware != Firmware::Uefi {
-            problems.push("Hyper-V-VMs sind Generation 2 und brauchen UEFI".into());
+            problems.push("Hyper-V VMs are generation 2 and need UEFI".into());
         }
         for d in cfg.disks.iter().filter(|d| !d.cdrom) {
             if !matches!(d.format, DiskFormat::Vhdx | DiskFormat::Vhd) {
-                problems.push(format!("Hyper-V braucht VHDX/VHD-Disks ({} nicht möglich)", d.format.id()));
+                problems.push(format!("Hyper-V needs VHDX/VHD disks ({} is not possible)", d.format.id()));
             }
         }
         if cfg.hardware.gpu == GpuMode::Partition && probe().gpus.as_ref().is_some_and(Vec::is_empty) {
-            problems.push("Keine partitionierbare GPU auf diesem Rechner".into());
+            problems.push("No partitionable GPU on this machine".into());
         }
         problems
     }
@@ -140,7 +140,7 @@ impl Backend for HyperVBackend {
         if !problems.is_empty() {
             anyhow::bail!("{}", problems.join("\n"));
         }
-        let program = self.vmm.clone().context("virtualcraft-vmm nicht gefunden")?;
+        let program = self.vmm.clone().context("virtualcraft-vmm not found")?;
         // Re-check (group membership may have changed since the probe).
         #[cfg(windows)]
         let elevated = crate::host::check_access().is_err();
@@ -181,18 +181,18 @@ impl Backend for HyperVBackend {
 /// Notes about this VM on Hyper-V (shown in the overview).
 pub fn hyperv_notes(vm: &VmBundle) -> Vec<String> {
     let cfg = &vm.config;
-    let mut notes = vec!["Hyper-V-Geräte: SCSI-Disks, synthetisches Netzwerk („Default Switch“), VMBus-Grafik".to_string()];
+    let mut notes = vec!["Hyper-V devices: SCSI disks, synthetic network (“Default Switch”), VMBus graphics".to_string()];
     if cfg.network.mode == NetworkMode::User && !cfg.network.forwards.is_empty() {
-        notes.push("Portweiterleitungen gibt es mit Hyper-V nicht – der Gast ist über seine IP im Default Switch erreichbar".into());
+        notes.push("Hyper-V has no port forwarding – the guest is reachable via its IP on the Default Switch".into());
     }
     if cfg.os == OsType::Windows {
-        notes.push("Windows-Gäste bekommen Secure Boot und ein virtuelles TPM (Windows 11 geeignet)".into());
+        notes.push("Windows guests get Secure Boot and a virtual TPM (Windows 11 compatible)".into());
     }
     if cfg.hardware.gpu == GpuMode::Partition {
         if cfg.os == OsType::Windows {
-            notes.push("GPU-Treiber des Hosts werden vor dem Start in den Gast kopiert (bei Treiber-Updates erneut)".into());
+            notes.push("The host GPU driver is copied into the guest before start (again after driver updates)".into());
         } else {
-            notes.push("GPU-P unter Linux nur für Compute/D3D12 mit WSL-Kernel (dxgkrnl), keine beschleunigte Anzeige".into());
+            notes.push("GPU-P on Linux only for compute/D3D12 with the WSL kernel (dxgkrnl), no accelerated display".into());
         }
     }
     notes

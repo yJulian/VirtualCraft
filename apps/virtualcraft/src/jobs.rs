@@ -59,7 +59,7 @@ impl Job {
     pub fn poll(&mut self) -> Option<Result<JobDone>> {
         if self.handle.as_ref()?.is_finished() {
             let h = self.handle.take()?;
-            Some(h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Hintergrundaufgabe abgestürzt"))))
+            Some(h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Background task crashed"))))
         } else {
             None
         }

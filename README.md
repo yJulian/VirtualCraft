@@ -1,183 +1,181 @@
 # VirtualCraft
 
-VM-Verwaltung in Rust – mit **eigenem Hypervisor-Backend direkt auf der Windows Hypervisor Platform (WHPX)**, ohne QEMU: **Windows- und Linux-Gäste** per **UEFI von Installations-ISOs** (OVMF ist eingebaut) oder Linux per Kernel-Direktstart, mit SATA/AHCI, virtio und **NAT-Netzwerk**. QEMU kann optional als zweites Backend dienen (BIOS-Boot; später auch KVM/HVF auf Linux/macOS).
+VM management in Rust – with its **own hypervisor backend directly on the Windows Hypervisor Platform (WHPX)**, without QEMU: **Windows and Linux guests** via **UEFI from installation ISOs** (OVMF is built in) or Linux via direct kernel boot, with SATA/AHCI, virtio and **NAT networking**. QEMU can optionally serve as a second backend (BIOS boot; later also KVM/HVF on Linux/macOS).
 
-* `virtualcraft` – GUI mit eigener Titelleiste (randloses Fenster, dunkles Design): VM-Liste mit Live-Status, Live-Vorschau mit Maus-/Tastatureingabe, integrierte serielle Konsole für reine CLI-VMs, Erstellungs-Assistent, Einstellungen, Import/Export (auch per Drag & Drop)
-* `virtualcraft-cli` – dieselben Funktionen auf der Kommandozeile, inkl. interaktiver Konsole
-* `virtualcraft-vmm` – der native VM-Prozess (einer pro laufender VM, wird von GUI/CLI gestartet)
+* `virtualcraft` – GUI with its own title bar (borderless window, dark design): VM list with live status, live preview with mouse/keyboard input, integrated serial console for CLI-only VMs, creation wizard, settings, import/export (also via drag & drop)
+* `virtualcraft-cli` – the same features on the command line, including an interactive console
+* `virtualcraft-vmm` – the native VM process (one per running VM, started by the GUI/CLI)
 
-## Bauen
+## Building
 
 ```powershell
 cargo build --release
-# Ergebnis: target\release\virtualcraft.exe, virtualcraft-cli.exe, virtualcraft-vmm.exe
+# Result: target\release\virtualcraft.exe, virtualcraft-cli.exe, virtualcraft-vmm.exe
 ```
 
-Voraussetzung für das native Backend: Windows-Feature **„Windows-Hypervisorplattform“** (`optionalfeatures.exe` bzw. `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`). Die DLL wird erst zur Laufzeit geladen; ohne das Feature startet VirtualCraft trotzdem und zeigt den Grund an (`virtualcraft-cli host`).
+Requirement for the native backend: the Windows feature **“Windows Hypervisor Platform”** (`optionalfeatures.exe` or `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`). The DLL is only loaded at runtime; without the feature VirtualCraft still starts and shows the reason (`virtualcraft-cli host`).
 
-Die UEFI-Firmware (EDK2/OVMF, BSD-lizenziert, siehe `firmware/`) ist in die Programme eingebettet. Eine eigene
-Firmware hat Vorrang: `OVMF_CODE.fd` + `OVMF_VARS.fd` in `VIRTUALCRAFT_FIRMWARE_DIR`, im Ordner `firmware\` neben den
-Programmen oder im Programmordner.
+The UEFI firmware (EDK2/OVMF, BSD-licensed, see `firmware/`) is embedded in the programs. Custom firmware takes
+precedence: `OVMF_CODE.fd` + `OVMF_VARS.fd` in `VIRTUALCRAFT_FIRMWARE_DIR`, in the `firmware\` folder next to the
+programs, or in the program folder.
 
-## Schnellstart (CLI)
+## Quick start (CLI)
 
 ```powershell
-# Installations-ISO nativ per UEFI booten: neue 16-GiB-VHDX, NAT, SSH-Weiterleitung Host:2222 → Gast:22
+# Boot an installation ISO natively via UEFI: new 16 GiB VHDX, NAT, SSH forward host:2222 → guest:22
 virtualcraft-cli create "Alpine" --iso alpine-virt.iso --disk-size 16G --cpus 2 --memory 2G --forward 2222:22
-virtualcraft-cli start Alpine --console      # Konsole verlassen: Strg+] oder F12
-virtualcraft-cli stop Alpine                 # sauber herunterfahren (--force = ausschalten)
+virtualcraft-cli start Alpine --console      # leave the console: Ctrl+] or F12
+virtualcraft-cli stop Alpine                 # clean shutdown (--force = power off)
 
-# Windows-Installation (Windows 10/11, Server): SATA-Disk, DVD-Laufwerk, e1000-Netzwerk, RTC in Ortszeit
+# Windows installation (Windows 10/11, Server): SATA disk, DVD drive, e1000 network, RTC in local time
 virtualcraft-cli create "Windows" --os windows --iso Win.iso --disk-size 64G --cpus 4 --memory 8G
-virtualcraft-cli start Windows               # Anzeige und Eingabe im GUI (Registerkarte „Anzeige“)
+virtualcraft-cli start Windows               # display and input in the GUI (“Display” tab)
 
-# Linux per Kernel-Direktstart (ohne Firmware): Kernel + Initrd, nur Konsole
+# Linux via direct kernel boot (no firmware): kernel + initrd, console only
 virtualcraft-cli create "Mini" --kernel vmlinuz --initrd initramfs --copy-boot `
     --cmdline "root=/dev/vda rw" --headless --disk-size 4G
 
-# Portabel machen und woanders direkt starten
+# Make it portable and start it directly elsewhere
 virtualcraft-cli pack Alpine -o alpine.vcraft --compress
-virtualcraft-cli run alpine.vcraft --console # importiert bei Bedarf und startet
+virtualcraft-cli run alpine.vcraft --console # imports if necessary and starts
 
-virtualcraft-cli --help                      # alle Befehle: list, info, set, disk, screenshot, log, import, ...
+virtualcraft-cli --help                      # all commands: list, info, set, disk, screenshot, log, import, ...
 ```
 
-## Architektur
+## Architecture
 
 ```
 apps/
   virtualcraft/        GUI (egui/eframe)
   virtualcraft-cli/    CLI (clap, crossterm)
-  virtualcraft-vmm/    nativer VM-Prozess
+  virtualcraft-vmm/    native VM process
 crates/
-  vc-core/             VM-Modell (vm.toml), Bundles, Bibliothek, .vcraft-Pakete,
-                       Backend-Trait, Prozess-/Monitor-Steuerung (QMP-Client)
-  vc-whpx/             nativer VMM auf WHPX: FFI, Gastspeicher, vCPUs, Geräte, Linux-Boot,
-                       ACPI-Tabellen, Monitor-Server
-  vc-disk/             Disk-Images in reinem Rust: VHDX (lesen/schreiben/erstellen), RAW
-  vc-qemu/             optionales QEMU-Backend (WHPX/KVM/HVF/TCG)
-  vc-hyperv/           Hyper-V-Backend (Generation 2, GPU-Partitionierung, Secure Boot/TPM)
-  vc-backends/         Backend-Auswahl für GUI/CLI
+  vc-core/             VM model (vm.toml), bundles, library, .vcraft packages,
+                       backend trait, process/monitor control (QMP client)
+  vc-whpx/             native VMM on WHPX: FFI, guest memory, vCPUs, devices, Linux boot,
+                       ACPI tables, monitor server
+  vc-disk/             disk images in pure Rust: VHDX (read/write/create), RAW
+  vc-qemu/             optional QEMU backend (WHPX/KVM/HVF/TCG)
+  vc-hyperv/           Hyper-V backend (generation 2, GPU partitioning, Secure Boot/TPM)
+  vc-backends/         backend selection for GUI/CLI
 ```
 
-**Jede laufende VM ist ein eigener Prozess**, der GUI und CLI überlebt. Er bietet auf `127.0.0.1`
-einen QMP-kompatiblen JSON-Monitor (Status, Pause, Shutdown, Screenshot, Eingaben) und die serielle
-Konsole über TCP. Die Zugangsdaten stehen in `<bundle>/.runtime/runtime.json`. GUI und CLI steuern
-damit native und QEMU-VMs über denselben Code. Ein neues Backend (z.B. Hyper-V/WMI oder libvirt)
-muss nur `vc_core::Backend::start` implementieren.
+**Every running VM is its own process** that outlives the GUI and CLI. It offers a QMP-compatible JSON monitor
+on `127.0.0.1` (status, pause, shutdown, screenshot, input) and the serial console over TCP. The credentials are
+stored in `<bundle>/.runtime/runtime.json`. This lets the GUI and CLI control native and QEMU VMs with the same
+code. A new backend (e.g. Hyper-V/WMI or libvirt) only has to implement `vc_core::Backend::start`.
 
-### Nativer VMM (vc-whpx)
+### Native VMM (vc-whpx)
 
-| Bereich | Umsetzung |
+| Area | Implementation |
 |---|---|
-| Hypervisor | `WinHvPlatform.dll` / `WinHvEmulation.dll` (dynamisch geladen), Partition, Speicher-Mapping, vCPU-Threads |
-| CPU | Reset-Vektor (UEFI) oder 64-Bit-Einstieg (Kernel-Direktstart), SMP über die APIC-Emulation von WHPX, CPUID-/MSR-Exits |
-| Zeitgeber | TSC-/APIC-Frequenz aus WHPX (VMware-kompatible Schnittstelle für Linux), ACPI-PM-Timer, PIT, CMOS-RTC mit periodischem Interrupt (Windows: Ortszeit) |
-| Chipsatz | i440FX/PIIX-kompatibler PCI-Bus (Config-Mechanismus #1, BARs, 0xCF9-Reset), IOAPIC mit Level-Triggering (EOI), 8254-PIT, 8259-Platzhalter |
-| ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT mit PCI-Root (`_CRS`, `_PRT`), ISA-Geräten (Tastatur, Maus, RTC, PIT, COM1), Prozessor-Objekten, `\_S5`, festem Power-Button – eigener AML-Generator; SMBIOS 3.0 (System, Gehäuse, CPUs, Speicher) |
-| UEFI | OVMF aus emuliertem CFI-Flash (Variablen persistent in `nvram/efivars.fd`), `fw_cfg` mit Speicherkarte, Bootreihenfolge und ACPI-Table-Loader |
-| Speicher | AHCI-SATA-Controller (ICH9, MSI) mit ATA-Disks und ATAPI-DVD-Laufwerk; virtio-blk über virtio-pci (MSI-X) |
-| Geräte | Intel e1000 (82540EM, Checksum-Offload, TSO) oder virtio-net, Bochs-VGA (UEFI-GOP), linearer Framebuffer (Direktstart), 16550-UART, i8042 mit PS/2-Tastatur und -Maus (Rad), USB-Tablet (UHCI, absolute Koordinaten) |
-| Netzwerk | eingebauter NAT wie QEMUs „user“-Netz: DHCP (Gast 10.0.2.15), DNS über den Host-Resolver (10.0.2.3), TCP/UDP über Host-Sockets, 10.0.2.2 = Host-Loopback, TCP-Portweiterleitungen |
-| Herunterfahren | Host → ACPI-Power-Button + Strg+Alt+Entf; ein dadurch ausgelöster Neustart gilt als Ausschalten. Gast-`poweroff` → ACPI S5 |
+| Hypervisor | `WinHvPlatform.dll` / `WinHvEmulation.dll` (loaded dynamically), partition, memory mapping, vCPU threads |
+| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP via WHPX's APIC emulation, CPUID/MSR exits |
+| Timers | TSC/APIC frequency from WHPX (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time) |
+| Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT, 8259 placeholder |
+| ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects, `\_S5`, fixed power button – own AML generator; SMBIOS 3.0 (system, chassis, CPUs, memory) |
+| UEFI | OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`), `fw_cfg` with memory map, boot order and ACPI table loader |
+| Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; virtio-blk over virtio-pci (MSI-X) |
+| Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP), linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
+| Network | built-in NAT like QEMU's “user” network: DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
+| Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
 
-ISO-Images liegen nativ in einem ATAPI-DVD-Laufwerk am AHCI-Controller; OVMF bootet sie über El Torito.
-Windows-Gäste bekommen SATA-Disks und eine e1000-Karte und kommen damit ohne Zusatztreiber aus (getestet:
-Windows Server 2022 – Setup, unbeaufsichtigte Installation). Tastatureingaben gehen als physische Tasten
-weiter, das Layout stellt man im Gast ein. Grafische VMs haben ein USB-Tablet: Der Mauszeiger im Gast steht
-genau dort, wo er in der Vorschau ist (Windows, Linux und OVMF bringen die Treiber mit). Bis der Gast seinen
-USB-Treiber geladen hat, dient eine PS/2-Maus als Ersatz.
+ISO images are attached natively to an ATAPI DVD drive on the AHCI controller; OVMF boots them via El Torito.
+Windows guests get SATA disks and an e1000 card and therefore need no extra drivers (tested: Windows Server
+2022 – setup, unattended installation). Keyboard input is forwarded as physical keys; the layout is set in the
+guest. Graphical VMs have a USB tablet: the mouse pointer in the guest sits exactly where it is in the preview
+(Windows, Linux and OVMF ship the drivers). Until the guest has loaded its USB driver, a PS/2 mouse serves as a
+fallback.
 
-**Noch nicht nativ:** BIOS-Boot, NVMe (wird als SATA emuliert), e1000e/RTL8139 (werden als e1000 emuliert),
-Secure Boot/TPM (Windows 11 braucht dafür die bekannten Setup-Ausnahmen), USB-Geräte außer dem Tablet,
-UDP-Portweiterleitungen, differenzierende VHDX. Dafür das QEMU-Backend verwenden.
+**Not native yet:** BIOS boot, NVMe (emulated as SATA), e1000e/RTL8139 (emulated as e1000),
+Secure Boot/TPM (Windows 11 needs the well-known setup workarounds for this), USB devices other than the tablet,
+UDP port forwards, differencing VHDX. Use the QEMU backend for these.
 
-### Hyper-V-Backend (GPU-Partitionierung)
+### Hyper-V backend (GPU partitioning)
 
-Mit `backend = "hyperv"` (bzw. `--backend hyperv`, oder automatisch bei `--gpu partition`) läuft ein Bundle als
-Hyper-V-VM der Generation 2. Damit gibt es, was WHPX nicht bietet:
+With `backend = "hyperv"` (or `--backend hyperv`, or automatically with `--gpu partition`) a bundle runs as a
+generation 2 Hyper-V VM. This provides what WHPX does not:
 
-* **GPU-P** – ein Anteil der Host-GPU für den Gast (`Get-VMHostPartitionableGpu` muss die GPU listen). Für
-  Windows-Gäste kopiert VirtualCraft vor jedem Start bei Bedarf den Host-Grafiktreiber in den Gast
-  (`System32\HostDriverStore`), auch nach Treiber-Updates. Maßgeblich ist das Paket, aus dem der laufende
-  Kernel-Treiber des Hosts stammt – ein Gast mit dem Benutzermodus-Treiber eines älteren Pakets meldet Code 43.
-* Secure Boot und ein virtuelles TPM für Windows-Gäste (Windows 11 ohne Setup-Ausnahmen).
+* **GPU-P** – a share of the host GPU for the guest (`Get-VMHostPartitionableGpu` must list the GPU). For
+  Windows guests, VirtualCraft copies the host graphics driver into the guest before each start if needed
+  (`System32\HostDriverStore`), also after driver updates. The package the host's running kernel driver comes
+  from is the authoritative one – a guest with the user-mode driver of an older package reports code 43.
+* Secure Boot and a virtual TPM for Windows guests (Windows 11 without setup workarounds).
 
-VirtualCraft legt die Hyper-V-VM beim ersten Start an (Konfiguration im Bundle unter `.runtime\hyperv`, Notiz
-`virtualcraft-id:<ID>`) und gleicht sie bei jedem Start mit `vm.toml` ab: CPUs, RAM, Disks, ISO, Netzwerk
-(„Default Switch“), Bootreihenfolge, COM1 und GPU-Partition. Während die VM läuft, übersetzt ein
-`virtualcraft-vmm --hyperv`-Prozess das VirtualCraft-Monitorprotokoll in Hyper-V-WMI: Status, Pause,
-Herunterfahren über den Integrationsdienst, Vorschau über Hyper-V-Thumbnails, Tastatur (Scancodes) und
-absolute Maus über die synthetischen Geräte, serielle Konsole über eine Named Pipe. GUI und CLI funktionieren
-deshalb unverändert.
+VirtualCraft creates the Hyper-V VM on first start (configuration in the bundle under `.runtime\hyperv`, note
+`virtualcraft-id:<ID>`) and reconciles it with `vm.toml` on every start: CPUs, RAM, disks, ISO, network
+(“Default Switch”), boot order, COM1 and GPU partition. While the VM runs, a
+`virtualcraft-vmm --hyperv` process translates the VirtualCraft monitor protocol to Hyper-V WMI: status, pause,
+shutdown via the integration service, preview via Hyper-V thumbnails, keyboard (scancodes) and absolute mouse
+via the synthetic devices, serial console via a named pipe. The GUI and CLI therefore work unchanged.
 
-Hyper-V braucht Administratorrechte: Ohne weitere Einrichtung fragt Windows beim VM-Start per UAC nach.
-`virtualcraft-cli hyperv-setup` (bzw. *Datei → Hyper-V einrichten*) nimmt das Konto einmalig in die Gruppe
-„Hyper-V-Administratoren“ auf; nach dem nächsten Anmelden starten VMs ohne Abfrage.
+Hyper-V needs administrator rights: without further setup, Windows asks via UAC when the VM starts.
+`virtualcraft-cli hyperv-setup` (or *File → Set up Hyper-V*) adds the account to the
+“Hyper-V Administrators” group once; after the next sign-in, VMs start without a prompt.
 
-Bisher getestet mit Intel Iris Xe auf Windows 11 (Build 26300): VM-Anlage, Treiber-Übertragung, Boot von einer
-VirtualCraft-VHDX, Vorschau, Tastatur, Herunterfahren; in einem Windows-11-Gast läuft die GPU-Partition
-(„Intel Iris Xe Graphics“, Status OK).
+Tested so far with Intel Iris Xe on Windows 11 (build 26300): VM creation, driver transfer, boot from a
+VirtualCraft VHDX, preview, keyboard, shutdown; in a Windows 11 guest the GPU partition works
+(“Intel Iris Xe Graphics”, status OK).
 
-## Formate
+## Formats
 
-### VM-Bundle (`Name.vcvm/`)
+### VM bundle (`Name.vcvm/`)
 
-Ein Ordner ist eine vollständige, portable VM:
+A folder is a complete, portable VM:
 
 ```
 Name.vcvm/
-├── vm.toml        Konfiguration (Pfade relativ zum Bundle)
-├── disks/         Disk-Images (VHDX, RAW, …)
-├── boot/          Kernel/Initrd für den Direktstart
-├── nvram/         UEFI-Variablen (efivars.fd)
-└── .runtime/      Laufzeitdaten (runtime.json, Logs) – wird nie gepackt
+├── vm.toml        configuration (paths relative to the bundle)
+├── disks/         disk images (VHDX, RAW, …)
+├── boot/          kernel/initrd for direct boot
+├── nvram/         UEFI variables (efivars.fd)
+└── .runtime/      runtime data (runtime.json, logs) – never packed
 ```
 
-Ein Bundle kann auf einen USB-Stick kopiert und dort per *Datei → VM-Bundle öffnen* oder
-`virtualcraft-cli add <ordner>` eingebunden werden.
+A bundle can be copied to a USB stick and added there via *File → Open VM bundle* or
+`virtualcraft-cli add <folder>`.
 
-### Paket (`*.vcraft`)
+### Package (`*.vcraft`)
 
-Ein tar-Archiv, optional gzip-komprimiert:
+A tar archive, optionally gzip-compressed:
 
 ```
-virtualcraft-package.toml   Manifest (Format, Version, VM-Name/ID, Dateiliste, Größe) – immer zuerst
+virtualcraft-package.toml   manifest (format, version, VM name/ID, file list, size) – always first
 <Name>.vcvm/vm.toml
 <Name>.vcvm/disks/…, boot/…, nvram/…
-checksums.sha256            SHA-256 aller Dateien – immer zuletzt, wird beim Import geprüft
+checksums.sha256            SHA-256 of all files – always last, verified on import
 ```
 
-Disks, Kernel und Initrd, die außerhalb des Bundles liegen, werden beim Packen eingebettet. Ein Paket
-enthält also immer alles Nötige. Beim Import werden Pfade auf Sicherheit geprüft (kein `..`),
-Prüfsummen verifiziert, und bei bereits vorhandener VM-ID gibt es eine neue ID.
+Disks, kernel and initrd located outside the bundle are embedded when packing. A package
+therefore always contains everything needed. On import, paths are checked for safety (no `..`),
+checksums are verified, and a new ID is generated if the VM ID already exists.
 
-### Bibliothek / portabler Modus
+### Library / portable mode
 
-Die VM-Liste steht in `%APPDATA%\VirtualCraft\library.toml`. Neue VMs landen in
-`%USERPROFILE%\VirtualCraft\VMs`. Liegt eine Datei `virtualcraft.portable` neben den Programmen, wird alles
-dort gespeichert (`library.toml`, `VMs\`), zum Mitnehmen auf einem USB-Stick. Alternativ:
-Umgebungsvariable `VIRTUALCRAFT_HOME`.
+The VM list lives in `%APPDATA%\VirtualCraft\library.toml`. New VMs end up in
+`%USERPROFILE%\VirtualCraft\VMs`. If a file `virtualcraft.portable` sits next to the programs, everything is
+stored there (`library.toml`, `VMs\`), to carry around on a USB stick. Alternatively:
+the environment variable `VIRTUALCRAFT_HOME`.
 
-## Entwicklung
+## Development
 
 ```powershell
 cargo test --workspace
-# Nativen VMM direkt testen (serielle Konsole auf stdout):
-cargo run -p vc-whpx --example boot_linux -- <bzImage> <initrd> <sekunden> "rdinit=/bin/sh"
-#   Umgebungsvariablen: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="befehl1;befehl2"
-cargo run -p vc-whpx --example boot_uefi -- OVMF_CODE.fd vars.fd <sekunden> shot.png [disk.vhdx|install.iso ...]
-#   .iso = DVD-Laufwerk; VC_SATA, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (Screenshot alle n s),
-#   VC_KEYS="5:spc;30:ret" (Tasten nach Zeitplan), VC_KEYS_AFTER=<Text> (Zeitplan ab serieller Ausgabe)
-#   Gast-Neustarts starten die VM neu – komplette Installationen laufen durch
-#   VC_TRACE=<n> protokolliert die ersten n VM-Exits sowie Flash- und virtio-blk-Zugriffe,
-#   VC_TRACE_AHCI alle AHCI-Befehle und Interrupts
-cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX-Interop-Tests
+# Test the native VMM directly (serial console on stdout):
+cargo run -p vc-whpx --example boot_linux -- <bzImage> <initrd> <seconds> "rdinit=/bin/sh"
+#   Environment variables: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2"
+cargo run -p vc-whpx --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.png [disk.vhdx|install.iso ...]
+#   .iso = DVD drive; VC_SATA, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (screenshot every n s),
+#   VC_KEYS="5:spc;30:ret" (keys on a schedule), VC_KEYS_AFTER=<text> (schedule starts after serial output)
+#   Guest reboots restart the VM – complete installations run through
+#   VC_TRACE=<n> logs the first n VM exits plus flash and virtio-blk accesses,
+#   VC_TRACE_AHCI all AHCI commands and interrupts
+cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX interop tests
 ```
 
 ## Roadmap
 
-1. NVMe, USB-Durchreichung / weitere USB-Geräte
-2. Secure Boot + TPM 2.0 für Windows 11 ohne Ausnahmen
-3. KVM-Backend für Linux-Hosts (gleiches Gerätemodell wie vc-whpx)
-4. Snapshots (VHDX-Differenzierung), Dateiverknüpfung für `.vcraft`
+1. NVMe, USB passthrough / more USB devices
+2. Secure Boot + TPM 2.0 for Windows 11 without workarounds
+3. KVM backend for Linux hosts (same device model as vc-whpx)
+4. Snapshots (VHDX differencing), file association for `.vcraft`

@@ -69,7 +69,7 @@ impl Worker {
 pub fn run(args: ProxyArgs) -> Result<()> {
     let bundle = VmBundle::open(&args.bundle)?;
     eprintln!(
-        "VirtualCraft {} – Hyper-V-VM „{}“ ({} vCPU, {} MiB{})",
+        "VirtualCraft {} – Hyper-V VM “{}” ({} vCPU, {} MiB{})",
         vc_core::VERSION,
         bundle.config.name,
         bundle.config.hardware.cpus,
@@ -78,14 +78,14 @@ pub fn run(args: ProxyArgs) -> Result<()> {
     );
     std::fs::create_dir_all(bundle.runtime_dir())?;
     crate::host::check_access().context(
-        "kein Zugriff auf Hyper-V – VirtualCraft als Administrator starten oder das Konto \
-         zur Gruppe „Hyper-V-Administratoren“ hinzufügen",
+        "no access to Hyper-V – run VirtualCraft as administrator or add the account to the \
+         “Hyper-V Administrators” group",
     )?;
 
     // Provision before opening the monitor: the launcher waits for the
     // monitor, so errors end up in its message.
     let p = provision::provision(&bundle, &mut |line| eprintln!("[Hyper-V] {line}"))?;
-    eprintln!("Hyper-V-VM {} {}", p.vm_id, if p.started { "gestartet" } else { "läuft bereits" });
+    eprintln!("Hyper-V VM {} {}", p.vm_id, if p.started { "started" } else { "already running" });
     let worker = Worker::spawn(p.vm_id.clone())?;
 
     // Serial console: log file + TCP clients, fed from the COM1 pipe.
@@ -361,6 +361,6 @@ fn execute(cmd: &str, args: Value, worker: &Worker, quit: &AtomicBool, pointer: 
             })
         }
         "query-virtualcraft" => Ok(json!({ "backend": "hyperv", "display": true })),
-        other => bail!("Befehl {other} wird nicht unterstützt"),
+        other => bail!("command {other} is not supported"),
     }
 }

@@ -18,7 +18,7 @@ impl Qmp {
     pub fn connect(port: u16, timeout: Duration) -> Result<Self> {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let stream = TcpStream::connect_timeout(&addr, timeout)
-            .with_context(|| format!("Monitor auf Port {port} nicht erreichbar"))?;
+            .with_context(|| format!("monitor on port {port} unreachable"))?;
         stream.set_read_timeout(Some(timeout.max(Duration::from_secs(2))))?;
         stream.set_nodelay(true)?;
         let writer = stream.try_clone()?;
@@ -28,7 +28,7 @@ impl Qmp {
         };
         let greeting = qmp.read_message()?;
         if greeting.get("QMP").is_none() {
-            bail!("unerwartete Monitor-Begrüßung: {greeting}");
+            bail!("unexpected monitor greeting: {greeting}");
         }
         qmp.execute("qmp_capabilities", None)?;
         Ok(qmp)
@@ -50,7 +50,7 @@ impl Qmp {
             }
             if !line.trim().is_empty() {
                 return serde_json::from_str(line.trim())
-                    .with_context(|| format!("ungültige Monitor-Antwort: {line}"));
+                    .with_context(|| format!("invalid monitor response: {line}"));
             }
         }
     }
@@ -78,7 +78,7 @@ impl Qmp {
                 let desc = err
                     .get("desc")
                     .and_then(Value::as_str)
-                    .unwrap_or("unbekannter Fehler");
+                    .unwrap_or("unknown error");
                 return Err(anyhow!("{command}: {desc}"));
             }
             // asynchronous event – ignore

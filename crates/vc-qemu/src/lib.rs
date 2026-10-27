@@ -112,7 +112,7 @@ impl QemuBackend {
             Accelerator::Kvm => {
                 let dev = Path::new("/dev/kvm");
                 let ok = dev.exists() && fs::OpenOptions::new().read(true).write(true).open(dev).is_ok();
-                (ok && in_qemu("kvm"), if ok { "/dev/kvm verfügbar".into() } else { "/dev/kvm nicht verfügbar".into() })
+                (ok && in_qemu("kvm"), if ok { "/dev/kvm available".into() } else { "/dev/kvm unavailable".into() })
             }
             Accelerator::Hvf => (cfg!(target_os = "macos") && in_qemu("hvf"), "macOS Hypervisor.framework".into()),
             Accelerator::Tcg => (in_qemu("tcg"), "Software-Emulation".into()),
@@ -125,7 +125,7 @@ impl QemuBackend {
         if wanted != Accelerator::Auto {
             let (ok, detail) = self.host_supports(wanted);
             if !ok {
-                bail!("{} nicht verfügbar: {detail}", wanted.label());
+                bail!("{} unavailable: {detail}", wanted.label());
             }
             return Ok(wanted);
         }
@@ -145,7 +145,7 @@ impl QemuBackend {
 
     /// Creates a disk image with `qemu-img` (for formats `vc-disk` lacks).
     pub fn create_disk(&self, path: &Path, format: DiskFormat, size: u64) -> Result<()> {
-        let install = self.install.as_ref().context("QEMU nicht installiert")?;
+        let install = self.install.as_ref().context("QEMU is not installed")?;
         let mut cmd = Command::new(&install.img);
         cmd.args(["create", "-q", "-f", qemu_format(format)]);
         cmd.arg(path).arg(size.to_string());
@@ -171,9 +171,9 @@ impl QemuBackend {
                 .find(|p| p.is_file())
         };
         let code = find(&["edk2-x86_64-code.fd", "OVMF_CODE.fd", "OVMF_CODE_4M.fd"])
-            .context("UEFI-Firmware (edk2-x86_64-code.fd) nicht gefunden")?;
+            .context("UEFI firmware (edk2-x86_64-code.fd) not found")?;
         let vars = find(&["edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd"])
-            .context("UEFI-Variablenvorlage (edk2-i386-vars.fd) nicht gefunden")?;
+            .context("UEFI variable template (edk2-i386-vars.fd) not found")?;
         Ok((code, vars))
     }
 }
@@ -240,7 +240,7 @@ impl Backend for QemuBackend {
                 name: "QEMU".into(),
                 version: None,
                 ready: false,
-                detail: "QEMU nicht gefunden (optional; z.B. von qemu.org installieren)".into(),
+                detail: "QEMU not found (optional; e.g. install from qemu.org)".into(),
                 accelerators,
             },
         }
@@ -254,13 +254,13 @@ impl Backend for QemuBackend {
         let sata = vm.config.disks.iter().filter(|d| d.interface == DiskInterface::Sata || d.cdrom).count()
             + vm.config.boot.iso.is_some() as usize;
         if sata > 6 {
-            problems.push("Höchstens 6 SATA-Geräte (inkl. CD-ROM)".into());
+            problems.push("At most 6 SATA devices (incl. CD-ROM)".into());
         }
         problems
     }
 
     fn start(&self, vm: &VmBundle, opts: &StartOptions) -> Result<()> {
-        let install = self.install.as_ref().context("QEMU nicht installiert")?;
+        let install = self.install.as_ref().context("QEMU is not installed")?;
         let cfg = &vm.config;
         let accel = self.resolve_accelerator(cfg.backend.accelerator)?;
         let graphical = cfg.display.mode == DisplayMode::Graphical;

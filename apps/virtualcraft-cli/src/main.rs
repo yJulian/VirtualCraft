@@ -17,7 +17,7 @@ use vc_core::{
 };
 
 #[derive(Parser)]
-#[command(name = "virtualcraft-cli", version, about = "VirtualCraft – VM-Verwaltung auf der Kommandozeile")]
+#[command(name = "virtualcraft-cli", version, about = "VirtualCraft – VM management on the command line")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -25,30 +25,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Zeigt Hypervisor-/Backend-Informationen des Hosts
+    /// Shows hypervisor/backend information of the host
     Host,
-    /// Listet alle VMs der Bibliothek
+    /// Lists all VMs in the library
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Erstellt eine neue VM
+    /// Creates a new VM
     Create(CreateArgs),
-    /// Zeigt Details einer VM
+    /// Shows details of a VM
     Info { vm: String },
-    /// Ändert Einstellungen einer (ausgeschalteten) VM
+    /// Changes settings of a (powered-off) VM
     Set(SetArgs),
-    /// Startet eine VM
+    /// Starts a VM
     Start {
         vm: String,
-        /// Eigenes Anzeigefenster öffnen (nur QEMU-Backend)
+        /// Open a separate display window (QEMU backend only)
         #[arg(long)]
         window: bool,
-        /// Danach direkt mit der seriellen Konsole verbinden
+        /// Connect to the serial console right afterwards
         #[arg(long, short)]
         console: bool,
     },
-    /// Fährt eine VM herunter (mit --force: sofort ausschalten)
+    /// Shuts a VM down (with --force: power off immediately)
     Stop {
         vm: String,
         #[arg(long, short)]
@@ -57,60 +57,60 @@ enum Command {
     Pause { vm: String },
     Resume { vm: String },
     Reset { vm: String },
-    /// Verbindet mit der seriellen Konsole (Beenden: Strg+] oder F12)
+    /// Connects to the serial console (exit: Ctrl+] or F12)
     Console { vm: String },
-    /// Speichert einen Screenshot der Anzeige (.png oder .ppm)
+    /// Saves a screenshot of the display (.png or .ppm)
     Screenshot {
         vm: String,
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Zeigt die Logs einer VM
+    /// Shows the logs of a VM
     Log {
         vm: String,
-        /// Serielle Ausgabe statt Prozess-Log
+        /// Serial output instead of the process log
         #[arg(long)]
         serial: bool,
     },
-    /// Disk-Verwaltung
+    /// Disk management
     #[command(subcommand)]
     Disk(DiskCommand),
-    /// Packt eine VM in eine portable .vcraft-Datei
+    /// Packs a VM into a portable .vcraft file
     Pack {
         vm: String,
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// gzip-Kompression (kleiner, langsamer)
+        /// gzip compression (smaller, slower)
         #[arg(long)]
         compress: bool,
     },
-    /// Zeigt den Inhalt einer .vcraft-Datei
+    /// Shows the contents of a .vcraft file
     Inspect { package: PathBuf },
-    /// Importiert eine .vcraft-Datei in die Bibliothek
+    /// Imports a .vcraft file into the library
     Import {
         package: PathBuf,
-        /// Zielverzeichnis (Standard: VM-Verzeichnis der Bibliothek)
+        /// Target directory (default: the library's VM directory)
         #[arg(long)]
         dest: Option<PathBuf>,
-        /// VM-ID beibehalten (Standard: neue ID, falls schon vorhanden)
+        /// Keep the VM ID (default: new ID if it already exists)
         #[arg(long)]
         keep_id: bool,
     },
-    /// Startet eine .vcraft-Datei oder ein .vcvm-Bundle direkt (importiert bei Bedarf)
+    /// Starts a .vcraft file or a .vcvm bundle directly (imports if necessary)
     Run {
         path: PathBuf,
         #[arg(long, short)]
         console: bool,
     },
-    /// Registriert ein vorhandenes VM-Bundle (*.vcvm) in der Bibliothek
+    /// Registers an existing VM bundle (*.vcvm) in the library
     Add { bundle: PathBuf },
-    /// Nimmt das Konto in die Gruppe „Hyper-V-Administratoren“ auf (einmalig,
-    /// mit Administrator-Abfrage), damit Hyper-V-VMs ohne Abfrage starten
+    /// Adds the account to the “Hyper-V Administrators” group (one-time,
+    /// with an elevation prompt) so Hyper-V VMs start without a prompt
     HypervSetup,
-    /// Entfernt eine VM aus der Bibliothek
+    /// Removes a VM from the library
     Remove {
         vm: String,
-        /// Dateien ebenfalls löschen
+        /// Also delete the files
         #[arg(long)]
         delete_files: bool,
     },
@@ -123,49 +123,49 @@ struct CreateArgs {
     os: OsType,
     #[arg(long)]
     cpus: Option<u32>,
-    /// Arbeitsspeicher, z.B. 2G oder 512M
+    /// Memory, e.g. 2G or 512M
     #[arg(long)]
     memory: Option<String>,
-    /// Größe einer neuen Disk, z.B. 32G (0 = keine Disk)
+    /// Size of a new disk, e.g. 32G (0 = no disk)
     #[arg(long, default_value = "16G")]
     disk_size: String,
     #[arg(long, default_value = "vhdx")]
     disk_format: DiskFormat,
-    /// Vorhandenes Disk-Image einbinden statt eine neue Disk zu erstellen
+    /// Attach an existing disk image instead of creating a new disk
     #[arg(long)]
     attach: Option<PathBuf>,
-    /// Eingebundenes Image ins Bundle kopieren (portabel)
+    /// Copy the attached image into the bundle (portable)
     #[arg(long)]
     copy: bool,
     #[arg(long)]
     iso: Option<PathBuf>,
-    /// Linux-Kernel für Direktstart (nativer Backend)
+    /// Linux kernel for direct boot (native backend)
     #[arg(long)]
     kernel: Option<PathBuf>,
     #[arg(long)]
     initrd: Option<PathBuf>,
     #[arg(long)]
     cmdline: Option<String>,
-    /// Kernel/Initrd ins Bundle kopieren
+    /// Copy kernel/initrd into the bundle
     #[arg(long)]
     copy_boot: bool,
     #[arg(long)]
     firmware: Option<Firmware>,
-    /// Nur serielle Konsole, keine Grafik
+    /// Serial console only, no graphics
     #[arg(long)]
     headless: bool,
     #[arg(long, default_value = "auto")]
     backend: BackendKind,
-    /// GPU-Beschleunigung: none oder partition (GPU-P, startet mit Hyper-V)
+    /// GPU acceleration: none or partition (GPU-P, runs on Hyper-V)
     #[arg(long)]
     gpu: Option<GpuMode>,
-    /// Kein Netzwerk (Standard: NAT mit DHCP, Gast 10.0.2.15)
+    /// No network (default: NAT with DHCP, guest 10.0.2.15)
     #[arg(long)]
     no_network: bool,
-    /// Portweiterleitung Host→Gast, z.B. 2222:22 oder udp:5353:53 (mehrfach möglich)
+    /// Port forwarding host→guest, e.g. 2222:22 or udp:5353:53 (can be repeated)
     #[arg(long)]
     forward: Vec<String>,
-    /// Zielverzeichnis (Standard: VM-Verzeichnis der Bibliothek)
+    /// Target directory (default: the library's VM directory)
     #[arg(long)]
     dir: Option<PathBuf>,
 }
@@ -178,11 +178,11 @@ fn parse_forward(s: &str) -> Result<vc_core::PortForward> {
         }
         _ => (vc_core::Protocol::Tcp, s),
     };
-    let (host, guest) = rest.split_once(':').with_context(|| format!("ungültige Weiterleitung „{s}“ (HOST:GAST)"))?;
+    let (host, guest) = rest.split_once(':').with_context(|| format!("invalid forward “{s}” (HOST:GUEST)"))?;
     Ok(vc_core::PortForward {
         protocol,
-        host_port: host.parse().with_context(|| format!("ungültiger Port „{host}“"))?,
-        guest_port: guest.parse().with_context(|| format!("ungültiger Port „{guest}“"))?,
+        host_port: host.parse().with_context(|| format!("invalid port “{host}”"))?,
+        guest_port: guest.parse().with_context(|| format!("invalid port “{guest}”"))?,
     })
 }
 
@@ -207,7 +207,7 @@ struct SetArgs {
     cmdline: Option<String>,
     #[arg(long)]
     backend: Option<BackendKind>,
-    /// GPU-Beschleunigung: none oder partition (GPU-P, Hyper-V)
+    /// GPU acceleration: none or partition (GPU-P, Hyper-V)
     #[arg(long)]
     gpu: Option<GpuMode>,
     #[arg(long)]
@@ -222,7 +222,7 @@ struct SetArgs {
 
 #[derive(Subcommand)]
 enum DiskCommand {
-    /// Erstellt eine neue Disk und hängt sie an
+    /// Creates a new disk and attaches it
     Add {
         vm: String,
         #[arg(long)]
@@ -230,19 +230,19 @@ enum DiskCommand {
         #[arg(long, default_value = "vhdx")]
         format: DiskFormat,
     },
-    /// Hängt ein vorhandenes Image an
+    /// Attaches an existing image
     Attach {
         vm: String,
         image: PathBuf,
         #[arg(long)]
         copy: bool,
-        /// Als CD/DVD-Laufwerk anhängen (Standard bei .iso)
+        /// Attach as a CD/DVD drive (default for .iso)
         #[arg(long)]
         cdrom: bool,
     },
-    /// Hängt eine Disk ab (Datei bleibt erhalten)
+    /// Detaches a disk (the file is kept)
     Detach { vm: String, index: usize },
-    /// Erstellt ein leeres Image ohne VM
+    /// Creates an empty image without a VM
     Create {
         path: PathBuf,
         #[arg(long)]
@@ -254,7 +254,7 @@ enum DiskCommand {
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {
-        eprintln!("Fehler: {e:#}");
+        eprintln!("Error: {e:#}");
         std::process::exit(1);
     }
 }
@@ -279,22 +279,22 @@ fn progress_printer(label: &str) -> impl FnMut(u64, u64) + '_ {
 
 fn ensure_stopped(vm: &VmBundle) -> Result<()> {
     if runtime::state(vm).is_active() {
-        bail!("„{}“ läuft – bitte zuerst stoppen", vm.config.name);
+        bail!("“{}” is running – stop it first", vm.config.name);
     }
     Ok(())
 }
 
 /// Copies `src` into the bundle's `dir` folder and returns the relative path.
 fn copy_into_bundle(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
-    let name = src.file_name().context("ungültiger Dateiname")?;
+    let name = src.file_name().context("invalid file name")?;
     let target_dir = bundle.root.join(dir);
     std::fs::create_dir_all(&target_dir)?;
     let target = target_dir.join(name);
     if target.exists() {
-        bail!("{} existiert bereits", target.display());
+        bail!("{} already exists", target.display());
     }
-    eprintln!("Kopiere {} …", src.display());
-    std::fs::copy(src, &target).with_context(|| format!("{} kopieren", src.display()))?;
+    eprintln!("Copying {} …", src.display());
+    std::fs::copy(src, &target).with_context(|| format!("copy {}", src.display()))?;
     Ok(bundle.relativize(&target))
 }
 
@@ -310,16 +310,16 @@ fn run(cli: Cli) -> Result<()> {
         Command::Host => {
             println!("VirtualCraft {}", vc_core::VERSION);
             println!(
-                "Bibliothek: {}{}",
+                "Library: {}{}",
                 lib.base_dir().display(),
-                if lib.is_portable() { " (portabel)" } else { "" }
+                if lib.is_portable() { " (portable)" } else { "" }
             );
-            println!("VM-Verzeichnis: {}\n", lib.vm_dir().display());
+            println!("VM directory: {}\n", lib.vm_dir().display());
             for b in backends.all() {
                 let info = b.info();
                 println!(
                     "[{}] {} {}",
-                    if info.ready { "bereit" } else { "nicht verfügbar" },
+                    if info.ready { "ready" } else { "unavailable" },
                     info.name,
                     info.version.unwrap_or_default()
                 );
@@ -346,7 +346,7 @@ fn run(cli: Cli) -> Result<()> {
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else if entries.is_empty() {
-                println!("Keine VMs. Neue VM: virtualcraft-cli create <name> …");
+                println!("No VMs. New VM: virtualcraft-cli create <name> …");
             } else {
                 println!("{:<24} {:<14} {:<9} {:>4} {:>8}  {}", "NAME", "STATUS", "OS", "CPU", "RAM", "ID");
                 for e in entries {
@@ -360,7 +360,7 @@ fn run(cli: Cli) -> Result<()> {
                             format_size(b.config.hardware.memory_mib << 20),
                             &b.config.id.to_string()[..8]
                         ),
-                        Err(err) => println!("{:<24} FEHLT          {}", e.path.display(), err),
+                        Err(err) => println!("{:<24} MISSING        {}", e.path.display(), err),
                     }
                 }
             }
@@ -429,7 +429,7 @@ fn run(cli: Cli) -> Result<()> {
                 let _ = std::fs::remove_dir_all(&bundle.root);
                 return Err(e);
             }
-            println!("VM „{}“ erstellt: {}", bundle.config.name, bundle.root.display());
+            println!("VM “{}” created: {}", bundle.config.name, bundle.root.display());
         }
 
         Command::Info { vm } => {
@@ -441,7 +441,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("Status:      {}", runtime::state(&b).label());
             if let Some(s) = runtime::summary(&b) {
                 println!("Backend:     {} ({}), PID {}", s.backend.label(), s.accelerator, s.pid);
-                println!("Konsole:     {}", s.serial);
+                println!("Console:     {}", s.serial);
                 if let Some(v) = s.vnc {
                     println!("VNC:         {v}");
                 }
@@ -449,7 +449,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("OS:          {}", c.os.label());
             println!("CPUs/RAM:    {} / {}", c.hardware.cpus, format_size(c.hardware.memory_mib << 20));
             println!("Firmware:    {}", c.hardware.firmware.label());
-            println!("Anzeige:     {}", c.display.mode.label());
+            println!("Display:     {}", c.display.mode.label());
             println!("Backend:     {}", c.backend.kind.label());
             if c.hardware.gpu != GpuMode::None {
                 println!("GPU:         {}", c.hardware.gpu.label());
@@ -466,9 +466,9 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(iso) = &c.boot.iso {
                 println!("ISO:         {}", iso.display());
             }
-            println!("Netzwerk:    {}", c.network.mode.label());
+            println!("Network:     {}", c.network.mode.label());
             for (i, d) in c.disks.iter().enumerate() {
-                let size = std::fs::metadata(b.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or("fehlt".into());
+                let size = std::fs::metadata(b.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or("missing".into());
                 let kind = if d.cdrom { "CD/DVD" } else { d.interface.id() };
                 println!("Disk {i}:      {} ({}, {kind}, {size})", d.file.display(), d.format.id());
             }
@@ -476,10 +476,10 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Problem:     {p}");
             }
             if let Err(e) = backends.select(&b) {
-                println!("Hinweis:     {e:#}");
+                println!("Note:        {e:#}");
             }
             for n in backends.notes(&b) {
-                println!("Hinweis:     {n}");
+                println!("Note:        {n}");
             }
         }
 
@@ -530,13 +530,13 @@ fn run(cli: Cli) -> Result<()> {
                 c.network.mode = n;
             }
             b.save()?;
-            println!("Gespeichert.");
+            println!("Saved.");
         }
 
         Command::Start { vm, window, console } => {
             let b = lib.find(&vm)?;
             let kind = backends.start(&b, &StartOptions { window })?;
-            println!("„{}“ gestartet ({}).", b.config.name, kind.label());
+            println!("“{}” started ({}).", b.config.name, kind.label());
             if console {
                 console::attach(&b)?;
             }
@@ -546,10 +546,10 @@ fn run(cli: Cli) -> Result<()> {
             let b = lib.find(&vm)?;
             if force {
                 runtime::power_off(&b)?;
-                println!("Ausgeschaltet.");
+                println!("Powered off.");
             } else {
                 runtime::shutdown(&b)?;
-                println!("Herunterfahren angefordert (mit --force sofort ausschalten).");
+                println!("Shutdown requested (use --force to power off immediately).");
             }
         }
         Command::Pause { vm } => runtime::pause(&lib.find(&vm)?)?,
@@ -558,7 +558,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Console { vm } => console::attach(&lib.find(&vm)?)?,
         Command::Screenshot { vm, output } => {
             runtime::screenshot(&lib.find(&vm)?, &output)?;
-            println!("Gespeichert: {}", output.display());
+            println!("Saved: {}", output.display());
         }
         Command::Log { vm, serial } => {
             let b = lib.find(&vm)?;
@@ -576,7 +576,7 @@ fn run(cli: Cli) -> Result<()> {
                 let interface = b.config.default_disk_interface();
                 b.config.disks.push(Disk { file: rel.clone(), format, interface, readonly: false, cdrom: false });
                 b.save()?;
-                println!("Disk {} ({}) hinzugefügt.", rel.display(), format_size(bytes));
+                println!("Disk {} ({}) added.", rel.display(), format_size(bytes));
             }
             DiskCommand::Attach { vm, image, copy, cdrom } => {
                 let mut b = lib.find(&vm)?;
@@ -587,23 +587,23 @@ fn run(cli: Cli) -> Result<()> {
                 let interface = b.config.default_disk_interface();
                 b.config.disks.push(Disk { file, format, interface, readonly: false, cdrom });
                 b.save()?;
-                println!("{} angehängt.", if cdrom { "CD/DVD-Image" } else { "Image" });
+                println!("{} attached.", if cdrom { "CD/DVD image" } else { "Image" });
             }
             DiskCommand::Detach { vm, index } => {
                 let mut b = lib.find(&vm)?;
                 ensure_stopped(&b)?;
                 if index >= b.config.disks.len() {
-                    bail!("Disk {index} existiert nicht");
+                    bail!("Disk {index} does not exist");
                 }
                 let d = b.config.disks.remove(index);
                 b.save()?;
-                println!("{} abgehängt (Datei bleibt erhalten).", d.file.display());
+                println!("{} detached (file kept).", d.file.display());
             }
             DiskCommand::Create { path, size, format } => {
                 let format = format.or_else(|| DiskFormat::from_path(&path)).unwrap_or(DiskFormat::Vhdx);
                 let bytes = parse_size(&size).map_err(anyhow::Error::msg)?;
                 backends.create_disk(&path, format, bytes)?;
-                println!("{} erstellt ({}, {}).", path.display(), format.id(), format_size(bytes));
+                println!("{} created ({}, {}).", path.display(), format.id(), format_size(bytes));
             }
         },
 
@@ -613,18 +613,18 @@ fn run(cli: Cli) -> Result<()> {
             let output = output.unwrap_or_else(|| {
                 PathBuf::from(format!("{}.{}", vc_core::sanitize_file_name(&b.config.name), package::PACKAGE_EXTENSION))
             });
-            let mut progress = progress_printer("Packen");
+            let mut progress = progress_printer("Packing");
             let m = package::pack(&b, &output, &PackOptions { compress }, &mut progress)?;
             eprintln!();
-            println!("Paket erstellt: {} ({} Dateien, {})", output.display(), m.files.len(), format_size(m.total_size));
+            println!("Package created: {} ({} files, {})", output.display(), m.files.len(), format_size(m.total_size));
         }
 
         Command::Inspect { package: p } => {
             let m = package::inspect(&p)?;
             println!("VM:        {} ({})", m.vm_name, m.vm_id);
-            println!("Erstellt:  {} mit {}", m.created.format("%Y-%m-%d %H:%M"), m.creator);
+            println!("Created:   {} with {}", m.created.format("%Y-%m-%d %H:%M"), m.creator);
             println!("Format:    {} v{}{}", m.format, m.format_version, if m.compressed { ", gzip" } else { "" });
-            println!("Größe:     {}", format_size(m.total_size));
+            println!("Size:      {}", format_size(m.total_size));
             for f in &m.files {
                 println!("  {:>10}  {}", format_size(f.size), f.path);
             }
@@ -632,7 +632,7 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::Import { package: p, dest, keep_id } => {
             let b = import(&mut lib, &p, dest, keep_id)?;
-            println!("Importiert: „{}“ → {}", b.config.name, b.root.display());
+            println!("Imported: “{}” → {}", b.config.name, b.root.display());
         }
 
         Command::Run { path, console } => {
@@ -640,7 +640,7 @@ fn run(cli: Cli) -> Result<()> {
                 let m = package::inspect(&path)?;
                 match lib.bundles().into_iter().find(|b| b.config.id == m.vm_id) {
                     Some(existing) => {
-                        println!("Bereits importiert: {}", existing.root.display());
+                        println!("Already imported: {}", existing.root.display());
                         existing
                     }
                     None => import(&mut lib, &path, None, true)?,
@@ -652,7 +652,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             if runtime::state(&bundle) == VmState::Stopped {
                 let kind = backends.start(&bundle, &StartOptions::default())?;
-                println!("„{}“ gestartet ({}).", bundle.config.name, kind.label());
+                println!("“{}” started ({}).", bundle.config.name, kind.label());
             }
             if console {
                 console::attach(&bundle)?;
@@ -662,18 +662,18 @@ fn run(cli: Cli) -> Result<()> {
         Command::Add { bundle } => {
             let b = VmBundle::open(&bundle)?;
             lib.add(&b.root)?;
-            println!("„{}“ hinzugefügt.", b.config.name);
+            println!("“{}” added.", b.config.name);
         }
 
         Command::HypervSetup => {
             #[cfg(windows)]
             {
                 vc_backends::grant_hyperv_access()?;
-                println!("Konto ist jetzt in der Gruppe „Hyper-V-Administratoren“.");
-                println!("Nach dem nächsten Abmelden/Anmelden starten Hyper-V-VMs ohne Administrator-Abfrage.");
+                println!("Account is now in the “Hyper-V Administrators” group.");
+                println!("After the next sign-out/sign-in, Hyper-V VMs start without an elevation prompt.");
             }
             #[cfg(not(windows))]
-            bail!("Hyper-V gibt es nur unter Windows");
+            bail!("Hyper-V is only available on Windows");
         }
 
         Command::Remove { vm, delete_files } => {
@@ -682,9 +682,9 @@ fn run(cli: Cli) -> Result<()> {
             lib.remove(&b.root)?;
             if delete_files {
                 std::fs::remove_dir_all(&b.root)?;
-                println!("„{}“ entfernt und Dateien gelöscht.", b.config.name);
+                println!("“{}” removed and files deleted.", b.config.name);
             } else {
-                println!("„{}“ aus der Bibliothek entfernt (Dateien bleiben: {}).", b.config.name, b.root.display());
+                println!("“{}” removed from the library (files kept: {}).", b.config.name, b.root.display());
             }
         }
     }
@@ -695,7 +695,7 @@ fn import(lib: &mut Library, pkg: &Path, dest: Option<PathBuf>, keep_id: bool) -
     let m = package::inspect(pkg)?;
     let new_identity = !keep_id || lib.contains_id(m.vm_id);
     let dest = dest.unwrap_or_else(|| lib.vm_dir());
-    let mut progress = progress_printer("Entpacken");
+    let mut progress = progress_printer("Unpacking");
     let result = package::unpack(pkg, &dest, new_identity, &mut progress)?;
     eprintln!();
     lib.add(&result.bundle.root)?;

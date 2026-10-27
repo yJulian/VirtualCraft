@@ -115,12 +115,12 @@ impl VhdxDisk {
             .read(true)
             .write(!read_only)
             .open(path)
-            .with_context(|| format!("{} öffnen", path.display()))?;
+            .with_context(|| format!("open {}", path.display()))?;
 
         let mut sig = [0u8; 8];
         read_exact_at(&mut file, 0, &mut sig)?;
         if &sig != FILE_SIGNATURE {
-            bail!("{} ist keine VHDX-Datei", path.display());
+            bail!("{} is not a VHDX file", path.display());
         }
 
         // Headers: pick the valid one with the highest sequence number.
@@ -139,15 +139,15 @@ impl VhdxDisk {
             }
         }
         let Some((_, header_slot, header)) = best else {
-            bail!("VHDX-Header beschädigt");
+            bail!("VHDX header corrupted");
         };
         if le16(&header, 66) != 1 {
-            bail!("nicht unterstützte VHDX-Version {}", le16(&header, 66));
+            bail!("unsupported VHDX version {}", le16(&header, 66));
         }
         if header[48..64].iter().any(|&b| b != 0) {
             bail!(
-                "VHDX enthält ein nicht abgeschlossenes Log (unsauber getrennt). \
-                 Bitte einmal in Hyper-V/Windows einbinden und wieder trennen."
+                "VHDX contains an unfinished log (not detached cleanly). \
+                 Please attach it once in Hyper-V/Windows and detach it again."
             );
         }
 
@@ -161,7 +161,7 @@ impl VhdxDisk {
                 break;
             }
         }
-        let Some(regions) = regions else { bail!("VHDX-Regionstabelle beschädigt") };
+        let Some(regions) = regions else { bail!("VHDX region table corrupted") };
         let (bat_guid, md_guid) = (guid(BAT_GUID), guid(METADATA_GUID));
         let mut bat_region = None;
         let mut md_region = None;
@@ -173,18 +173,18 @@ impl VhdxDisk {
             } else if e[0..16] == md_guid {
                 md_region = Some(region);
             } else if le32(e, 28) & 1 != 0 {
-                bail!("VHDX enthält eine unbekannte erforderliche Region");
+                bail!("VHDX contains an unknown required region");
             }
         }
         let (Some((bat_offset, bat_len)), Some((md_offset, md_len))) = (bat_region, md_region) else {
-            bail!("VHDX ohne BAT- oder Metadatenregion");
+            bail!("VHDX without BAT or metadata region");
         };
 
         // Metadata
         let mut md = vec![0u8; md_len as usize];
         read_exact_at(&mut file, md_offset, &mut md)?;
         if &md[0..8] != b"metadata" {
-            bail!("VHDX-Metadaten beschädigt");
+            bail!("VHDX metadata corrupted");
         }
         let item = |id: &str| -> Option<&[u8]> {
             let g = guid(id);
@@ -201,13 +201,13 @@ impl VhdxDisk {
         let block_size = le32(params, 0) as u64;
         let has_parent = le32(params, 4) & 0x2 != 0;
         if has_parent || item(PARENT_LOCATOR_GUID).is_some() {
-            bail!("Differenzierende VHDX-Disks werden (noch) nicht unterstützt");
+            bail!("Differencing VHDX disks are not (yet) supported");
         }
-        let virtual_size = le64(item(VIRTUAL_DISK_SIZE_GUID).context("VHDX: Größe fehlt")?, 0);
+        let virtual_size = le64(item(VIRTUAL_DISK_SIZE_GUID).context("VHDX: size missing")?, 0);
         let logical_sector_size =
-            le32(item(LOGICAL_SECTOR_GUID).context("VHDX: Sektorgröße fehlt")?, 0);
+            le32(item(LOGICAL_SECTOR_GUID).context("VHDX: sector size missing")?, 0);
         if !(MB..=256 * MB).contains(&block_size) || !block_size.is_power_of_two() {
-            bail!("ungültige VHDX-Blockgröße {block_size}");
+            bail!("invalid VHDX block size {block_size}");
         }
         let chunk_ratio = ((1u64 << 23) * logical_sector_size as u64) / block_size;
         let data_blocks = virtual_size.div_ceil(block_size);
@@ -217,7 +217,7 @@ impl VhdxDisk {
             data_blocks + (data_blocks - 1) / chunk_ratio
         };
         if total_entries * 8 > bat_len {
-            bail!("VHDX-BAT zu klein");
+            bail!("VHDX BAT too small");
         }
 
         let mut raw_bat = vec![0u8; (total_entries * 8) as usize];
@@ -300,7 +300,7 @@ impl VhdxDisk {
 
     fn check_range(&self, offset: u64, len: usize) -> Result<()> {
         if offset.checked_add(len as u64).map_or(true, |end| end > self.virtual_size) {
-            bail!("Zugriff außerhalb der Disk ({offset:#x}+{len})");
+            bail!("access outside the disk ({offset:#x}+{len})");
         }
         Ok(())
     }
@@ -332,7 +332,7 @@ impl DiskImage for VhdxDisk {
 
     fn write_at(&mut self, mut offset: u64, mut data: &[u8]) -> Result<()> {
         if self.read_only {
-            bail!("Disk ist schreibgeschützt");
+            bail!("disk is read-only");
         }
         self.check_range(offset, data.len())?;
         self.refresh_headers()?;
@@ -380,7 +380,7 @@ pub fn create_dynamic(path: &Path, size: u64, block_size: u32) -> Result<()> {
     const PHYSICAL_SECTOR: u32 = 4096;
 
     if size == 0 {
-        bail!("Disk-Größe muss größer als 0 sein");
+        bail!("disk size must be greater than 0");
     }
     let size = align_up(size, MB);
     let block_size = block_size as u64;

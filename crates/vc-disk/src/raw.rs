@@ -18,7 +18,7 @@ impl RawDisk {
             .read(true)
             .write(!read_only)
             .open(path)
-            .with_context(|| format!("{} öffnen", path.display()))?;
+            .with_context(|| format!("open {}", path.display()))?;
         let size = file.metadata()?.len();
         Ok(RawDisk { file, size, read_only })
     }

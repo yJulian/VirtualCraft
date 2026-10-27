@@ -53,7 +53,7 @@ pub fn attach(vm: &VmBundle) -> Result<()> {
     let mut reader = stream.try_clone()?;
     let mut writer = stream;
     eprintln!(
-        "Verbunden mit „{}“. Beenden mit Strg+] oder F12.\r",
+        "Connected to “{}”. Exit with Ctrl+] or F12.\r",
         vm.config.name
     );
 

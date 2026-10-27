@@ -67,7 +67,7 @@ impl Library {
             return Self::open_at(dir, true);
         }
         let base = directories::BaseDirs::new()
-            .context("Benutzerverzeichnis nicht gefunden")?
+            .context("user directory not found")?
             .config_dir()
             .join("VirtualCraft");
         Self::open_at(base, false)
@@ -80,7 +80,7 @@ impl Library {
         let path = base_dir.join(LIBRARY_FILE);
         let config = if path.exists() {
             let text = fs::read_to_string(&path)?;
-            toml::from_str(&text).with_context(|| format!("{} ungültig", path.display()))?
+            toml::from_str(&text).with_context(|| format!("{} is invalid", path.display()))?
         } else {
             AppConfig::default()
         };
@@ -195,7 +195,7 @@ impl Library {
         match by_name.as_slice() {
             [one] => return Ok((*one).clone()),
             [] => {}
-            _ => bail!("Mehrere VMs heißen „{query}“ – bitte die ID (oder einen Präfix davon) angeben"),
+            _ => bail!("Multiple VMs are named “{query}” – please specify the ID (or a prefix of it)"),
         }
         let by_id: Vec<_> = bundles
             .iter()
@@ -203,8 +203,8 @@ impl Library {
             .collect();
         match by_id.as_slice() {
             [one] => Ok((*one).clone()),
-            [] => bail!("Keine VM „{query}“ gefunden"),
-            _ => bail!("„{query}“ ist nicht eindeutig"),
+            [] => bail!("No VM “{query}” found"),
+            _ => bail!("“{query}” is ambiguous"),
         }
     }
 

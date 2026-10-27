@@ -156,7 +156,7 @@ impl PciConfig {
     /// filled in. `writable` lists byte offsets within the capability.
     pub fn add_capability(&mut self, bytes: &[u8], writable: &[usize]) -> usize {
         let off = self.next_cap;
-        assert!(off + bytes.len() <= 256, "PCI-Capabilities passen nicht in den Konfigurationsraum");
+        assert!(off + bytes.len() <= 256, "PCI capabilities do not fit into the configuration space");
         self.data[off..off + bytes.len()].copy_from_slice(bytes);
         self.data[off + 1] = 0;
         for &w in writable {

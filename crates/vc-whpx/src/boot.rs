@@ -92,15 +92,15 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
 pub fn load_linux(mem: &GuestMemory, layout: &MemoryLayout, image: &BootImage) -> Result<BootState> {
     let k = image.kernel;
     if k.len() < 0x1000 || &k[0x202..0x206] != b"HdrS" {
-        bail!("Kernel ist kein gültiges bzImage (Header 'HdrS' fehlt)");
+        bail!("Kernel is not a valid bzImage (header 'HdrS' missing)");
     }
     let version = u16_at(k, 0x206);
     if version < 0x020C {
-        bail!("Boot-Protokoll {version:#x} zu alt (mindestens 2.12 nötig)");
+        bail!("Boot protocol {version:#x} too old (2.12 or newer required)");
     }
     let xloadflags = u16_at(k, 0x236);
     if xloadflags & 0x1 == 0 {
-        bail!("Kernel unterstützt keinen 64-Bit-Einstieg (XLF_KERNEL_64)");
+        bail!("Kernel does not support a 64-bit entry point (XLF_KERNEL_64)");
     }
     let setup_sects = match k[0x1F1] {
         0 => 4,
@@ -112,7 +112,7 @@ pub fn load_linux(mem: &GuestMemory, layout: &MemoryLayout, image: &BootImage) -
     let init_size = u32_at(k, 0x260) as u64;
     let load_addr = if pref_address >= 0x10_0000 { pref_address } else { 0x100_0000 };
     if load_addr + init_size.max(payload.len() as u64) > layout.low_end {
-        bail!("Zu wenig Arbeitsspeicher für den Kernel");
+        bail!("Not enough memory for the kernel");
     }
     mem.write(load_addr, payload).context("Kernel laden")?;
 
@@ -128,7 +128,7 @@ pub fn load_linux(mem: &GuestMemory, layout: &MemoryLayout, image: &BootImage) -
     // Command line
     let cmdline = image.cmdline.as_bytes();
     if cmdline.len() >= CMDLINE_MAX {
-        bail!("Kernel-Kommandozeile zu lang");
+        bail!("Kernel command line too long");
     }
     let mut cl = cmdline.to_vec();
     cl.push(0);
@@ -140,7 +140,7 @@ pub fn load_linux(mem: &GuestMemory, layout: &MemoryLayout, image: &BootImage) -
         let max = (u32_at(k, 0x22C) as u64).min(layout.low_end - 1);
         let addr = (max + 1 - initrd.len() as u64) & !0xFFF;
         if addr < load_addr + init_size {
-            bail!("Zu wenig Arbeitsspeicher für die Initrd");
+            bail!("Not enough memory for the initrd");
         }
         mem.write(addr, initrd).context("Initrd laden")?;
         bp[0x218..0x21C].copy_from_slice(&(addr as u32).to_le_bytes());

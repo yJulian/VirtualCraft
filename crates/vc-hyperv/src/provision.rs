@@ -104,7 +104,7 @@ pub fn provision(vm: &VmBundle, log: &mut dyn FnMut(&str)) -> Result<Provisioned
         ("VC_VM_DIR", std::path::absolute(vm.runtime_dir().join("hyperv"))?.display().to_string()),
     ];
     let out = run_powershell(SCRIPT, &vm.runtime_dir(), &env, log)?;
-    let line = out.lines().rev().find(|l| l.trim_start().starts_with('{')).context("keine Antwort vom Hyper-V-Skript")?;
+    let line = out.lines().rev().find(|l| l.trim_start().starts_with('{')).context("no response from the Hyper-V script")?;
     let v: serde_json::Value = serde_json::from_str(line.trim())?;
     Ok(Provisioned {
         vm_id: v["id"].as_str().context("VM-Id fehlt")?.to_string(),

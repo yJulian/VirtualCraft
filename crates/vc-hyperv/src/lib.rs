@@ -26,7 +26,7 @@ pub fn grant_hyperv_access() -> anyhow::Result<()> {
     let pid = vc_core::process::spawn_elevated(std::path::Path::new("powershell.exe"), &args, &std::env::temp_dir())
         .map_err(|e| {
             if e.raw_os_error() == Some(1223) {
-                anyhow::anyhow!("abgebrochen: Administratorrechte wurden nicht erteilt")
+                anyhow::anyhow!("aborted: administrator rights were not granted")
             } else {
                 anyhow::Error::new(e)
             }

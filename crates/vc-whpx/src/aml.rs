@@ -20,7 +20,7 @@ fn pkg_length(content_len: usize) -> Vec<u8> {
             return v;
         }
     }
-    panic!("AML-Objekt zu groß");
+    panic!("AML object too large");
 }
 
 fn with_pkg(op: &[u8], body: &[u8]) -> Vec<u8> {

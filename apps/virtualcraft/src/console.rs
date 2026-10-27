@@ -226,9 +226,9 @@ impl ConsoleView {
                 self.cached.clear();
             }
             if self.capture {
-                ui.label(RichText::new("⌨ Direkteingabe aktiv – Esc zweimal oder außerhalb klicken zum Beenden").color(Color32::from_rgb(230, 160, 40)));
+                ui.label(RichText::new("⌨ Direct input active – press Esc twice or click outside to exit").color(Color32::from_rgb(230, 160, 40)));
             } else {
-                ui.label(RichText::new("In das Terminal klicken für Direkteingabe").weak());
+                ui.label(RichText::new("Click the terminal for direct input").weak());
             }
         });
 
@@ -277,7 +277,7 @@ impl ConsoleView {
             let edit = ui.add_enabled(
                 connected,
                 egui::TextEdit::singleline(&mut self.line)
-                    .hint_text("Befehl eingeben und Enter drücken …")
+                    .hint_text("Type a command and press Enter …")
                     .font(egui::TextStyle::Monospace)
                     .desired_width(ui.available_width() - 80.0),
             );

@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
             other => anyhow::bail!("unerwarteter Exit {other:#x}"),
         }
     }
-    print!("Gast-Ausgabe: {out}");
+    print!("Guest output: {out}");
     assert_eq!(out, "Hi WHPX\n");
     Ok(())
 }

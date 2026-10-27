@@ -83,7 +83,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             Ok(DiskSpec {
                 path: bundle.resolve(&d.file),
                 format: native_disk_format(d.format)
-                    .with_context(|| format!("Disk-Format {} wird nativ nicht unterstützt", d.format.id()))?,
+                    .with_context(|| format!("disk format {} is not supported natively", d.format.id()))?,
                 read_only: d.readonly,
                 bus: match d.interface {
                     DiskInterface::Virtio if !d.cdrom => DiskBus::Virtio,
@@ -153,7 +153,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
 pub fn run(args: VmmArgs) -> Result<()> {
     let bundle = VmBundle::open(&args.bundle)?;
     eprintln!(
-        "VirtualCraft VMM {} – VM „{}“ ({} vCPU, {} MiB)",
+        "VirtualCraft VMM {} – VM “{}” ({} vCPU, {} MiB)",
         vc_core::VERSION,
         bundle.config.name,
         bundle.config.hardware.cpus,
@@ -195,17 +195,17 @@ pub fn run(args: VmmArgs) -> Result<()> {
         vm.start()?;
         let reason = vm.wait();
         *current.lock().unwrap() = None;
-        eprintln!("VM beendet: {reason:?}");
+        eprintln!("VM stopped: {reason:?}");
         match reason {
             StopReason::Reboot if !quit.load(Ordering::SeqCst) => {
                 reboots.retain(|t| t.elapsed() < Duration::from_secs(30));
                 reboots.push(Instant::now());
                 if reboots.len() > 5 {
-                    bail!("Gast startet ständig neu (Kernel-Panik?) – abgebrochen");
+                    bail!("Guest keeps rebooting (kernel panic?) – aborted");
                 }
                 let _ = log.lock().unwrap().write_all(b"\r\n[VirtualCraft: Neustart]\r\n");
             }
-            StopReason::Crash(e) => bail!("VM abgestürzt: {e}"),
+            StopReason::Crash(e) => bail!("VM crashed: {e}"),
             _ => break,
         }
     }
@@ -327,7 +327,7 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
                 .context("filename fehlt")?;
             let (w, h, rgba) = vm
                 .framebuffer_rgba()
-                .context("Keine Anzeige – die VM läuft im Konsolenmodus")?;
+                .context("No display – the VM runs in console mode")?;
             let data = if args.get("format").and_then(Value::as_str) == Some("png") {
                 png::encode_rgb(w, h, &rgba)
             } else {
@@ -431,6 +431,6 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
                 "usb_tablet": vm.tablet_active(),
             }))
         }
-        other => bail!("Befehl {other} wird nicht unterstützt"),
+        other => bail!("command {other} is not supported"),
     }
 }

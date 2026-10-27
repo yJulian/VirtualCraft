@@ -59,7 +59,7 @@ macro_rules! labeled_enum {
                     .copied()
                     .find(|v| v.id() == s)
                     .ok_or_else(|| format!(
-                        "ungültiger Wert '{s}', erlaubt: {}",
+                        "invalid value '{s}', allowed: {}",
                         $name::ALL.iter().map(|v| v.id()).collect::<Vec<_>>().join(", ")
                     ))
             }
@@ -73,7 +73,7 @@ labeled_enum! {
         Linux => ("linux", "Linux"),
         Windows => ("windows", "Windows"),
         Bsd => ("bsd", "BSD"),
-        Other => ("other", "Andere"),
+        Other => ("other", "Other"),
     }
     default = Linux
 }
@@ -89,8 +89,8 @@ labeled_enum! {
 labeled_enum! {
     /// Whether the VM has a graphical display or only a serial console.
     pub enum DisplayMode {
-        Graphical => ("graphical", "Grafisch"),
-        Headless => ("headless", "Nur Konsole (CLI)"),
+        Graphical => ("graphical", "Graphical"),
+        Headless => ("headless", "Console only (CLI)"),
     }
     default = Graphical
 }
@@ -143,8 +143,8 @@ impl DiskFormat {
 
 labeled_enum! {
     pub enum DiskInterface {
-        Virtio => ("virtio", "VirtIO (schnell, Treiber nötig)"),
-        Sata => ("sata", "SATA/AHCI (kompatibel)"),
+        Virtio => ("virtio", "VirtIO (fast, needs drivers)"),
+        Sata => ("sata", "SATA/AHCI (compatible)"),
         Nvme => ("nvme", "NVMe"),
     }
     default = Virtio
@@ -152,8 +152,8 @@ labeled_enum! {
 
 labeled_enum! {
     pub enum BootOrder {
-        DiskFirst => ("disk-first", "Festplatte zuerst"),
-        CdromFirst => ("cdrom-first", "CD/DVD zuerst"),
+        DiskFirst => ("disk-first", "Disk first"),
+        CdromFirst => ("cdrom-first", "CD/DVD first"),
     }
     default = DiskFirst
 }
@@ -161,7 +161,7 @@ labeled_enum! {
 labeled_enum! {
     pub enum NetworkMode {
         User => ("user", "NAT (User-Mode)"),
-        None => ("none", "Kein Netzwerk"),
+        None => ("none", "No network"),
     }
     default = User
 }
@@ -187,10 +187,10 @@ labeled_enum! {
 labeled_enum! {
     /// Which hypervisor backend runs the VM.
     pub enum BackendKind {
-        Auto => ("auto", "Automatisch"),
-        Native => ("native", "Nativ (WHPX, ohne QEMU)"),
+        Auto => ("auto", "Automatic"),
+        Native => ("native", "Native (WHPX, without QEMU)"),
         Qemu => ("qemu", "QEMU"),
-        HyperV => ("hyperv", "Hyper-V (mit GPU-Partitionierung)"),
+        HyperV => ("hyperv", "Hyper-V (with GPU partitioning)"),
     }
     default = Auto
 }
@@ -198,8 +198,8 @@ labeled_enum! {
 labeled_enum! {
     /// Graphics acceleration for the guest.
     pub enum GpuMode {
-        None => ("none", "Keine (emulierte Grafik)"),
-        Partition => ("partition", "GPU-Partition (GPU-P, nur Hyper-V)"),
+        None => ("none", "None (emulated graphics)"),
+        Partition => ("partition", "GPU partition (GPU-P, Hyper-V only)"),
     }
     default = None
 }
@@ -207,11 +207,11 @@ labeled_enum! {
 labeled_enum! {
     /// Hardware acceleration used by the QEMU backend.
     pub enum Accelerator {
-        Auto => ("auto", "Automatisch"),
+        Auto => ("auto", "Automatic"),
         Whpx => ("whpx", "Windows Hypervisor Platform (WHPX)"),
         Kvm => ("kvm", "Linux KVM"),
         Hvf => ("hvf", "macOS Hypervisor.framework"),
-        Tcg => ("tcg", "Emulation (TCG, langsam)"),
+        Tcg => ("tcg", "Emulation (TCG, slow)"),
     }
     default = Auto
 }

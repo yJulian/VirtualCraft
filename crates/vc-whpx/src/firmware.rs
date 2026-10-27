@@ -117,7 +117,7 @@ pub fn system_firmware() -> Option<UefiFirmware> {
 }
 
 pub fn missing_hint() -> String {
-    "UEFI-Firmware (OVMF_CODE.fd + OVMF_VARS.fd) nicht gefunden – bitte in den Ordner \
-     „firmware“ neben VirtualCraft legen (z.B. aus dem EDK2/OVMF-Projekt)"
+    "UEFI firmware (OVMF_CODE.fd + OVMF_VARS.fd) not found – please put it into the \
+     “firmware” folder next to VirtualCraft (e.g. from the EDK2/OVMF project)"
         .into()
 }

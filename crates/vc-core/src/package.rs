@@ -255,7 +255,7 @@ fn write_entries<W: Write>(
 }
 
 fn open_archive(package: &Path) -> Result<tar::Archive<Box<dyn Read>>> {
-    let mut file = File::open(package).with_context(|| format!("{} öffnen", package.display()))?;
+    let mut file = File::open(package).with_context(|| format!("open {}", package.display()))?;
     let mut magic = [0u8; 2];
     let gz = file.read_exact(&mut magic).is_ok() && magic == [0x1F, 0x8B];
     drop(file);
@@ -270,16 +270,16 @@ fn open_archive(package: &Path) -> Result<tar::Archive<Box<dyn Read>>> {
 
 fn read_manifest(entry: &mut tar::Entry<Box<dyn Read>>) -> Result<PackageManifest> {
     if entry.path_bytes().as_ref() != MANIFEST_NAME.as_bytes() {
-        bail!("keine VirtualCraft-Paketdatei (Manifest fehlt)");
+        bail!("not a VirtualCraft package file (manifest missing)");
     }
     let mut text = String::new();
     entry.take(1 << 20).read_to_string(&mut text)?;
-    let m: PackageManifest = toml::from_str(&text).context("Paket-Manifest ungültig")?;
+    let m: PackageManifest = toml::from_str(&text).context("package manifest is invalid")?;
     if m.format != PACKAGE_FORMAT {
-        bail!("unbekanntes Paketformat „{}“", m.format);
+        bail!("unknown package format “{}”", m.format);
     }
     if m.format_version > PACKAGE_FORMAT_VERSION {
-        bail!("Paket benötigt eine neuere VirtualCraft-Version (Format {})", m.format_version);
+        bail!("package requires a newer VirtualCraft version (format {})", m.format_version);
     }
     Ok(m)
 }
@@ -288,7 +288,7 @@ fn read_manifest(entry: &mut tar::Entry<Box<dyn Read>>) -> Result<PackageManifes
 pub fn inspect(package: &Path) -> Result<PackageManifest> {
     let mut archive = open_archive(package)?;
     let mut entries = archive.entries()?;
-    let mut first = entries.next().context("Paket ist leer")??;
+    let mut first = entries.next().context("package is empty")??;
     read_manifest(&mut first)
 }
 
@@ -302,7 +302,7 @@ pub struct UnpackResult {
 pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: Progress) -> Result<UnpackResult> {
     let mut archive = open_archive(package)?;
     let mut entries = archive.entries()?;
-    let mut first = entries.next().context("Paket ist leer")??;
+    let mut first = entries.next().context("package is empty")??;
     let manifest = read_manifest(&mut first)?;
     drop(first);
 
@@ -338,12 +338,12 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
                 continue;
             }
             if !kind.is_file() {
-                bail!("Paket enthält einen nicht unterstützten Eintrag: {name}");
+                bail!("package contains an unsupported entry: {name}");
             }
             let rel = name
                 .strip_prefix(&prefix)
-                .with_context(|| format!("unerwarteter Pfad im Paket: {name}"))?;
-            let rel_path = safe_relative_path(rel).with_context(|| format!("unsicherer Pfad im Paket: {name}"))?;
+                .with_context(|| format!("unexpected path in package: {name}"))?;
+            let rel_path = safe_relative_path(rel).with_context(|| format!("unsafe path in package: {name}"))?;
             let out_path = staging.join(&rel_path);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -364,16 +364,16 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
             actual.insert(to_portable_string(&rel_path), format!("{:x}", hasher.finalize()));
         }
 
-        let expected = expected.context("Paket unvollständig (Prüfsummen fehlen)")?;
+        let expected = expected.context("package incomplete (checksums missing)")?;
         for (path, hash) in &expected {
             match actual.get(path) {
                 Some(h) if h == hash => {}
-                Some(_) => bail!("Prüfsumme falsch: {path} (Paket beschädigt)"),
-                None => bail!("Datei fehlt im Paket: {path}"),
+                Some(_) => bail!("wrong checksum: {path} (package corrupted)"),
+                None => bail!("file missing from package: {path}"),
             }
         }
         if let Some(extra) = actual.keys().find(|k| !expected.contains_key(*k)) {
-            bail!("Datei ohne Prüfsumme im Paket: {extra}");
+            bail!("file without checksum in package: {extra}");
         }
         Ok(())
     })();

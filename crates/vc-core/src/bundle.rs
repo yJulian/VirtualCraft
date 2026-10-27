@@ -54,10 +54,10 @@ impl VmBundle {
         let text = fs::read_to_string(&cfg_path)
             .with_context(|| format!("{} lesen", cfg_path.display()))?;
         let config: VmConfig =
-            toml::from_str(&text).with_context(|| format!("{} ungültig", cfg_path.display()))?;
+            toml::from_str(&text).with_context(|| format!("{} is invalid", cfg_path.display()))?;
         if config.format_version > CONFIG_FORMAT_VERSION {
             bail!(
-                "{} benötigt eine neuere VirtualCraft-Version (Format {})",
+                "{} requires a newer VirtualCraft version (format {})",
                 cfg_path.display(),
                 config.format_version
             );
@@ -157,10 +157,10 @@ impl VmBundle {
             }
         }
         if self.config.disks.is_empty() && boot.iso.is_none() && boot.kernel.is_none() {
-            problems.push("Weder Disk, ISO-Image noch Kernel konfiguriert".into());
+            problems.push("Neither a disk, an ISO image nor a kernel is configured".into());
         }
         if self.config.hardware.cpus == 0 {
-            problems.push("Mindestens eine CPU erforderlich".into());
+            problems.push("At least one CPU is required".into());
         }
         if self.config.hardware.memory_mib < 16 {
             problems.push("Zu wenig Arbeitsspeicher".into());

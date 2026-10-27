@@ -50,7 +50,7 @@ impl Backend for NativeBackend {
         let probe = crate::probe();
         let mut detail = probe.detail.clone();
         if self.vmm.is_none() {
-            detail = format!("{VMM_BINARY} nicht gefunden (neben der Anwendung erwartet)");
+            detail = format!("{VMM_BINARY} not found (expected next to the application)");
         }
         BackendInfo {
             kind: BackendKind::Native,
@@ -94,8 +94,8 @@ impl Backend for NativeBackend {
             // Firmware boot: native only with UEFI (OVMF).
             if cfg.hardware.firmware != Firmware::Uefi {
                 problems.push(
-                    "Nativ wird nur UEFI-Boot unterstützt – Firmware auf UEFI stellen \
-                     (oder einen Linux-Kernel für den Direktstart angeben)"
+                    "Only UEFI boot is supported natively – set the firmware to UEFI \
+                     (or specify a Linux kernel for direct boot)"
                         .into(),
                 );
             } else if crate::firmware::locate().is_none() {
@@ -105,13 +105,13 @@ impl Backend for NativeBackend {
         for d in &cfg.disks {
             if crate::native_disk_format(d.format).is_none() {
                 problems.push(format!(
-                    "Disk-Format {} wird nativ nicht unterstützt (VHDX oder RAW verwenden)",
+                    "Disk format {} is not supported natively (use VHDX or RAW)",
                     d.format.id()
                 ));
             }
         }
         if cfg.disks.len() + cfg.boot.iso.is_some() as usize > 16 {
-            problems.push("Nativ werden höchstens 16 Disks unterstützt".into());
+            problems.push("At most 16 disks are supported natively".into());
         }
         problems
     }
@@ -121,7 +121,7 @@ impl Backend for NativeBackend {
         if !problems.is_empty() {
             anyhow::bail!("{}", problems.join("\n"));
         }
-        let program = self.vmm.clone().context("virtualcraft-vmm nicht gefunden")?;
+        let program = self.vmm.clone().context("virtualcraft-vmm not found")?;
         let ports = Ports::allocate(false)?;
         let args = vec![
             "--bundle".into(),
@@ -153,25 +153,25 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
     let mut notes = Vec::new();
     let cfg = &vm.config;
     if cfg.network.mode == NetworkMode::User && cfg.network.forwards.iter().any(|f| f.protocol == Protocol::Udp) {
-        notes.push("UDP-Portweiterleitungen werden nativ noch nicht unterstützt (nur TCP)".into());
+        notes.push("UDP port forwards are not supported natively yet (TCP only)".into());
     }
     if cfg.boot.iso.is_some() && cfg.boot.kernel.is_some() {
-        notes.push("ISO-Image wird beim nativen Kernel-Start ignoriert".into());
+        notes.push("The ISO image is ignored for native kernel boot".into());
     }
     if cfg.boot.kernel.is_none()
         && cfg.os == vc_core::OsType::Windows
         && cfg.disks.iter().any(|d| d.interface == vc_core::DiskInterface::Virtio)
     {
-        notes.push("VirtIO-Disks brauchen unter Windows extra Treiber – für Windows SATA verwenden".into());
+        notes.push("VirtIO disks need extra drivers on Windows – use SATA for Windows".into());
     }
     if cfg.disks.iter().any(|d| d.interface == vc_core::DiskInterface::Nvme) {
-        notes.push("NVMe wird nativ noch nicht emuliert – die Disk erscheint als SATA-Laufwerk".into());
+        notes.push("NVMe is not emulated natively yet – the disk appears as a SATA drive".into());
     }
     if cfg.network.mode == NetworkMode::User
         && matches!(cfg.network.model, vc_core::NicModel::E1000e | vc_core::NicModel::Rtl8139)
     {
         notes.push(format!(
-            "Netzwerkkarte {} wird nativ als Intel E1000 (82540EM) emuliert",
+            "Network card {} is emulated natively as an Intel E1000 (82540EM)",
             cfg.network.model.label()
         ));
     }

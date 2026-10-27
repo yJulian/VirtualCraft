@@ -53,7 +53,7 @@ impl Backends {
         if let Some(b) = self.get(kind) {
             let mut problems = b.check(vm);
             if vm.config.hardware.gpu == GpuMode::Partition && kind != BackendKind::HyperV {
-                problems.push("GPU-Partitionierung gibt es nur mit dem Hyper-V-Backend".into());
+                problems.push("GPU partitioning is only available with the Hyper-V backend".into());
             }
             if !problems.is_empty() {
                 bail!("{}", problems.join("\n"));
@@ -69,7 +69,7 @@ impl Backends {
             }
             reasons.push(format!("{}: {}", b.info().name, problems.join("; ")));
         }
-        bail!("Kein Backend kann diese VM starten:\n{}", reasons.join("\n"))
+        bail!("No backend can start this VM:\n{}", reasons.join("\n"))
     }
 
     pub fn start(&self, vm: &VmBundle, opts: &StartOptions) -> Result<BackendKind> {

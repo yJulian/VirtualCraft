@@ -35,14 +35,14 @@ pub mod button {
 /// member of "Hyper-V Administrators"); `Err` describes why not.
 pub fn check_access() -> Result<()> {
     let con = WMIConnection::with_namespace_path(NAMESPACE)
-        .map_err(|e| anyhow::anyhow!("Hyper-V-WMI nicht erreichbar: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Hyper-V WMI unreachable: {e}"))?;
     let mut it = con
         .exec_query("SELECT Name FROM Msvm_VirtualSystemManagementService")
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     match it.next() {
         Some(Ok(_)) => Ok(()),
         Some(Err(e)) => bail!("{e}"),
-        None => bail!("Hyper-V-Verwaltungsdienst nicht gefunden"),
+        None => bail!("Hyper-V management service not found"),
     }
 }
 
@@ -135,7 +135,7 @@ impl HyperV {
         self.con
             .exec_query(wql)?
             .next()
-            .with_context(|| format!("nicht gefunden: {wql}"))?
+            .with_context(|| format!("not found: {wql}"))?
             .map_err(Into::into)
     }
 
@@ -183,7 +183,7 @@ impl HyperV {
     pub fn shutdown(&self) -> Result<()> {
         let comp = self
             .query_one(&format!("SELECT * FROM Msvm_ShutdownComponent WHERE SystemName='{}'", wql_str(&self.id)))
-            .context("Herunterfahren-Dienst im Gast nicht verfügbar (Integrationsdienste?)")?;
+            .context("Shutdown service in the guest unavailable (integration services?)")?;
         self.call(
             &comp.path()?,
             "Msvm_ShutdownComponent",
@@ -229,8 +229,8 @@ impl HyperV {
                     ("HeightPixels", Variant::I4(height as i32)),
                 ],
             )?
-            .context("kein Bild")?;
-        let Variant::Array(data) = out.get_property("ImageData")? else { bail!("kein Bild") };
+            .context("no image")?;
+        let Variant::Array(data) = out.get_property("ImageData")? else { bail!("no image") };
         let bytes: Vec<u8> = data.iter().map(|v| as_i64(v).unwrap_or(0) as u8).collect();
         Ok(rgb565_to_rgba(&bytes, (width * height) as usize))
     }

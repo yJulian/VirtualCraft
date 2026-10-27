@@ -79,20 +79,20 @@ impl SettingsEditor {
         let mut action = None;
         let editable = !running;
         if running {
-            ui.label(RichText::new("Die VM läuft – Einstellungen können nur im ausgeschalteten Zustand geändert werden.").weak());
+            ui.label(RichText::new("The VM is running – settings can only be changed while it is powered off.").weak());
         }
         let c = &mut self.cfg;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_enabled_ui(editable, |ui| {
-                ui.heading("Allgemein");
+                ui.heading("General");
                 egui::Grid::new("set-general").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                     ui.label("Name");
                     ui.text_edit_singleline(&mut c.name);
                     ui.end_row();
-                    ui.label("Beschreibung");
+                    ui.label("Description");
                     ui.text_edit_multiline(&mut c.description);
                     ui.end_row();
-                    ui.label("Gastsystem");
+                    ui.label("Guest OS");
                     combo!(ui, "set-os", c.os, vc_core::OsType);
                     ui.end_row();
                     ui.label("Backend");
@@ -106,27 +106,27 @@ impl SettingsEditor {
                     ui.label("CPUs");
                     ui.add(egui::Slider::new(&mut c.hardware.cpus, 1..=64));
                     ui.end_row();
-                    ui.label("Arbeitsspeicher");
+                    ui.label("Memory");
                     ui.add(egui::DragValue::new(&mut c.hardware.memory_mib).range(64..=1_048_576).speed(64).suffix(" MiB"));
                     ui.end_row();
                     ui.label("Firmware");
                     combo!(ui, "set-fw", c.hardware.firmware, Firmware);
                     ui.end_row();
-                    ui.label("GPU-Beschleunigung");
+                    ui.label("GPU acceleration");
                     ui.horizontal(|ui| {
                         combo!(ui, "set-gpu", c.hardware.gpu, GpuMode);
                         if c.hardware.gpu == GpuMode::Partition {
-                            ui.label(RichText::new("startet mit Hyper-V").weak());
+                            ui.label(RichText::new("runs on Hyper-V").weak());
                         }
                     });
                     ui.end_row();
-                    ui.label("Anzeige");
+                    ui.label("Display");
                     combo!(ui, "set-display", c.display.mode, DisplayMode);
                     ui.end_row();
-                    ui.label("Grafikkarte (QEMU)");
+                    ui.label("Graphics adapter (QEMU)");
                     combo!(ui, "set-vga", c.display.adapter, VideoAdapter);
                     ui.end_row();
-                    ui.label("Beschleunigung (QEMU)");
+                    ui.label("Acceleration (QEMU)");
                     combo!(ui, "set-accel", c.backend.accelerator, Accelerator);
                     ui.end_row();
                 });
@@ -134,25 +134,25 @@ impl SettingsEditor {
                 ui.add_space(8.0);
                 ui.heading("Boot");
                 egui::Grid::new("set-boot").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
-                    ui.label("Kernel (nativ)");
+                    ui.label("Kernel (native)");
                     opt_path_edit(ui, &mut c.boot.kernel, editable);
                     ui.end_row();
                     ui.label("Initrd");
                     opt_path_edit(ui, &mut c.boot.initrd, editable);
                     ui.end_row();
-                    ui.label("Kernel-Parameter");
+                    ui.label("Kernel parameters");
                     ui.add(egui::TextEdit::singleline(&mut c.boot.cmdline).desired_width(320.0));
                     ui.end_row();
-                    ui.label("ISO-Image (QEMU)");
+                    ui.label("ISO image (QEMU)");
                     opt_path_edit(ui, &mut c.boot.iso, editable);
                     ui.end_row();
-                    ui.label("Bootreihenfolge");
+                    ui.label("Boot order");
                     combo!(ui, "set-order", c.boot.order, BootOrder);
                     ui.end_row();
                 });
 
                 ui.add_space(8.0);
-                ui.heading("Festplatten");
+                ui.heading("Disks");
                 let mut remove = None;
                 egui::Grid::new("set-disks").num_columns(4).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
                     for (i, d) in c.disks.iter_mut().enumerate() {
@@ -161,8 +161,8 @@ impl SettingsEditor {
                         combo!(ui, format!("set-disk-if-{i}"), d.interface, DiskInterface);
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut d.cdrom, "CD/DVD");
-                            ui.add_enabled(!d.cdrom, egui::Checkbox::new(&mut d.readonly, "schreibgeschützt"));
-                            if ui.button("Abhängen").on_hover_text("Datei bleibt erhalten").clicked() {
+                            ui.add_enabled(!d.cdrom, egui::Checkbox::new(&mut d.readonly, "read-only"));
+                            if ui.button("Detach").on_hover_text("The file is kept").clicked() {
                                 remove = Some(i);
                             }
                         });
@@ -173,18 +173,18 @@ impl SettingsEditor {
                     c.disks.remove(i);
                 }
                 ui.horizontal(|ui| {
-                    ui.label("Neue Disk:");
+                    ui.label("New disk:");
                     ui.add(egui::DragValue::new(&mut self.new_disk_gib).range(1..=65_536).suffix(" GiB"));
                     combo!(ui, "set-newdisk-fmt", self.new_disk_format, DiskFormat);
-                    if ui.button("Erstellen und anhängen").clicked() {
+                    if ui.button("Create and attach").clicked() {
                         action = Some(SettingsAction::AddDisk {
                             size_gib: self.new_disk_gib,
                             format: self.new_disk_format,
                         });
                     }
-                    if ui.button("Vorhandenes Image …").clicked() {
+                    if ui.button("Existing image …").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Disk- und CD-Images", &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi", "iso"])
+                            .add_filter("Disk and CD images", &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi", "iso"])
                             .pick_file()
                         {
                             let format = DiskFormat::from_path(&p).unwrap_or(DiskFormat::Raw);
@@ -196,15 +196,15 @@ impl SettingsEditor {
                 });
 
                 ui.add_space(8.0);
-                ui.heading("Netzwerk (QEMU)");
+                ui.heading("Network (QEMU)");
                 egui::Grid::new("set-net").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
-                    ui.label("Modus");
+                    ui.label("Mode");
                     combo!(ui, "set-netmode", c.network.mode, NetworkMode);
                     ui.end_row();
-                    ui.label("Netzwerkkarte");
+                    ui.label("Network card");
                     combo!(ui, "set-nic", c.network.model, NicModel);
                     ui.end_row();
-                    ui.label("Portweiterleitungen");
+                    ui.label("Port forwards");
                     ui.vertical(|ui| {
                         let mut remove = None;
                         for (i, f) in c.network.forwards.iter_mut().enumerate() {
@@ -212,7 +212,7 @@ impl SettingsEditor {
                                 combo!(ui, format!("set-fwd-proto-{i}"), f.protocol, Protocol);
                                 ui.label("Host");
                                 ui.add(egui::DragValue::new(&mut f.host_port).range(1..=65535));
-                                ui.label("→ Gast");
+                                ui.label("→ Guest");
                                 ui.add(egui::DragValue::new(&mut f.guest_port).range(1..=65535));
                                 if ui.button("✖").clicked() {
                                     remove = Some(i);
@@ -222,7 +222,7 @@ impl SettingsEditor {
                         if let Some(i) = remove {
                             c.network.forwards.remove(i);
                         }
-                        if ui.button("+ Weiterleitung").clicked() {
+                        if ui.button("+ Forward").clicked() {
                             c.network.forwards.push(PortForward { protocol: Protocol::Tcp, host_port: 2222, guest_port: 22 });
                         }
                     });
@@ -233,10 +233,10 @@ impl SettingsEditor {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let dirty = *c != self.original;
-                if ui.add_enabled(editable && dirty, egui::Button::new(RichText::new("Speichern").strong())).clicked() {
+                if ui.add_enabled(editable && dirty, egui::Button::new(RichText::new("Save").strong())).clicked() {
                     action = Some(SettingsAction::Save(c.clone()));
                 }
-                if ui.add_enabled(dirty, egui::Button::new("Verwerfen")).clicked() {
+                if ui.add_enabled(dirty, egui::Button::new("Discard")).clicked() {
                     *c = self.original.clone();
                 }
             });

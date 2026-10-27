@@ -209,7 +209,7 @@ impl Vm {
             anyhow::bail!("{}", probe.detail);
         }
         if spec.disks.len() > MAX_DISKS {
-            anyhow::bail!("maximal {MAX_DISKS} Disks werden unterstützt");
+            anyhow::bail!("at most {MAX_DISKS} disks are supported");
         }
         let tsc_hz = probe.tsc_frequency_hz.unwrap_or(2_000_000_000);
         let apic_hz = probe.apic_frequency_hz.unwrap_or(100_000_000);
@@ -337,11 +337,11 @@ impl Vm {
         let mut virtio_slot = SLOT_FIRST_DISK;
         for (i, d) in spec.disks.iter().enumerate() {
             let image = vc_disk::open(&d.path, d.format, d.read_only || d.cdrom)
-                .with_context(|| format!("Disk {} öffnen", d.path.display()))?;
+                .with_context(|| format!("open disk {}", d.path.display()))?;
             if d.bus == DiskBus::Sata || d.cdrom {
                 let port = sata.len();
                 if port >= ahci::MAX_PORTS {
-                    anyhow::bail!("höchstens {} SATA-Laufwerke werden unterstützt", ahci::MAX_PORTS);
+                    anyhow::bail!("at most {} SATA drives are supported", ahci::MAX_PORTS);
                 }
                 let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
                 sata.push(AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1])));
@@ -460,7 +460,7 @@ impl Vm {
         let net = match net_parts {
             Some((sink, from_guest, cfg)) => {
                 let thread = nat::spawn(NatConfig { tcp_forwards: cfg.tcp_forwards }, from_guest, sink)
-                    .context("Netzwerk (NAT) starten – Port für Weiterleitung belegt?")?;
+                    .context("start network (NAT) – forwarding port already in use?")?;
                 Some(NetHandle { _thread: thread })
             }
             None => None,
@@ -798,10 +798,10 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
                 shared.request_stop(StopReason::Reboot);
             }
             exit_reason::INVALID_VP_REGISTER_VALUE => {
-                anyhow::bail!("ungültiger Registerzustand (RIP {:#x})", exit.vp_context.rip)
+                anyhow::bail!("invalid register state (RIP {:#x})", exit.vp_context.rip)
             }
             exit_reason::UNSUPPORTED_FEATURE => {
-                anyhow::bail!("vom Hypervisor nicht unterstützte Funktion ({:#x})", exit.first_u32())
+                anyhow::bail!("function not supported by the hypervisor ({:#x})", exit.first_u32())
             }
             other => anyhow::bail!("unbekannter VM-Exit {other:#x} bei RIP {:#x}", exit.vp_context.rip),
         }

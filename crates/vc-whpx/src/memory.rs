@@ -43,7 +43,7 @@ impl GuestMemory {
             } as *mut u8;
             if host.is_null() {
                 bail!(
-                    "Gastspeicher ({} MiB) konnte nicht reserviert werden",
+                    "Guest memory ({} MiB) could not be allocated",
                     size >> 20
                 );
             }
@@ -71,7 +71,7 @@ impl GuestMemory {
 
     pub fn write(&self, gpa: u64, data: &[u8]) -> Result<()> {
         let Some(p) = self.host_ptr(gpa, data.len()) else {
-            bail!("Schreibzugriff außerhalb des Gastspeichers: {gpa:#x}+{}", data.len());
+            bail!("write access outside guest memory: {gpa:#x}+{}", data.len());
         };
         // SAFETY: range checked above.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) };
@@ -80,7 +80,7 @@ impl GuestMemory {
 
     pub fn read(&self, gpa: u64, buf: &mut [u8]) -> Result<()> {
         let Some(p) = self.host_ptr(gpa, buf.len()) else {
-            bail!("Lesezugriff außerhalb des Gastspeichers: {gpa:#x}+{}", buf.len());
+            bail!("read access outside guest memory: {gpa:#x}+{}", buf.len());
         };
         // SAFETY: range checked above.
         unsafe { std::ptr::copy_nonoverlapping(p, buf.as_mut_ptr(), buf.len()) };
@@ -132,7 +132,7 @@ impl HostBuffer {
             sys::VirtualAlloc(std::ptr::null_mut(), len, sys::MEM_RESERVE | sys::MEM_COMMIT, sys::PAGE_READWRITE)
         } as *mut u8;
         if ptr.is_null() {
-            bail!("Speicher ({len} Bytes) konnte nicht reserviert werden");
+            bail!("Memory ({len} bytes) could not be allocated");
         }
         Ok(HostBuffer { ptr, len })
     }

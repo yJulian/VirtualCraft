@@ -10,7 +10,7 @@ pub fn parse_size(input: &str) -> Result<u64, String> {
     let (num, unit) = s.split_at(split);
     let value: f64 = num
         .parse()
-        .map_err(|_| format!("ungültige Größe: '{input}'"))?;
+        .map_err(|_| format!("invalid size: '{input}'"))?;
     let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
         "" | "b" => 1,
         "k" | "kb" | "kib" => 1 << 10,
@@ -20,7 +20,7 @@ pub fn parse_size(input: &str) -> Result<u64, String> {
         other => return Err(format!("unbekannte Einheit '{other}' in '{input}'")),
     };
     if value < 0.0 {
-        return Err(format!("negative Größe: '{input}'"));
+        return Err(format!("negative size: '{input}'"));
     }
     Ok((value * mult as f64).round() as u64)
 }

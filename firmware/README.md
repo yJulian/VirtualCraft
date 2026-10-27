@@ -1,10 +1,10 @@
-# UEFI-Firmware (OVMF)
+# UEFI firmware (OVMF)
 
-`OVMF_CODE.fd` und `OVMF_VARS.fd` sind EDK2/OVMF-Builds für x86_64 (4-MiB-Flash, ohne Secure Boot/SMM),
-übernommen aus QEMU 11.1.0 (`share/edk2-x86_64-code.fd`, `share/edk2-i386-vars.fd`).
-Lizenz: BSD-2-Clause-Patent und weitere, siehe `LICENSE-edk2.txt`.
+`OVMF_CODE.fd` and `OVMF_VARS.fd` are EDK2/OVMF builds for x86_64 (4 MiB flash, without Secure Boot/SMM),
+taken from QEMU 11.1.0 (`share/edk2-x86_64-code.fd`, `share/edk2-i386-vars.fd`).
+License: BSD-2-Clause-Patent and others, see `LICENSE-edk2.txt`.
 
-Die Dateien werden beim Bauen in `vc-whpx` eingebettet (Feature `bundled-firmware`, standardmäßig an),
-VirtualCraft braucht zur Laufzeit also weder QEMU noch separate Firmware-Dateien. Eine andere Firmware
-lässt sich trotzdem verwenden: `OVMF_CODE.fd` + `OVMF_VARS.fd` in den Ordner `firmware\` neben den
-Programmen legen oder `VIRTUALCRAFT_FIRMWARE_DIR` setzen – diese haben Vorrang.
+The files are embedded into `vc-whpx` at build time (feature `bundled-firmware`, enabled by default),
+so VirtualCraft needs neither QEMU nor separate firmware files at runtime. Other firmware can still be used:
+put `OVMF_CODE.fd` + `OVMF_VARS.fd` into the `firmware\` folder next to the programs or set
+`VIRTUALCRAFT_FIRMWARE_DIR` – these take precedence.

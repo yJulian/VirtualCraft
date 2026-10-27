@@ -167,7 +167,7 @@ pub fn spawn_elevated(
     _args: &[std::ffi::OsString],
     _dir: &std::path::Path,
 ) -> std::io::Result<u32> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "nur unter Windows"))
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows only"))
 }
 
 #[cfg(not(windows))]

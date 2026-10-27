@@ -49,7 +49,7 @@ pub fn open(path: &Path, format: NativeFormat, read_only: bool) -> Result<Box<dy
 /// Creates an empty image of `size` bytes.
 pub fn create(path: &Path, format: NativeFormat, size: u64) -> Result<()> {
     if path.exists() {
-        bail!("{} existiert bereits", path.display());
+        bail!("{} already exists", path.display());
     }
     match format {
         NativeFormat::Raw => raw::create(path, size),

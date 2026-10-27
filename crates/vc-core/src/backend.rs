@@ -31,12 +31,12 @@ pub enum VmState {
 impl VmState {
     pub fn label(&self) -> String {
         match self {
-            VmState::Stopped => "Ausgeschaltet".into(),
-            VmState::Starting => "Startet …".into(),
-            VmState::Running => "Läuft".into(),
-            VmState::Paused => "Pausiert".into(),
-            VmState::Error(e) => format!("Fehler: {e}"),
-            VmState::Unknown(e) => format!("Unbekannt ({e})"),
+            VmState::Stopped => "Powered off".into(),
+            VmState::Starting => "Starting …".into(),
+            VmState::Running => "Running".into(),
+            VmState::Paused => "Paused".into(),
+            VmState::Error(e) => format!("Error: {e}"),
+            VmState::Unknown(e) => format!("Unknown ({e})"),
         }
     }
 

@@ -135,9 +135,9 @@ impl App {
         chrome::native_window_style(cc);
 
         let lib = Library::open_default().unwrap_or_else(|e| {
-            eprintln!("Bibliothek konnte nicht geöffnet werden: {e:#}");
+            eprintln!("Could not open library: {e:#}");
             let dir = std::env::temp_dir().join("VirtualCraft");
-            Library::open_at(dir, false).expect("Notfall-Bibliothek")
+            Library::open_at(dir, false).expect("fallback library")
         });
         let backends = Arc::new(Backends::new(&lib));
         let mut app = App {
@@ -224,15 +224,15 @@ impl App {
     fn start_vm(&mut self, ctx: &egui::Context, vm: VmBundle, window: bool) {
         let backends = self.backends.clone();
         let name = vm.config.name.clone();
-        self.spawn(ctx, format!("„{name}“ starten"), move |_| {
+        self.spawn(ctx, format!("Start “{name}”"), move |_| {
             let kind = backends.start(&vm, &StartOptions { window })?;
-            Ok(JobDone::Message(format!("„{name}“ gestartet ({})", kind.label())))
+            Ok(JobDone::Message(format!("“{name}” started ({})", kind.label())))
         });
         self.tab = if self.selected_bundle().is_some_and(|b| b.config.is_headless()) { Tab::Console } else { Tab::Display };
     }
 
     fn simple_action(&mut self, ctx: &egui::Context, vm: VmBundle, title: &str, f: fn(&VmBundle) -> anyhow::Result<()>, done: &str) {
-        let done = format!("„{}“: {done}", vm.config.name);
+        let done = format!("“{}”: {done}", vm.config.name);
         self.spawn(ctx, title.to_string(), move |_| {
             f(&vm)?;
             Ok(JobDone::Message(done))
@@ -242,17 +242,17 @@ impl App {
     fn export_vm(&mut self, ctx: &egui::Context, vm: VmBundle) {
         let default = format!("{}.{PACKAGE_EXTENSION}", vc_core::sanitize_file_name(&vm.config.name));
         let Some(path) = rfd::FileDialog::new()
-            .set_title("VM als VirtualCraft-Paket exportieren")
-            .add_filter("VirtualCraft-Paket", &[PACKAGE_EXTENSION])
+            .set_title("Export VM as VirtualCraft package")
+            .add_filter("VirtualCraft package", &[PACKAGE_EXTENSION])
             .set_file_name(&default)
             .save_file()
         else {
             return;
         };
         let compress = false;
-        self.spawn(ctx, format!("„{}“ exportieren", vm.config.name), move |p| {
+        self.spawn(ctx, format!("Export “{}”", vm.config.name), move |p| {
             let m = package::pack(&vm, &path, &PackOptions { compress }, &mut |d, t| p.set(d, t))?;
-            Ok(JobDone::Message(format!("Exportiert: {} ({})", path.display(), format_size(m.total_size))))
+            Ok(JobDone::Message(format!("Exported: {} ({})", path.display(), format_size(m.total_size))))
         });
     }
 
@@ -263,11 +263,11 @@ impl App {
             Err(e) => return self.toast(format!("{e:#}"), true),
         };
         let new_identity = self.lib.contains_id(manifest.vm_id);
-        self.spawn(ctx, format!("„{}“ importieren", manifest.vm_name), move |p| {
+        self.spawn(ctx, format!("Import “{}”", manifest.vm_name), move |p| {
             let r = package::unpack(&path, &dest, new_identity, &mut |d, t| p.set(d, t))?;
             Ok(JobDone::Register {
                 root: r.bundle.root.clone(),
-                message: format!("„{}“ importiert", r.bundle.config.name),
+                message: format!("“{}” imported", r.bundle.config.name),
             })
         });
     }
@@ -277,7 +277,7 @@ impl App {
             Ok(b) => {
                 self.reload();
                 self.selected = self.vms.iter().find(|v| v.bundle.as_ref().is_ok_and(|x| x.root == b.root)).map(|v| v.path.clone());
-                self.toast(format!("„{}“ hinzugefügt", b.config.name), false);
+                self.toast(format!("“{}” added", b.config.name), false);
             }
             Err(e) => self.toast(format!("{e:#}"), true),
         }
@@ -291,7 +291,7 @@ impl App {
             } else if p.is_dir() || p.file_name().is_some_and(|n| n == "vm.toml") {
                 self.open_bundle(&p);
             } else {
-                self.toast(format!("{}: unbekannter Dateityp", p.display()), true);
+                self.toast(format!("{}: unknown file type", p.display()), true);
             }
         }
     }
@@ -308,9 +308,9 @@ impl App {
             |ui| {
                 let ready = vc_core::Backend::info(native.as_ref()).ready;
                 let (txt, col) = if ready {
-                    ("⚡ WHPX nativ bereit", Color32::from_rgb(80, 180, 100))
+                    ("⚡ WHPX native ready", Color32::from_rgb(80, 180, 100))
                 } else {
-                    ("⚡ WHPX nicht verfügbar", Color32::from_rgb(220, 120, 60))
+                    ("⚡ WHPX unavailable", Color32::from_rgb(220, 120, 60))
                 };
                 if ui.add(egui::Label::new(RichText::new(txt).color(col).small()).sense(egui::Sense::click())).clicked() {
                     show_host = true;
@@ -323,25 +323,25 @@ impl App {
     fn menus(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         {
             egui::menu::bar(ui, |ui| {
-                ui.menu_button("Datei", |ui| {
-                    if ui.button("Neue VM …").clicked() {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New VM …").clicked() {
                         self.create = Some(CreateDialog::new(&self.lib.vm_dir()));
                         ui.close_menu();
                     }
-                    if ui.button("VM-Bundle (.vcvm) öffnen …").clicked() {
+                    if ui.button("Open VM bundle (.vcvm) …").clicked() {
                         ui.close_menu();
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             self.open_bundle(&p);
                         }
                     }
-                    if ui.button("Paket (.vcraft) importieren …").clicked() {
+                    if ui.button("Import package (.vcraft) …").clicked() {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new().add_filter("VirtualCraft-Paket", &[PACKAGE_EXTENSION]).pick_file() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("VirtualCraft package", &[PACKAGE_EXTENSION]).pick_file() {
                             self.import_package(ctx, p);
                         }
                     }
                     ui.separator();
-                    if ui.button("VM-Ordner öffnen").clicked() {
+                    if ui.button("Open VM folder").clicked() {
                         ui.close_menu();
                         let dir = self.lib.vm_dir();
                         let _ = std::fs::create_dir_all(&dir);
@@ -349,27 +349,27 @@ impl App {
                     }
                     #[cfg(windows)]
                     if ui
-                        .button("Hyper-V einrichten …")
-                        .on_hover_text("Konto zur Gruppe „Hyper-V-Administratoren“ hinzufügen, damit Hyper-V-VMs ohne Administrator-Abfrage starten")
+                        .button("Set up Hyper-V …")
+                        .on_hover_text("Add your account to the “Hyper-V Administrators” group so Hyper-V VMs start without an elevation prompt")
                         .clicked()
                     {
                         ui.close_menu();
-                        self.spawn(ctx, "Hyper-V einrichten", |_| {
+                        self.spawn(ctx, "Set up Hyper-V", |_| {
                             vc_backends::grant_hyperv_access()?;
                             Ok(JobDone::Message(
-                                "Konto ist jetzt Hyper-V-Administrator – nach dem nächsten Abmelden/Anmelden starten \
-                                 Hyper-V-VMs ohne Administrator-Abfrage"
+                                "Account is now a Hyper-V administrator – after the next sign-out/sign-in, Hyper-V VMs \
+                                 start without an elevation prompt"
                                     .into(),
                             ))
                         });
                     }
                     ui.separator();
-                    if ui.button("Beenden").clicked() {
+                    if ui.button("Exit").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
-                ui.menu_button("Hilfe", |ui| {
-                    if ui.button("Host & Hypervisor …").clicked() {
+                ui.menu_button("Help", |ui| {
+                    if ui.button("Host & hypervisor …").clicked() {
                         self.show_host = true;
                         ui.close_menu();
                     }
@@ -382,24 +382,24 @@ impl App {
         egui::SidePanel::left("vm-list").resizable(true).default_width(270.0).min_width(220.0).show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.heading("Virtuelle Maschinen");
+                ui.heading("Virtual machines");
             });
             ui.horizontal(|ui| {
-                if ui.button("+ Neu").clicked() {
+                if ui.button("+ New").clicked() {
                     self.create = Some(CreateDialog::new(&self.lib.vm_dir()));
                 }
-                if ui.button("Importieren").on_hover_text(".vcraft-Paket importieren (oder Datei ins Fenster ziehen)").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("VirtualCraft-Paket", &[PACKAGE_EXTENSION]).pick_file() {
+                if ui.button("Import").on_hover_text("Import a .vcraft package (or drag a file into the window)").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("VirtualCraft package", &[PACKAGE_EXTENSION]).pick_file() {
                         self.import_package(ctx, p);
                     }
                 }
             });
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Suchen …").desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search …").desired_width(f32::INFINITY));
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if self.vms.is_empty() {
                     ui.add_space(20.0);
-                    ui.label(RichText::new("Noch keine VMs.\nMit „+ Neu“ eine VM erstellen\noder ein .vcraft-Paket hineinziehen.").weak());
+                    ui.label(RichText::new("No VMs yet.\nCreate one with “+ New”\nor drag a .vcraft package in.").weak());
                 }
                 let filter = self.filter.to_lowercase();
                 let mut clicked = None;
@@ -413,7 +413,7 @@ impl App {
                                 Some(st),
                             )
                         }
-                        Err(_) => (e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "Bundle nicht gefunden".into(), None),
+                        Err(_) => (e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "Bundle not found".into(), None),
                     };
                     if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
                         continue;
@@ -455,38 +455,38 @@ impl App {
         let running = matches!(state, VmState::Running);
         let paused = matches!(state, VmState::Paused);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!active, egui::Button::new(RichText::new("▶ Starten").strong())).clicked() {
+            if ui.add_enabled(!active, egui::Button::new(RichText::new("▶ Start").strong())).clicked() {
                 self.start_vm(ctx, vm.clone(), false);
             }
             if self.backends.select(vm).is_ok_and(|b| b.kind() == BackendKind::Qemu)
-                && ui.add_enabled(!active, egui::Button::new("Starten mit Fenster")).on_hover_text("QEMU-Anzeigefenster zusätzlich öffnen").clicked()
+                && ui.add_enabled(!active, egui::Button::new("Start with window")).on_hover_text("Also open the QEMU display window").clicked()
             {
                 self.start_vm(ctx, vm.clone(), true);
             }
-            if ui.add_enabled(running, egui::Button::new("🔌 Herunterfahren")).on_hover_text("Gast sauber herunterfahren").clicked() {
-                self.simple_action(ctx, vm.clone(), "Herunterfahren", runtime::shutdown, "Herunterfahren angefordert");
+            if ui.add_enabled(running, egui::Button::new("🔌 Shut down")).on_hover_text("Shut the guest down cleanly").clicked() {
+                self.simple_action(ctx, vm.clone(), "Shut down", runtime::shutdown, "shutdown requested");
             }
-            if ui.add_enabled(active, egui::Button::new("■ Ausschalten")).on_hover_text("Sofort ausschalten (wie Stecker ziehen)").clicked() {
+            if ui.add_enabled(active, egui::Button::new("■ Power off")).on_hover_text("Power off immediately (like pulling the plug)").clicked() {
                 self.confirm = Some(Confirm::PowerOff { root: vm.root.clone(), name: vm.config.name.clone() });
             }
             if paused {
-                if ui.button("▶ Fortsetzen").clicked() {
-                    self.simple_action(ctx, vm.clone(), "Fortsetzen", runtime::resume, "fortgesetzt");
+                if ui.button("▶ Resume").clicked() {
+                    self.simple_action(ctx, vm.clone(), "Resume", runtime::resume, "resumed");
                 }
             } else if ui.add_enabled(running, egui::Button::new("⏸ Pause")).clicked() {
-                self.simple_action(ctx, vm.clone(), "Pause", runtime::pause, "pausiert");
+                self.simple_action(ctx, vm.clone(), "Pause", runtime::pause, "paused");
             }
-            if ui.add_enabled(running, egui::Button::new("⟳ Neustart")).clicked() {
-                self.simple_action(ctx, vm.clone(), "Neustart", runtime::reset, "neu gestartet");
+            if ui.add_enabled(running, egui::Button::new("⟳ Restart")).clicked() {
+                self.simple_action(ctx, vm.clone(), "Restart", runtime::reset, "restarted");
             }
             ui.separator();
-            if ui.add_enabled(!active, egui::Button::new("📦 Exportieren")).on_hover_text("Als portables .vcraft-Paket speichern").clicked() {
+            if ui.add_enabled(!active, egui::Button::new("📦 Export")).on_hover_text("Save as a portable .vcraft package").clicked() {
                 self.export_vm(ctx, vm.clone());
             }
-            if ui.button("🗁 Ordner").clicked() {
+            if ui.button("🗁 Folder").clicked() {
                 open_in_file_manager(&vm.root);
             }
-            if ui.add_enabled(!active, egui::Button::new("🗑 Entfernen")).clicked() {
+            if ui.add_enabled(!active, egui::Button::new("🗑 Remove")).clicked() {
                 self.confirm = Some(Confirm::Remove { root: vm.root.clone(), name: vm.config.name.clone(), delete_files: false });
             }
         });
@@ -502,21 +502,21 @@ impl App {
             };
             row("Status", state.label());
             if let Some(s) = runtime::summary(vm) {
-                row("Backend (laufend)", format!("{} – {}", s.backend.label(), s.accelerator));
-                row("Prozess", format!("PID {} seit {}", s.pid, s.started.with_timezone(&chrono_local()).format("%H:%M:%S")));
-                row("Serielle Konsole", s.serial);
+                row("Backend (running)", format!("{} – {}", s.backend.label(), s.accelerator));
+                row("Process", format!("PID {} since {}", s.pid, s.started.with_timezone(&chrono_local()).format("%H:%M:%S")));
+                row("Serial console", s.serial);
                 if let Some(v) = s.vnc {
                     row("VNC", v);
                 }
             }
-            row("Gastsystem", c.os.label().into());
+            row("Guest OS", c.os.label().into());
             row("CPUs", c.hardware.cpus.to_string());
-            row("Arbeitsspeicher", format_size(c.hardware.memory_mib << 20));
-            row("Anzeige", c.display.mode.label().into());
-            row("Backend (Einstellung)", c.backend.kind.label().into());
+            row("Memory", format_size(c.hardware.memory_mib << 20));
+            row("Display", c.display.mode.label().into());
+            row("Backend (setting)", c.backend.kind.label().into());
             match self.backends.select(vm) {
-                Ok(b) => row("Wird gestartet mit", b.info().name),
-                Err(e) => row("Wird gestartet mit", format!("– ({e:#})")),
+                Ok(b) => row("Will start with", b.info().name),
+                Err(e) => row("Will start with", format!("– ({e:#})")),
             }
             if let Some(k) = &c.boot.kernel {
                 row("Kernel", k.display().to_string());
@@ -525,20 +525,20 @@ impl App {
                 row("Initrd", i.display().to_string());
             }
             if !c.boot.cmdline.is_empty() {
-                row("Kernel-Parameter", c.boot.cmdline.clone());
+                row("Kernel parameters", c.boot.cmdline.clone());
             }
             if let Some(iso) = &c.boot.iso {
-                row("ISO-Image", iso.display().to_string());
+                row("ISO image", iso.display().to_string());
             }
             for (i, d) in c.disks.iter().enumerate() {
-                let size = std::fs::metadata(vm.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or_else(|_| "fehlt!".into());
+                let size = std::fs::metadata(vm.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or_else(|_| "missing!".into());
                 let kind = if d.cdrom { "CD/DVD" } else { d.interface.id() };
-                row(&format!("Disk {i}"), format!("{} ({}, {kind}, belegt {size})", d.file.display(), d.format.id()));
+                row(&format!("Disk {i}"), format!("{} ({}, {kind}, used {size})", d.file.display(), d.format.id()));
             }
-            row("Netzwerk", c.network.mode.label().into());
+            row("Network", c.network.mode.label().into());
             row("Bundle", vm.root.display().to_string());
             row("ID", c.id.to_string());
-            row("Erstellt", c.created.with_timezone(&chrono_local()).format("%d.%m.%Y %H:%M").to_string());
+            row("Created", c.created.with_timezone(&chrono_local()).format("%Y-%m-%d %H:%M").to_string());
         });
         let problems = vm.validate();
         if !problems.is_empty() {
@@ -558,9 +558,9 @@ impl App {
 
     fn logs(&self, ui: &mut egui::Ui, vm: &VmBundle) {
         let text = runtime::tail(&runtime::process_log_path(vm), 32 * 1024);
-        ui.label(RichText::new("Prozess-Log (Backend)").strong());
+        ui.label(RichText::new("Process log (backend)").strong());
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            ui.label(RichText::new(if text.is_empty() { "(leer)" } else { &text }).monospace());
+            ui.label(RichText::new(if text.is_empty() { "(empty)" } else { &text }).monospace());
         });
     }
 
@@ -568,7 +568,7 @@ impl App {
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(vm) = self.selected_bundle() else {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("Keine VM ausgewählt").size(18.0).weak());
+                    ui.label(RichText::new("No VM selected").size(18.0).weak());
                 });
                 return;
             };
@@ -583,10 +583,10 @@ impl App {
             ui.separator();
             ui.horizontal(|ui| {
                 for (tab, label) in [
-                    (Tab::Overview, "Übersicht"),
-                    (Tab::Display, "Anzeige"),
-                    (Tab::Console, "Konsole"),
-                    (Tab::Settings, "Einstellungen"),
+                    (Tab::Overview, "Overview"),
+                    (Tab::Display, "Display"),
+                    (Tab::Console, "Console"),
+                    (Tab::Settings, "Settings"),
                     (Tab::Logs, "Logs"),
                 ] {
                     ui.selectable_value(&mut self.tab, tab, label);
@@ -606,8 +606,8 @@ impl App {
                     if !state.is_active() {
                         ui.add_space(30.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("Die VM ist ausgeschaltet.").size(16.0));
-                            if ui.button("▶ Starten").clicked() {
+                            ui.label(RichText::new("The VM is powered off.").size(16.0));
+                            if ui.button("▶ Start").clicked() {
                                 self.start_vm(ctx, vm.clone(), false);
                             }
                         });
@@ -646,24 +646,24 @@ impl App {
                             s.saved(cfg);
                         }
                         self.reload();
-                        self.toast("Einstellungen gespeichert", false);
+                        self.toast("Settings saved", false);
                     }
                     Err(e) => self.toast(format!("{e:#}"), true),
                 }
             }
             SettingsAction::AddDisk { size_gib, format } => {
                 if self.settings.as_ref().is_some_and(|s| s.is_dirty()) {
-                    return self.toast("Bitte zuerst die Änderungen speichern oder verwerfen", true);
+                    return self.toast("Please save or discard your changes first", true);
                 }
                 let mut b = vm.clone();
                 let backends = self.backends.clone();
-                self.spawn(ctx, "Disk erstellen", move |_| {
+                self.spawn(ctx, "Create disk", move |_| {
                     let rel = b.next_disk_path(format);
                     backends.create_disk(&b.resolve(&rel), format, size_gib << 30)?;
                     let interface = b.config.default_disk_interface();
                     b.config.disks.push(vc_core::Disk { file: rel.clone(), format, interface, readonly: false, cdrom: false });
                     b.save()?;
-                    Ok(JobDone::Message(format!("Disk {} ({size_gib} GiB) hinzugefügt", rel.display())))
+                    Ok(JobDone::Message(format!("Disk {} ({size_gib} GiB) added", rel.display())))
                 });
                 self.settings = None;
             }
@@ -676,9 +676,9 @@ impl App {
             if let Some(req) = dialog.show(ctx, &mut open) {
                 let backends = self.backends.clone();
                 let name = req.name.clone();
-                self.spawn(ctx, format!("„{name}“ erstellen"), move |_| {
+                self.spawn(ctx, format!("Create “{name}”"), move |_| {
                     let root = create::execute(&req, &backends)?;
-                    Ok(JobDone::Register { root, message: format!("VM „{name}“ erstellt") })
+                    Ok(JobDone::Register { root, message: format!("VM “{name}” created") })
                 });
                 open = false;
             }
@@ -690,22 +690,22 @@ impl App {
         if let Some(confirm) = &mut self.confirm {
             let mut close = false;
             let mut act = false;
-            egui::Window::new("Bestätigen").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            egui::Window::new("Confirm").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 match confirm {
                     Confirm::Remove { name, delete_files, .. } => {
-                        ui.label(format!("„{name}“ aus der Bibliothek entfernen?"));
-                        ui.checkbox(delete_files, "Auch alle Dateien (Disks!) unwiderruflich löschen");
+                        ui.label(format!("Remove “{name}” from the library?"));
+                        ui.checkbox(delete_files, "Also permanently delete all files (disks!)");
                     }
                     Confirm::PowerOff { name, .. } => {
-                        ui.label(format!("„{name}“ sofort ausschalten? Nicht gespeicherte Daten im Gast gehen verloren."));
+                        ui.label(format!("Power off “{name}” immediately? Unsaved data in the guest will be lost."));
                     }
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Ja").clicked() {
+                    if ui.button("Yes").clicked() {
                         act = true;
                         close = true;
                     }
-                    if ui.button("Abbrechen").clicked() {
+                    if ui.button("Cancel").clicked() {
                         close = true;
                     }
                 });
@@ -720,7 +720,7 @@ impl App {
                             Ok(())
                         });
                         match result {
-                            Ok(()) => self.toast(format!("„{name}“ entfernt"), false),
+                            Ok(()) => self.toast(format!("“{name}” removed"), false),
                             Err(e) => self.toast(format!("{e:#}"), true),
                         }
                         self.consoles.remove(&root);
@@ -729,7 +729,7 @@ impl App {
                     }
                     Confirm::PowerOff { root, .. } => {
                         if let Ok(vm) = VmBundle::open(&root) {
-                            self.simple_action(ctx, vm, "Ausschalten", runtime::power_off, "ausgeschaltet");
+                            self.simple_action(ctx, vm, "Power off", runtime::power_off, "powered off");
                         }
                     }
                 }
@@ -740,19 +740,19 @@ impl App {
 
         if self.show_host {
             let mut open = true;
-            egui::Window::new("Host & Hypervisor").open(&mut open).default_width(520.0).show(ctx, |ui| {
+            egui::Window::new("Host & hypervisor").open(&mut open).default_width(520.0).show(ctx, |ui| {
                 ui.label(format!("VirtualCraft {}", vc_core::VERSION));
                 ui.label(format!(
-                    "Bibliothek: {}{}",
+                    "Library: {}{}",
                     self.lib.base_dir().display(),
-                    if self.lib.is_portable() { " (portabel)" } else { "" }
+                    if self.lib.is_portable() { " (portable)" } else { "" }
                 ));
-                ui.label(format!("VM-Verzeichnis: {}", self.lib.vm_dir().display()));
+                ui.label(format!("VM directory: {}", self.lib.vm_dir().display()));
                 ui.separator();
                 for b in self.backends.all() {
                     let info = b.info();
                     ui.horizontal(|ui| {
-                        let (t, c) = if info.ready { ("bereit", Color32::from_rgb(80, 180, 100)) } else { ("nicht verfügbar", Color32::from_rgb(220, 120, 60)) };
+                        let (t, c) = if info.ready { ("ready", Color32::from_rgb(80, 180, 100)) } else { ("unavailable", Color32::from_rgb(220, 120, 60)) };
                         ui.label(RichText::new(&info.name).strong());
                         ui.label(RichText::new(t).color(c));
                     });
@@ -775,7 +775,7 @@ impl App {
             ui.horizontal(|ui| {
                 if self.jobs.is_empty() {
                     let running = self.vms.iter().filter(|v| v.bundle.as_ref().is_ok_and(|b| self.poller.state(&b.root).is_active())).count();
-                    ui.label(RichText::new(format!("{} VMs · {} aktiv", self.vms.len(), running)).weak());
+                    ui.label(RichText::new(format!("{} VMs · {} active", self.vms.len(), running)).weak());
                 }
                 for j in &self.jobs {
                     ui.spinner();

@@ -90,7 +90,7 @@ pub fn probe() -> WhpxProbe {
     {
         WhpxProbe {
             available: false,
-            detail: "WHPX gibt es nur unter Windows".into(),
+            detail: "WHPX is only available on Windows".into(),
             processor_vendor: None,
             tsc_frequency_hz: None,
             apic_frequency_hz: None,
@@ -142,7 +142,7 @@ fn probe_windows() -> WhpxProbe {
         detail: if present {
             format!("Windows Hypervisor Platform aktiv ({})", vendor.unwrap_or("?"))
         } else {
-            "WinHvPlatform.dll vorhanden, aber kein Hypervisor aktiv (Virtualisierung im BIOS/UEFI aktivieren?)"
+            "WinHvPlatform.dll present, but no hypervisor is active (enable virtualization in the BIOS/UEFI?)"
                 .into()
         },
         processor_vendor: vendor,

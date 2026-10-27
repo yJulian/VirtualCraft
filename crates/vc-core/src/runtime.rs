@@ -61,7 +61,7 @@ impl Ports {
             Some(
                 (5900..6100)
                     .find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok())
-                    .context("kein freier VNC-Port")?,
+                    .context("no free VNC port")?,
             )
         } else {
             None
@@ -152,7 +152,7 @@ impl Spawned {
 /// Spawns the VM process detached from the caller and waits for its monitor.
 pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
     if state(vm).is_active() {
-        bail!("„{}“ läuft bereits", vm.config.name);
+        bail!("“{}” is already running", vm.config.name);
     }
     fs::create_dir_all(vm.runtime_dir())?;
     let log_path = process_log_path(vm);
@@ -164,9 +164,9 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         args.push(log_path.clone().into_os_string());
         let pid = process::spawn_elevated(&launch.program, &args, &vm.root).map_err(|e| {
             if e.raw_os_error() == Some(1223) {
-                anyhow::anyhow!("Start abgebrochen: Administratorrechte wurden nicht erteilt")
+                anyhow::anyhow!("Start aborted: administrator rights were not granted")
             } else {
-                anyhow::Error::new(e).context(format!("{} mit Administratorrechten starten", launch.program.display()))
+                anyhow::Error::new(e).context(format!("start {} with administrator rights", launch.program.display()))
             }
         })?;
         Spawned::Elevated(pid)
@@ -211,7 +211,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         if Instant::now() > deadline {
             child.kill();
             cleanup(vm);
-            bail!("VM-Prozess antwortet nicht:\n{}", tail(&log_path, 4096).trim());
+            bail!("VM process is not responding:\n{}", tail(&log_path, 4096).trim());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -233,7 +233,7 @@ pub fn state(vm: &VmBundle) -> VmState {
             if Utc::now() - info.started < chrono::Duration::seconds(20) {
                 VmState::Starting
             } else {
-                VmState::Unknown("Monitor antwortet nicht".into())
+                VmState::Unknown("Monitor is not responding".into())
             }
         }
         Err(_) => {
@@ -256,7 +256,7 @@ pub fn summary(vm: &VmBundle) -> Option<RuntimeSummary> {
 }
 
 fn control(vm: &VmBundle) -> Result<Qmp> {
-    let info = load(vm).with_context(|| format!("„{}“ läuft nicht", vm.config.name))?;
+    let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
     Qmp::connect(info.qmp_port, CONTROL_TIMEOUT)
 }
 
@@ -311,19 +311,19 @@ pub fn screenshot(vm: &VmBundle, path: &Path) -> Result<()> {
 
 /// Connects to the guest's serial console.
 pub fn open_console(vm: &VmBundle) -> Result<TcpStream> {
-    let info = load(vm).with_context(|| format!("„{}“ läuft nicht", vm.config.name))?;
+    let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
     let addr = SocketAddr::from(([127, 0, 0, 1], info.serial_port));
     let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .context("serielle Konsole nicht erreichbar")?;
+        .context("serial console unreachable")?;
     s.set_nodelay(true)?;
     Ok(s)
 }
 
 /// Opens the long-lived display/input session of a running VM.
 pub fn open_display(vm: &VmBundle) -> Result<Box<dyn DisplaySession>> {
-    let info = load(vm).with_context(|| format!("„{}“ läuft nicht", vm.config.name))?;
+    let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
     let mut qmp = Qmp::connect(info.session_port, Duration::from_secs(2))
-        .context("Anzeige-Sitzung nicht verfügbar (bereits von einem anderen Fenster belegt?)")?;
+        .context("display session unavailable (already in use by another window?)")?;
     qmp.set_timeout(Duration::from_secs(5))?;
     let dump = vm
         .runtime_dir()
@@ -403,23 +403,23 @@ pub fn parse_ppm(data: &[u8]) -> Result<Frame> {
             pos += 1;
         }
         if start == pos {
-            bail!("PPM unvollständig");
+            bail!("PPM incomplete");
         }
         Ok(String::from_utf8_lossy(&data[start..pos]).into_owned())
     };
     if token()? != "P6" {
-        bail!("kein P6-PPM");
+        bail!("not a P6 PPM");
     }
     let width: u32 = token()?.parse()?;
     let height: u32 = token()?.parse()?;
     let maxval: u32 = token()?.parse()?;
     if maxval != 255 {
-        bail!("PPM mit maxval {maxval} nicht unterstützt");
+        bail!("PPM with maxval {maxval} is not supported");
     }
     let pixels = &data[pos + 1..];
     let n = (width * height) as usize;
     if pixels.len() < n * 3 {
-        bail!("PPM-Daten zu kurz");
+        bail!("PPM data too short");
     }
     let mut rgba = Vec::with_capacity(n * 4);
     for px in pixels[..n * 3].chunks_exact(3) {

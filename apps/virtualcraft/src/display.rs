@@ -122,9 +122,9 @@ impl DisplayView {
             }
             ui.separator();
             if self.capture {
-                ui.label(RichText::new("⌨ Eingabe wird an die VM gesendet – Strg+Alt zum Freigeben").color(Color32::from_rgb(230, 160, 40)));
+                ui.label(RichText::new("⌨ Input is sent to the VM – press Ctrl+Alt to release").color(Color32::from_rgb(230, 160, 40)));
             } else {
-                ui.label(RichText::new("In die Anzeige klicken, um Tastatur und Maus an die VM zu senden").weak());
+                ui.label(RichText::new("Click the display to send keyboard and mouse to the VM").weak());
             }
         });
 
@@ -132,13 +132,13 @@ impl DisplayView {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| match &error {
                 Some(e) => {
-                    ui.label(RichText::new("Keine Anzeige verfügbar").size(16.0));
+                    ui.label(RichText::new("No display available").size(16.0));
                     ui.label(RichText::new(e).weak());
-                    ui.label("Für VMs ohne Grafik die Registerkarte „Konsole“ verwenden.");
+                    ui.label("For VMs without graphics, use the “Console” tab.");
                 }
                 None => {
                     ui.spinner();
-                    ui.label("Verbinde mit der Anzeige …");
+                    ui.label("Connecting to the display …");
                 }
             });
             return;
