@@ -256,6 +256,10 @@ impl Backend for QemuBackend {
         if sata > 6 {
             problems.push("At most 6 SATA devices (incl. CD-ROM)".into());
         }
+        // QEMU's VHDX driver cannot open differencing disks.
+        if vc_core::snapshot::load(vm).is_ok_and(|t| !t.is_empty()) {
+            problems.push("QEMU cannot run VMs with snapshots (differencing VHDX)".into());
+        }
         problems
     }
 

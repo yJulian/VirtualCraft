@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use vc_backends::Backends;
 use vc_core::package::{self, PackOptions};
+use vc_core::snapshot;
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
     runtime, Accelerator, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, Library,
@@ -75,6 +76,9 @@ enum Command {
     /// Disk management
     #[command(subcommand)]
     Disk(DiskCommand),
+    /// Snapshots of a powered-off VM (VHDX disks and UEFI variables)
+    #[command(subcommand)]
+    Snapshot(SnapshotCommand),
     /// Packs a VM into a portable .vcraft file
     Pack {
         vm: String,
@@ -250,6 +254,22 @@ enum DiskCommand {
         #[arg(long)]
         format: Option<DiskFormat>,
     },
+}
+
+#[derive(Subcommand)]
+enum SnapshotCommand {
+    /// Lists the snapshots of a VM as a tree
+    List { vm: String },
+    /// Takes a snapshot of the current state
+    Create {
+        vm: String,
+        /// Name of the snapshot (default: date and time)
+        name: Option<String>,
+    },
+    /// Returns to a snapshot (the current state is discarded)
+    Restore { vm: String, snapshot: String },
+    /// Deletes a snapshot (its data is merged into the states built on it)
+    Delete { vm: String, snapshot: String },
 }
 
 fn main() {
@@ -604,6 +624,44 @@ fn run(cli: Cli) -> Result<()> {
                 let bytes = parse_size(&size).map_err(anyhow::Error::msg)?;
                 backends.create_disk(&path, format, bytes)?;
                 println!("{} created ({}, {}).", path.display(), format.id(), format_size(bytes));
+            }
+        },
+
+        Command::Snapshot(cmd) => match cmd {
+            SnapshotCommand::List { vm } => {
+                let b = lib.find(&vm)?;
+                let tree = snapshot::load(&b)?;
+                if tree.is_empty() {
+                    println!("No snapshots. New snapshot: virtualcraft-cli snapshot create {vm} <name>");
+                }
+                for (depth, s) in tree.ordered() {
+                    let here = if tree.current == Some(s.id) { "  ← current state" } else { "" };
+                    println!(
+                        "{}{}  {}  {}{here}",
+                        "  ".repeat(depth),
+                        &s.id.to_string()[..8],
+                        s.created.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"),
+                        s.name
+                    );
+                }
+            }
+            SnapshotCommand::Create { vm, name } => {
+                let b = lib.find(&vm)?;
+                let name = name.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
+                let s = snapshot::create(&b, &name)?;
+                println!("Snapshot “{}” created ({}).", s.name, &s.id.to_string()[..8]);
+            }
+            SnapshotCommand::Restore { vm, snapshot: query } => {
+                let b = lib.find(&vm)?;
+                let s = snapshot::load(&b)?.find(&query)?.clone();
+                snapshot::restore(&b, s.id)?;
+                println!("“{}” is back at snapshot “{}”.", b.config.name, s.name);
+            }
+            SnapshotCommand::Delete { vm, snapshot: query } => {
+                let b = lib.find(&vm)?;
+                let s = snapshot::load(&b)?.find(&query)?.clone();
+                snapshot::delete(&b, s.id)?;
+                println!("Snapshot “{}” deleted.", s.name);
             }
         },
 

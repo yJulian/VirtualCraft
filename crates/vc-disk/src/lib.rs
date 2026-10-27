@@ -1,7 +1,7 @@
 //! Disk image formats in pure Rust, usable without QEMU.
 //!
 //! * [`raw::RawDisk`] – flat images (`.img`, `.raw`)
-//! * [`vhdx::VhdxDisk`] – Hyper-V VHDX (fixed and dynamic, no differencing disks)
+//! * [`vhdx::VhdxDisk`] – Hyper-V VHDX (fixed, dynamic and differencing disks)
 
 use std::path::Path;
 

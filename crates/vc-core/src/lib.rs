@@ -14,6 +14,7 @@ pub mod package;
 pub mod process;
 pub mod qmp;
 pub mod runtime;
+pub mod snapshot;
 pub mod units;
 mod util;
 

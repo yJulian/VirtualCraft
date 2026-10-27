@@ -39,6 +39,12 @@ virtualcraft-cli create "Mini" --kernel vmlinuz --initrd initramfs --copy-boot `
 virtualcraft-cli pack Alpine -o alpine.vcraft --compress
 virtualcraft-cli run alpine.vcraft --console # imports if necessary and starts
 
+# Snapshots (VM powered off): save, go back, delete
+virtualcraft-cli snapshot create Alpine "Clean install"
+virtualcraft-cli snapshot list Alpine
+virtualcraft-cli snapshot restore Alpine "Clean install"
+virtualcraft-cli snapshot delete Alpine "Clean install"
+
 virtualcraft-cli --help                      # all commands: list, info, set, disk, screenshot, log, import, ...
 ```
 
@@ -54,7 +60,7 @@ crates/
                        backend trait, process/monitor control (QMP client)
   vc-whpx/             native VMM on WHPX: FFI, guest memory, vCPUs, devices, Linux boot,
                        ACPI tables, monitor server
-  vc-disk/             disk images in pure Rust: VHDX (read/write/create), RAW
+  vc-disk/             disk images in pure Rust: VHDX (read/write/create, differencing chains), RAW
   vc-qemu/             optional QEMU backend (WHPX/KVM/HVF/TCG)
   vc-hyperv/           Hyper-V backend (generation 2, GPU partitioning, Secure Boot/TPM)
   vc-backends/         backend selection for GUI/CLI
@@ -89,7 +95,7 @@ fallback.
 
 **Not native yet:** BIOS boot, e1000e/RTL8139 (emulated as e1000),
 Secure Boot/TPM (Windows 11 needs the well-known setup workarounds for this), USB devices other than the tablet,
-UDP port forwards, differencing VHDX. Use the QEMU backend for these.
+UDP port forwards. Use the QEMU backend for these.
 
 ### Hyper-V backend (GPU partitioning)
 
@@ -129,11 +135,30 @@ Name.vcvm/
 ├── disks/         disk images (VHDX, RAW, …)
 ├── boot/          kernel/initrd for direct boot
 ├── nvram/         UEFI variables (efivars.fd)
+├── snapshots.toml snapshot tree (only if the VM has snapshots)
 └── .runtime/      runtime data (runtime.json, logs) – never packed
 ```
 
 A bundle can be copied to a USB stick and added there via *File → Open VM bundle* or
 `virtualcraft-cli add <folder>`.
+
+### Snapshots
+
+A snapshot saves all writable disks and the UEFI variables of a powered-off VM (GUI tab *Snapshots*
+or `virtualcraft-cli snapshot`). Each disk's current file is frozen as `disks/<name>.<id>.vhdx`, and
+the VM continues on a new differencing VHDX under the original name, so `vm.toml` never changes:
+
+```
+disks/disk0.1a2b3c4d.vhdx   snapshot "Clean install" (the former disk)
+disks/disk0.5e6f7a8b.vhdx   snapshot "Updated" – changes since "Clean install"
+disks/disk0.vhdx            current state – changes since "Updated"
+```
+
+Snapshots form a tree: restoring an older one and taking a new snapshot starts a branch. Deleting
+a snapshot merges its data into everything that builds on it, so no other state changes. The
+differencing disks are regular Windows VHDX files (parent locator with relative path), which the
+native backend and Hyper-V open directly; QEMU cannot run VMs with snapshots. Snapshots need VHDX
+disks inside the bundle; they do not include the guest's memory.
 
 ### Package (`*.vcraft`)
 
@@ -178,4 +203,4 @@ cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX int
 1. USB passthrough / more USB devices
 2. Secure Boot + TPM 2.0 for Windows 11 without workarounds
 3. KVM backend for Linux hosts (same device model as vc-whpx)
-4. Snapshots (VHDX differencing), file association for `.vcraft`
+4. Live snapshots (including guest memory), file association for `.vcraft`

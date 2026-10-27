@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use vc_backends::Backends;
 use vc_core::package::{self, PackOptions, PACKAGE_EXTENSION};
+use vc_core::snapshot;
 use vc_core::units::format_size;
 use vc_core::{runtime, BackendKind, Library, StartOptions, VmBundle, VmState};
 
@@ -48,6 +49,7 @@ enum Tab {
     Display,
     Console,
     Settings,
+    Snapshots,
     Logs,
 }
 
@@ -65,6 +67,8 @@ struct Toast {
 enum Confirm {
     Remove { root: PathBuf, name: String, delete_files: bool },
     PowerOff { root: PathBuf, name: String },
+    RestoreSnapshot { root: PathBuf, id: uuid::Uuid, name: String },
+    DeleteSnapshot { root: PathBuf, id: uuid::Uuid, name: String },
 }
 
 /// Polls the state of all VMs in the background.
@@ -127,6 +131,7 @@ struct App {
     confirm: Option<Confirm>,
     show_host: bool,
     filter: String,
+    snapshot_name: String,
 }
 
 impl App {
@@ -156,6 +161,7 @@ impl App {
             confirm: None,
             show_host: false,
             filter: String::new(),
+            snapshot_name: String::new(),
         };
         app.reload();
         app.selected = app.vms.first().map(|v| v.path.clone());
@@ -536,6 +542,10 @@ impl App {
                 row(&format!("Disk {i}"), format!("{} ({}, {kind}, used {size})", d.file.display(), d.format.id()));
             }
             row("Network", c.network.mode.label().into());
+            if let Some(tree) = snapshot::load(vm).ok().filter(|t| !t.is_empty()) {
+                let current = tree.current.and_then(|id| tree.get(id)).map_or("–".into(), |s| s.name.clone());
+                row("Snapshots", format!("{} (current state builds on “{current}”)", tree.snapshots.len()));
+            }
             row("Bundle", vm.root.display().to_string());
             row("ID", c.id.to_string());
             row("Created", c.created.with_timezone(&chrono_local()).format("%Y-%m-%d %H:%M").to_string());
@@ -554,6 +564,69 @@ impl App {
             ui.add_space(8.0);
             ui.label(&c.description);
         }
+    }
+
+    fn snapshots(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, vm: &VmBundle, state: &VmState) {
+        let editable = !state.is_active() && self.jobs.is_empty();
+        if state.is_active() {
+            ui.label(RichText::new("Shut the VM down to take, restore or delete snapshots.").weak());
+        }
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(&mut self.snapshot_name).hint_text("Name of the new snapshot").desired_width(260.0),
+            );
+            if ui.add_enabled(editable, egui::Button::new("📷 Take snapshot")).clicked() {
+                let name = match self.snapshot_name.trim() {
+                    "" => chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                    n => n.to_string(),
+                };
+                self.snapshot_name.clear();
+                let vm = vm.clone();
+                self.spawn(ctx, format!("Snapshot “{name}”"), move |_| {
+                    let s = snapshot::create(&vm, &name)?;
+                    Ok(JobDone::Message(format!("Snapshot “{}” taken", s.name)))
+                });
+            }
+        });
+        ui.label(
+            RichText::new(
+                "A snapshot saves all writable VHDX disks and the UEFI variables. Restoring one discards the \
+                 current state; deleting one keeps every other state.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.separator();
+        let tree = match snapshot::load(vm) {
+            Ok(t) => t,
+            Err(e) => {
+                ui.colored_label(Color32::from_rgb(220, 80, 80), format!("{e:#}"));
+                return;
+            }
+        };
+        if tree.is_empty() {
+            ui.label(RichText::new("No snapshots yet.").weak());
+            return;
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (depth, s) in tree.ordered() {
+                ui.horizontal(|ui| {
+                    ui.add_space(depth as f32 * 18.0);
+                    ui.label(RichText::new(&s.name).strong());
+                    ui.label(RichText::new(s.created.with_timezone(&chrono_local()).format("%Y-%m-%d %H:%M").to_string()).weak());
+                    if tree.current == Some(s.id) {
+                        ui.label(RichText::new("◀ current state builds on this").color(Color32::from_rgb(90, 160, 230)));
+                    }
+                    if ui.add_enabled(editable, egui::Button::new("⟲ Restore")).clicked() {
+                        self.confirm = Some(Confirm::RestoreSnapshot { root: vm.root.clone(), id: s.id, name: s.name.clone() });
+                    }
+                    if ui.add_enabled(editable, egui::Button::new("🗑 Delete")).clicked() {
+                        self.confirm = Some(Confirm::DeleteSnapshot { root: vm.root.clone(), id: s.id, name: s.name.clone() });
+                    }
+                });
+            }
+        });
     }
 
     fn logs(&self, ui: &mut egui::Ui, vm: &VmBundle) {
@@ -587,6 +660,7 @@ impl App {
                     (Tab::Display, "Display"),
                     (Tab::Console, "Console"),
                     (Tab::Settings, "Settings"),
+                    (Tab::Snapshots, "Snapshots"),
                     (Tab::Logs, "Logs"),
                 ] {
                     ui.selectable_value(&mut self.tab, tab, label);
@@ -630,6 +704,7 @@ impl App {
                         self.settings_action(ctx, &vm, action);
                     }
                 }
+                Tab::Snapshots => self.snapshots(ui, ctx, &vm, &state),
                 Tab::Logs => self.logs(ui, &vm),
             }
         });
@@ -699,6 +774,14 @@ impl App {
                     Confirm::PowerOff { name, .. } => {
                         ui.label(format!("Power off “{name}” immediately? Unsaved data in the guest will be lost."));
                     }
+                    Confirm::RestoreSnapshot { name, .. } => {
+                        ui.label(format!(
+                            "Return to snapshot “{name}”? Changes since the last snapshot of the current state are lost."
+                        ));
+                    }
+                    Confirm::DeleteSnapshot { name, .. } => {
+                        ui.label(format!("Delete snapshot “{name}”? All other states stay as they are."));
+                    }
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Yes").clicked() {
@@ -731,6 +814,18 @@ impl App {
                         if let Ok(vm) = VmBundle::open(&root) {
                             self.simple_action(ctx, vm, "Power off", runtime::power_off, "powered off");
                         }
+                    }
+                    Confirm::RestoreSnapshot { root, id, name } => {
+                        self.spawn(ctx, format!("Restore “{name}”"), move |_| {
+                            snapshot::restore(&VmBundle::open(&root)?, id)?;
+                            Ok(JobDone::Message(format!("Back at snapshot “{name}”")))
+                        });
+                    }
+                    Confirm::DeleteSnapshot { root, id, name } => {
+                        self.spawn(ctx, format!("Delete snapshot “{name}”"), move |_| {
+                            snapshot::delete(&VmBundle::open(&root)?, id)?;
+                            Ok(JobDone::Message(format!("Snapshot “{name}” deleted")))
+                        });
                     }
                 }
             } else if close {

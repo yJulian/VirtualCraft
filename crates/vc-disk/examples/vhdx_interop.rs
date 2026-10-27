@@ -1,5 +1,7 @@
-//! Interop helper: `create <file> <MiB>`, `write <file>` (pattern at 5 MiB and
-//! 70 MiB), `verify <file>` (checks that pattern).
+//! Interop helper: `create <file> <MiB>`, `diff <child> <parent>`
+//! (differencing disk), `merge <child>` (merge its parent into it),
+//! `write <file>` (pattern at 5 MiB and 70 MiB), `verify <file>` (checks that
+//! pattern).
 
 use std::path::Path;
 
@@ -19,6 +21,8 @@ fn main() -> anyhow::Result<()> {
             let mib: u64 = args[3].parse()?;
             vc_disk::create(path, NativeFormat::Vhdx, mib << 20)?;
         }
+        "diff" => vc_disk::vhdx::create_differencing(path, Path::new(&args[3]))?,
+        "merge" => vc_disk::vhdx::merge_parent_into(path)?,
         "write" => {
             let mut d = vc_disk::open(path, NativeFormat::Vhdx, false)?;
             for off in OFFSETS {
