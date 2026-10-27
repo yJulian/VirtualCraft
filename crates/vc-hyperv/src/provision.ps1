@@ -150,7 +150,7 @@ if ($env:VC_WINDOWS -eq '1') {
         try {
             Set-VMKeyProtector -VM $vm -NewLocalKeyProtector
             Enable-VMTPM -VM $vm
-            Log 'Virtuelles TPM aktiviert'
+            Log 'Virtual TPM enabled'
         } catch {
             Log "Note: TPM unavailable ($($_.Exception.Message))"
         }
@@ -203,6 +203,6 @@ if ($env:VC_GPU -eq '1') {
     $gpuAdapters | Remove-VMGpuPartitionAdapter
 }
 
-Log 'Starte Hyper-V-VM ...'
+Log 'Starting Hyper-V VM ...'
 Start-VM -VM $vm
 @{ id = $vm.Id.Guid; started = $true } | ConvertTo-Json -Compress

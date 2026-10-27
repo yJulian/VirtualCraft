@@ -5,7 +5,7 @@
 //!
 //! `.iso` files become ATAPI DVD drives, other images disks (virtio, or
 //! SATA with `VC_SATA`, NVMe with `VC_NVME`). Environment: `VC_CPUS`, `VC_MEM` (MiB), `VC_NET`
-//! (NAT network), `VC_NIC=e1000`, `VC_INPUT` ("cmd1;cmd2" typed after
+//! (NAT network), `VC_NIC=e1000`, `VC_TPM` (TPM 2.0: `1` or a state file), `VC_INPUT` ("cmd1;cmd2" typed after
 //! `VC_INPUT_DELAY` seconds on the serial console), `VC_KEYS`
 //! ("5:spc;30:ret,tab" – at second 5 press space, at 30 Enter then Tab),
 //! `VC_SHOTS=<n>` (additional screenshot every n seconds, numbered), `VC_KEYS_AFTER=<text>`
@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     let code = std::fs::read(&args[1])?;
@@ -172,6 +172,8 @@ fn main() -> anyhow::Result<()> {
             rtc_utc_offset: 0,
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
+            // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
+            tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()) }),
         })?;
         *current.lock().unwrap() = Some(vm.clone());
         vm.start()?;

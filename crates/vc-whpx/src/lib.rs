@@ -42,6 +42,8 @@ mod nvme;
 #[cfg(windows)]
 mod smbios;
 #[cfg(windows)]
+mod tpm;
+#[cfg(windows)]
 mod usb;
 #[cfg(windows)]
 pub mod boot;

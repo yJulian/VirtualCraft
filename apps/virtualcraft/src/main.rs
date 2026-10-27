@@ -518,6 +518,7 @@ impl App {
             row("Guest OS", c.os.label().into());
             row("CPUs", c.hardware.cpus.to_string());
             row("Memory", format_size(c.hardware.memory_mib << 20));
+            row("TPM", if c.hardware.tpm { "TPM 2.0".into() } else { "off".into() });
             row("Display", c.display.mode.label().into());
             row("Backend (setting)", c.backend.kind.label().into());
             match self.backends.select(vm) {

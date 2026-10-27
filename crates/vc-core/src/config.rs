@@ -263,6 +263,8 @@ impl VmConfig {
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;
             cfg.hardware.firmware = Firmware::Uefi;
+            // Windows 11 requires a TPM 2.0.
+            cfg.hardware.tpm = true;
             // Inbox driver in every Windows version, emulated by both backends.
             cfg.network.model = NicModel::E1000;
         }
@@ -298,6 +300,9 @@ pub struct Hardware {
     /// Host GPU share for the guest (Hyper-V GPU partitioning).
     #[serde(default, skip_serializing_if = "is_default_gpu")]
     pub gpu: GpuMode,
+    /// TPM 2.0 for the guest (state in `nvram/tpm2.json`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tpm: bool,
 }
 
 fn is_default_gpu(g: &GpuMode) -> bool {
@@ -317,6 +322,7 @@ impl Default for Hardware {
             machine: default_machine(),
             cpu_model: None,
             gpu: GpuMode::None,
+            tpm: false,
         }
     }
 }

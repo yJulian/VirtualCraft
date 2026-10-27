@@ -2,14 +2,14 @@
 //! stdout. Usage: boot_linux <bzImage> [initrd] [seconds] [extra cmdline]
 //!
 //! Environment: `VC_CPUS` (vCPU count), `VC_MEM` (MiB, default 512), `VC_DISK` (attach .vhdx/.img),
-//! `VC_FB` (enable framebuffer), `VC_NET` (NAT network), `VC_NIC=e1000`, `VC_SATA` (disk on AHCI), `VC_NVME` (disk on NVMe),
+//! `VC_FB` (enable framebuffer), `VC_NET` (NAT network), `VC_NIC=e1000`, `VC_SATA` (disk on AHCI), `VC_NVME` (disk on NVMe), `VC_TPM` (TPM 2.0: `1` or a state file),
 //! `VC_INPUT` ("cmd1;cmd2" typed after `VC_INPUT_DELAY` s, default 3).
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::Arc;
-    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     let kernel = std::fs::read(&args[1])?;
@@ -53,6 +53,8 @@ fn main() -> anyhow::Result<()> {
         rtc_utc_offset: 0,
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
+            // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
+            tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()) }),
     })?;
     vm.start()?;
     if let Some(script) = env("VC_INPUT") {

@@ -1,4 +1,5 @@
-//! Snapshots: saved states of a powered-off VM's disks and UEFI variables.
+//! Snapshots: saved states of a powered-off VM's disks, UEFI variables and
+//! TPM.
 //!
 //! Each snapshot freezes the current file of every writable disk (renamed to
 //! `<stem>.<id>.vhdx`) and the VM continues on a new differencing VHDX under
@@ -49,6 +50,9 @@ pub struct Snapshot {
     /// Copy of the UEFI variable store, if the VM had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nvram: Option<PathBuf>,
+    /// Copy of the TPM state, if the VM had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,16 +203,28 @@ pub fn create(vm: &VmBundle, name: &str) -> Result<Snapshot> {
         frozen.push(SnapshotDisk { disk: disk.clone(), layer: vm.relativize(&layer) });
     }
 
-    let nvram_src = vm.nvram_dir().join(NVRAM_FILE);
-    let nvram = if nvram_src.is_file() {
-        let copy = vm.nvram_dir().join(format!("efivars.{tag}.fd"));
-        if let Err(e) = fs::copy(&nvram_src, &copy) {
-            undo(&frozen);
-            return Err(e).context("copy UEFI variable store");
+    // Firmware variables and TPM state belong to the disks' state.
+    let mut copies = Vec::new();
+    let mut copy_state = |src: PathBuf, name: String, what: &str| -> Result<Option<PathBuf>> {
+        if !src.is_file() {
+            return Ok(None);
         }
-        Some(vm.relativize(&copy))
-    } else {
-        None
+        let copy = vm.nvram_dir().join(name);
+        fs::copy(&src, &copy).with_context(|| format!("copy {what}"))?;
+        copies.push(copy.clone());
+        Ok(Some(vm.relativize(&copy)))
+    };
+    let states = copy_state(vm.nvram_dir().join(NVRAM_FILE), format!("efivars.{tag}.fd"), "UEFI variable store")
+        .and_then(|n| Ok((n, copy_state(vm.tpm_state_path(), format!("tpm2.{tag}.json"), "TPM state")?)));
+    let (nvram, tpm) = match states {
+        Ok(s) => s,
+        Err(e) => {
+            undo(&frozen);
+            for c in &copies {
+                let _ = fs::remove_file(c);
+            }
+            return Err(e);
+        }
     };
 
     let snapshot = Snapshot {
@@ -218,6 +234,7 @@ pub fn create(vm: &VmBundle, name: &str) -> Result<Snapshot> {
         parent: tree.current,
         disks: frozen,
         nvram,
+        tpm,
     };
     tree.snapshots.push(snapshot.clone());
     tree.current = Some(id);
@@ -242,6 +259,9 @@ pub fn restore(vm: &VmBundle, id: Uuid) -> Result<()> {
     }
     if let Some(nvram) = &snapshot.nvram {
         fs::copy(vm.resolve(nvram), vm.nvram_dir().join(NVRAM_FILE)).context("restore UEFI variable store")?;
+    }
+    if let Some(tpm) = &snapshot.tpm {
+        fs::copy(vm.resolve(tpm), vm.tpm_state_path()).context("restore TPM state")?;
     }
     tree.current = Some(id);
     save(vm, &tree)
@@ -279,8 +299,8 @@ pub fn delete(vm: &VmBundle, id: Uuid) -> Result<()> {
             fs::remove_file(&layer).with_context(|| format!("remove {}", layer.display()))?;
         }
     }
-    if let Some(nvram) = &snapshot.nvram {
-        let _ = fs::remove_file(vm.resolve(nvram));
+    for copy in snapshot.nvram.iter().chain(&snapshot.tpm) {
+        let _ = fs::remove_file(vm.resolve(copy));
     }
 
     for s in &mut tree.snapshots {
@@ -367,6 +387,23 @@ mod tests {
         assert_eq!(vc_disk::vhdx::parent_of(&vm.root.join("disks/disk0.vhdx")).unwrap(), None);
         let files: Vec<_> = fs::read_dir(vm.root.join("disks")).unwrap().collect();
         assert_eq!(files.len(), 1, "all snapshot layers are gone");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn firmware_and_tpm_state_follow_the_snapshot() {
+        let (tmp, vm) = bundle_with_disk();
+        fs::create_dir_all(vm.nvram_dir()).unwrap();
+        fs::write(vm.tpm_state_path(), "tpm-a").unwrap();
+        fs::write(vm.nvram_dir().join(NVRAM_FILE), "vars-a").unwrap();
+        let a = create(&vm, "A").unwrap();
+        fs::write(vm.tpm_state_path(), "tpm-b").unwrap();
+        fs::write(vm.nvram_dir().join(NVRAM_FILE), "vars-b").unwrap();
+        restore(&vm, a.id).unwrap();
+        assert_eq!(fs::read_to_string(vm.tpm_state_path()).unwrap(), "tpm-a");
+        assert_eq!(fs::read_to_string(vm.nvram_dir().join(NVRAM_FILE)).unwrap(), "vars-a");
+        delete(&vm, a.id).unwrap();
+        assert_eq!(fs::read_dir(vm.nvram_dir()).unwrap().count(), 2, "copies removed");
         fs::remove_dir_all(tmp).unwrap();
     }
 

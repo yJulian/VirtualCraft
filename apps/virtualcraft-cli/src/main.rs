@@ -163,6 +163,12 @@ struct CreateArgs {
     /// GPU acceleration: none or partition (GPU-P, runs on Hyper-V)
     #[arg(long)]
     gpu: Option<GpuMode>,
+    /// TPM 2.0 for the guest (default: on for Windows guests)
+    #[arg(long, conflicts_with = "no_tpm")]
+    tpm: bool,
+    /// No TPM
+    #[arg(long)]
+    no_tpm: bool,
     /// No network (default: NAT with DHCP, guest 10.0.2.15)
     #[arg(long)]
     no_network: bool,
@@ -216,6 +222,9 @@ struct SetArgs {
     gpu: Option<GpuMode>,
     #[arg(long)]
     accelerator: Option<Accelerator>,
+    /// TPM 2.0 on or off
+    #[arg(long)]
+    tpm: Option<bool>,
     #[arg(long)]
     headless: bool,
     #[arg(long)]
@@ -404,6 +413,9 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(g) = a.gpu {
                 cfg.hardware.gpu = g;
             }
+            if a.tpm || a.no_tpm {
+                cfg.hardware.tpm = a.tpm;
+            }
             if a.no_network {
                 cfg.network.mode = NetworkMode::None;
             }
@@ -474,6 +486,7 @@ fn run(cli: Cli) -> Result<()> {
             if c.hardware.gpu != GpuMode::None {
                 println!("GPU:         {}", c.hardware.gpu.label());
             }
+            println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
             if let Some(k) = &c.boot.kernel {
                 println!("Kernel:      {}", k.display());
             }
@@ -539,6 +552,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(g) = a.gpu {
                 c.hardware.gpu = g;
+            }
+            if let Some(t) = a.tpm {
+                c.hardware.tpm = t;
             }
             if a.headless {
                 c.display.mode = DisplayMode::Headless;

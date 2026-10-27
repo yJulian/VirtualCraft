@@ -15,6 +15,7 @@ use crate::devices::ioapic::IOAPIC_BASE;
 use crate::pci;
 use crate::fw_cfg::{FwCfg, TableLoader};
 use crate::memory::GuestMemory;
+use crate::tpm::{TPM_CRB_BASE, TPM_CRB_SIZE};
 pub use crate::pci::PM_IO_BASE;
 
 pub const PM1_EVT_OFFSET: u16 = 0;
@@ -90,9 +91,33 @@ fn isa_devices() -> Vec<u8> {
     isa
 }
 
+/// TPM 2.0 device with the CRB interface (`MSFT0101`).
+fn tpm_device() -> Vec<u8> {
+    let mut d = aml::name("_HID", aml::string("MSFT0101"));
+    d.extend(aml::name("_STA", aml::integer(0x0F)));
+    d.extend(aml::name(
+        "_CRS",
+        Resources::default().mem32_fixed(TPM_CRB_BASE as u32, TPM_CRB_SIZE as u32).finish(),
+    ));
+    aml::device("TPM_", &d)
+}
+
+/// TPM2 table (revision 4, no log area): start method 7 = Command Response
+/// Buffer; the control area is the CRB's CTRL_REQ register.
+fn tpm2() -> Vec<u8> {
+    let mut t = header(b"TPM2", 4);
+    t.extend_from_slice(&0u16.to_le_bytes()); // platform class: client
+    t.extend_from_slice(&0u16.to_le_bytes());
+    t.extend_from_slice(&(TPM_CRB_BASE + 0x40).to_le_bytes());
+    t.extend_from_slice(&7u32.to_le_bytes());
+    t.extend_from_slice(&[0u8; 4]); // start method specific parameters
+    set_len(&mut t);
+    t
+}
+
 /// DSDT: PCI root bridge (resources + INTx routing), ISA devices,
-/// processors and `\_S5`.
-fn dsdt(cpus: u32, pci_mem_start: u32) -> Vec<u8> {
+/// processors, the TPM and `\_S5`.
+fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool) -> Vec<u8> {
     let crs = Resources::default()
         .bus_numbers(0, 0xFF)
         .io_fixed(pci::CONFIG_ADDRESS_PORT, 8)
@@ -127,6 +152,9 @@ fn dsdt(cpus: u32, pci_mem_start: u32) -> Vec<u8> {
         let mut c = aml::name("_HID", aml::string("ACPI0007"));
         c.extend(aml::name("_UID", aml::integer(cpu as u64)));
         sb.extend(aml::device(&format!("C{cpu:03X}"), &c));
+    }
+    if tpm {
+        sb.extend(tpm_device());
     }
 
     let mut t = header(b"DSDT", 2);
@@ -207,8 +235,9 @@ pub struct AcpiTables {
 }
 
 impl AcpiTables {
-    /// `pci_mem_start`: start of the 32-bit PCI memory window (end of low RAM).
-    pub fn build(cpus: u32, pci_mem_start: u32) -> Self {
+    /// `pci_mem_start`: start of the 32-bit PCI memory window (end of low RAM);
+    /// `tpm`: describe the TPM 2.0 CRB device.
+    pub fn build(cpus: u32, pci_mem_start: u32, tpm: bool) -> Self {
         let mut tables = Vec::new();
         let mut pointers = Vec::new();
         let mut checksums = Vec::new();
@@ -222,7 +251,7 @@ impl AcpiTables {
         };
 
         let facs_off = place(&mut tables, facs(), 64);
-        let dsdt_t = dsdt(cpus, pci_mem_start);
+        let dsdt_t = dsdt(cpus, pci_mem_start, tpm);
         let dsdt_len = dsdt_t.len();
         let dsdt_off = place(&mut tables, dsdt_t, 8);
         checksums.push((false, dsdt_off + 9, dsdt_off, dsdt_len));
@@ -243,15 +272,25 @@ impl AcpiTables {
         let madt_off = place(&mut tables, m, 8);
         checksums.push((false, madt_off + 9, madt_off, madt_len));
 
+        let mut entries = vec![fadt_off, madt_off];
+        if tpm {
+            let t = tpm2();
+            let len = t.len();
+            let off = place(&mut tables, t, 8);
+            checksums.push((false, off + 9, off, len));
+            entries.push(off);
+        }
+
         let mut x = header(b"XSDT", 1);
-        for t in [fadt_off, madt_off] {
+        for &t in &entries {
             x.extend_from_slice(&(t as u64).to_le_bytes());
         }
         set_len(&mut x);
         let xsdt_len = x.len();
         let xsdt_off = place(&mut tables, x, 8);
-        pointers.push((false, xsdt_off + 36, 8));
-        pointers.push((false, xsdt_off + 44, 8));
+        for i in 0..entries.len() {
+            pointers.push((false, xsdt_off + 36 + i * 8, 8));
+        }
         checksums.push((false, xsdt_off + 9, xsdt_off, xsdt_len));
 
         let mut rsdp = vec![0u8; 36];

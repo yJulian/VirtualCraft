@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 use crate::acpi::{self, AcpiTables};
 use crate::ahci::{self, Ahci};
 use crate::nvme::Nvme;
+use crate::tpm::{TpmCrb, TPM_CRB_BASE, TPM_CRB_SIZE};
 use crate::ata::{AtaDrive, DriveKind};
 use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
 use crate::bus::{Bus, IrqLine};
@@ -95,6 +96,14 @@ pub struct VmSpec {
     pub shutdown_ctrl_alt_del: bool,
     /// USB tablet (absolute pointer) on a UHCI controller.
     pub usb_tablet: bool,
+    /// TPM 2.0 on the CRB interface.
+    pub tpm: Option<TpmSpec>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TpmSpec {
+    /// File with the TPM's persistent state (`None`: forgotten at power-off).
+    pub state: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -389,12 +398,16 @@ impl Vm {
         ))));
         bus.set_pci(pci_bus.clone());
         bus.add_mmio(IOAPIC_BASE, IOAPIC_SIZE, ioapic.clone());
+        if let Some(t) = &spec.tpm {
+            let crb = TpmCrb::new(t.state.as_deref()).context("TPM state")?;
+            bus.add_mmio(TPM_CRB_BASE, TPM_CRB_SIZE, Arc::new(Mutex::new(crb)));
+        }
 
         for vp in 0..spec.cpus {
             partition.create_vcpu(vp)?;
         }
 
-        let acpi_tables = AcpiTables::build(spec.cpus, layout.low_end as u32);
+        let acpi_tables = AcpiTables::build(spec.cpus, layout.low_end as u32, spec.tpm.is_some());
         let mut flash = None;
         match &spec.boot {
             BootSpec::Linux { kernel, initrd, cmdline } => {

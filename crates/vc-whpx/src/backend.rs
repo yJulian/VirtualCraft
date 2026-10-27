@@ -172,5 +172,12 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
             cfg.network.model.label()
         ));
     }
+    if cfg.hardware.tpm {
+        notes.push(
+            "TPM 2.0 is emulated (measured boot, ECC keys, HMAC sessions); RSA keys, NV storage and \
+             sealing are not implemented yet, so BitLocker and Windows Hello cannot use it"
+                .into(),
+        );
+    }
     notes
 }

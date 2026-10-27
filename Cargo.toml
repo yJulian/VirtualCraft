@@ -7,6 +7,7 @@ members = [
     "crates/vc-qemu",
     "crates/vc-hyperv",
     "crates/vc-backends",
+    "crates/vc-tpm",
     "apps/virtualcraft",
     "apps/virtualcraft-vmm",
     "apps/virtualcraft-cli",
@@ -25,6 +26,7 @@ vc-whpx = { path = "crates/vc-whpx" }
 vc-qemu = { path = "crates/vc-qemu" }
 vc-hyperv = { path = "crates/vc-hyperv" }
 vc-backends = { path = "crates/vc-backends" }
+vc-tpm = { path = "crates/vc-tpm" }
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -36,6 +38,8 @@ directories = "5"
 tar = "0.4"
 flate2 = "1"
 sha2 = "0.10"
+sha1 = "0.10"
+getrandom = "0.2"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 eframe = "0.31"

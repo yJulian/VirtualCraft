@@ -63,6 +63,7 @@ crates/
   vc-disk/             disk images in pure Rust: VHDX (read/write/create, differencing chains), RAW
   vc-qemu/             optional QEMU backend (WHPX/KVM/HVF/TCG)
   vc-hyperv/           Hyper-V backend (generation 2, GPU partitioning, Secure Boot/TPM)
+  vc-tpm/              TPM 2.0 emulation (platform independent, used by the native VMM)
   vc-backends/         backend selection for GUI/CLI
 ```
 
@@ -84,6 +85,7 @@ code. A new backend (e.g. Hyper-V/WMI or libvirt) only has to implement `vc_core
 | Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP), linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
 | Network | built-in NAT like QEMU's “user” network: DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
+| TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), ECC P-256 primary keys, context save/load, salted HMAC sessions with AES-CFB parameter encryption; state in `nvram/tpm2.json` |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
 
 ISO images are attached natively to an ATAPI DVD drive on the AHCI controller; OVMF boots them via El Torito.
@@ -94,7 +96,8 @@ guest. Graphical VMs have a USB tablet: the mouse pointer in the guest sits exac
 fallback.
 
 **Not native yet:** BIOS boot, e1000e/RTL8139 (emulated as e1000),
-Secure Boot/TPM (Windows 11 needs the well-known setup workarounds for this), USB devices other than the tablet,
+Secure Boot (the bundled OVMF has no Secure Boot; WHPX cannot run the SMM build), TPM RSA keys, child objects,
+policy sessions, NV storage and sealing (BitLocker, Windows Hello), USB devices other than the tablet,
 UDP port forwards. Use the QEMU backend for these.
 
 ### Hyper-V backend (GPU partitioning)
@@ -194,13 +197,14 @@ cargo run -p vc-whpx --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.
 #   VC_KEYS="5:spc;30:ret" (keys on a schedule), VC_KEYS_AFTER=<text> (schedule starts after serial output)
 #   Guest reboots restart the VM – complete installations run through
 #   VC_TRACE=<n> logs the first n VM exits plus flash and virtio-blk accesses,
-#   VC_TRACE_AHCI all AHCI commands and interrupts
+#   VC_TRACE_AHCI all AHCI commands and interrupts; VC_TPM=1|<state.json> adds a TPM 2.0,
+#   VC_TRACE_TPM logs every TPM command with its response code
 cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX interop tests
 ```
 
 ## Roadmap
 
 1. USB passthrough / more USB devices
-2. Secure Boot + TPM 2.0 for Windows 11 without workarounds
+2. Secure Boot (OVMF build with Secure Boot, without SMM) and the rest of the TPM 2.0 (RSA, objects, policies, NV, sealing)
 3. KVM backend for Linux hosts (same device model as vc-whpx)
 4. Live snapshots (including guest memory), file association for `.vcraft`

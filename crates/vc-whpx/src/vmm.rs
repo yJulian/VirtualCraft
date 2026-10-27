@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use vc_core::config::{BootOrder, DiskInterface, DisplayMode, NetworkMode, OsType, Protocol};
 use vc_core::{runtime, VmBundle};
 
-use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, StopReason, Vm, VmSpec};
+use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, StopReason, TpmSpec, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png};
 
 pub struct VmmArgs {
@@ -147,6 +147,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         serial_sink: sink,
         disks,
         network,
+        tpm: cfg.hardware.tpm.then(|| TpmSpec { state: Some(bundle.tpm_state_path()) }),
     })
 }
 

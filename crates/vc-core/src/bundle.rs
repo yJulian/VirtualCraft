@@ -5,7 +5,7 @@
 //! MyVM.vcvm/
 //! ├── vm.toml          configuration
 //! ├── disks/           disk images (vhdx, qcow2, ...)
-//! ├── nvram/           UEFI variable store
+//! ├── nvram/           UEFI variable store, TPM state
 //! └── .runtime/        transient state of a running VM (never packaged)
 //! ```
 
@@ -22,6 +22,7 @@ pub const CONFIG_FILE: &str = "vm.toml";
 pub const RUNTIME_DIR: &str = ".runtime";
 pub const DISKS_DIR: &str = "disks";
 pub const NVRAM_DIR: &str = "nvram";
+pub const TPM_STATE_FILE: &str = "tpm2.json";
 
 #[derive(Debug, Clone)]
 pub struct VmBundle {
@@ -91,6 +92,11 @@ impl VmBundle {
 
     pub fn nvram_dir(&self) -> PathBuf {
         self.root.join(NVRAM_DIR)
+    }
+
+    /// Persistent state of the VM's TPM 2.0.
+    pub fn tpm_state_path(&self) -> PathBuf {
+        self.nvram_dir().join(TPM_STATE_FILE)
     }
 
     /// Resolves a path from the config (relative paths are bundle-relative).

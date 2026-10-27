@@ -165,6 +165,14 @@ impl Resources {
         self
     }
 
+    /// `Memory32Fixed (ReadWrite, base, len)`
+    pub fn mem32_fixed(mut self, base: u32, len: u32) -> Self {
+        self.0.extend_from_slice(&[0x86, 0x09, 0x00, 0x01]);
+        self.0.extend_from_slice(&base.to_le_bytes());
+        self.0.extend_from_slice(&len.to_le_bytes());
+        self
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         self.0.extend_from_slice(&[0x79, 0x00]);
         buffer(&self.0)

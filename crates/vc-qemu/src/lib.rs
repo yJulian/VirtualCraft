@@ -260,6 +260,9 @@ impl Backend for QemuBackend {
         if vc_core::snapshot::load(vm).is_ok_and(|t| !t.is_empty()) {
             problems.push("QEMU cannot run VMs with snapshots (differencing VHDX)".into());
         }
+        if vm.config.hardware.tpm {
+            problems.push("QEMU has no TPM here – use the native backend or turn the TPM off".into());
+        }
         problems
     }
 
