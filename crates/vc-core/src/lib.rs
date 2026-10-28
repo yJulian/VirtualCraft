@@ -6,6 +6,7 @@
 //! [`backend::Backend`] trait and the shared process/monitor control in
 //! [`runtime`].
 
+pub mod assoc;
 pub mod backend;
 pub mod bundle;
 pub mod config;

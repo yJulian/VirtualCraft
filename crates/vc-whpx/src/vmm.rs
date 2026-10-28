@@ -5,7 +5,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -189,13 +189,29 @@ pub fn run(args: VmmArgs) -> Result<()> {
     spawn_serial_server(serial_listener, clients, current.clone());
     for port in [args.session_port, args.qmp_port] {
         let listener = TcpListener::bind(("127.0.0.1", port)).context("bind monitor port")?;
-        spawn_monitor_server(listener, current.clone(), quit.clone());
+        spawn_monitor_server(listener, current.clone(), quit.clone(), bundle.root.clone());
     }
 
+    // A restored live snapshot: continue where it was taken.
+    let mut resume = vc_core::snapshot::take_resume_state(&bundle).unwrap_or_else(|e| {
+        eprintln!("Snapshot state unreadable, cold boot: {e:#}");
+        None
+    });
     let mut reboots: Vec<Instant> = Vec::new();
     loop {
         let spec = build_spec(&bundle, sink.clone())?;
-        let vm = Vm::new(&spec)?;
+        let mut vm = Vm::new(&spec)?;
+        if let Some(path) = resume.take() {
+            let t = Instant::now();
+            match vm.restore_state(&path) {
+                Ok(()) => eprintln!("Resumed from snapshot state in {:.1} s", t.elapsed().as_secs_f64()),
+                Err(e) => {
+                    eprintln!("Snapshot state could not be loaded, cold boot instead: {e:#}");
+                    drop(vm);
+                    vm = Vm::new(&build_spec(&bundle, sink.clone())?)?;
+                }
+            }
+        }
         *current.lock().unwrap() = Some(vm.clone());
         vm.start()?;
         let reason = vm.wait();
@@ -241,19 +257,20 @@ fn spawn_serial_server(listener: TcpListener, clients: Arc<Mutex<Vec<TcpStream>>
     });
 }
 
-fn spawn_monitor_server(listener: TcpListener, current: CurrentVm, quit: Arc<AtomicBool>) {
+fn spawn_monitor_server(listener: TcpListener, current: CurrentVm, quit: Arc<AtomicBool>, bundle: PathBuf) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let current = current.clone();
             let quit = quit.clone();
+            let bundle = bundle.clone();
             std::thread::spawn(move || {
-                let _ = handle_monitor_client(stream, &current, &quit);
+                let _ = handle_monitor_client(stream, &current, &quit, &bundle);
             });
         }
     });
 }
 
-fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBool) -> Result<()> {
+fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBool, bundle: &Path) -> Result<()> {
     let mut writer = stream.try_clone()?;
     let greeting = json!({
         "QMP": {
@@ -279,7 +296,7 @@ fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBo
         };
         let cmd = msg.get("execute").and_then(Value::as_str).unwrap_or("");
         let args = msg.get("arguments").cloned().unwrap_or(Value::Null);
-        let mut reply = match execute(cmd, &args, current) {
+        let mut reply = match execute(cmd, &args, current, bundle) {
             Ok(v) => json!({ "return": v }),
             Err(e) => json!({ "error": { "class": "GenericError", "desc": format!("{e:#}") } }),
         };
@@ -297,7 +314,38 @@ fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBo
     Ok(())
 }
 
-fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
+/// The running VM's side of a live snapshot.
+struct LiveVm<'a>(&'a Vm);
+
+impl vc_core::snapshot::LiveVm for LiveVm<'_> {
+    fn save_state(&mut self, path: &Path) -> Result<()> {
+        self.0.save_state(path)
+    }
+
+    fn release_disks(&mut self) -> Result<()> {
+        self.0.release_disks()
+    }
+
+    fn reopen_disks(&mut self) -> Result<()> {
+        self.0.reopen_disks()
+    }
+}
+
+/// Live snapshot: pause, save machine state and freeze the disks, continue.
+fn live_snapshot(vm: &Vm, bundle: &Path, name: &str) -> Result<Value> {
+    let bundle = VmBundle::open(bundle)?;
+    let t = Instant::now();
+    let was_running = vm.pause_sync()?;
+    let result = vc_core::snapshot::create_live(&bundle, name, &mut LiveVm(vm));
+    if was_running {
+        vm.resume();
+    }
+    let snapshot = result?;
+    eprintln!("Live snapshot “{}” taken in {:.1} s", snapshot.name, t.elapsed().as_secs_f64());
+    Ok(json!({ "id": snapshot.id.to_string() }))
+}
+
+fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Result<Value> {
     let vm = current.lock().unwrap().clone();
     let need_vm = || vm.clone().context("VM is restarting");
     match cmd {
@@ -426,6 +474,11 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm) -> Result<Value> {
                 }
             }
             Ok(json!({}))
+        }
+        "vc-snapshot" => {
+            let vm = need_vm()?;
+            let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
+            live_snapshot(&vm, bundle, name)
         }
         "query-virtualcraft" => {
             let vm = need_vm()?;

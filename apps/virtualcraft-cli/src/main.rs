@@ -76,7 +76,8 @@ enum Command {
     /// Disk management
     #[command(subcommand)]
     Disk(DiskCommand),
-    /// Snapshots of a powered-off VM (VHDX disks and UEFI variables)
+    /// Snapshots: VHDX disks, UEFI variables and TPM; of a running VM (native
+    /// backend) also its memory
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
     /// Packs a VM into a portable .vcraft file
@@ -111,6 +112,13 @@ enum Command {
     /// Adds the account to the “Hyper-V Administrators” group (one-time,
     /// with an elevation prompt) so Hyper-V VMs start without a prompt
     HypervSetup,
+    /// Opens .vcraft packages with the VirtualCraft GUI on double-click (the
+    /// GUI also sets this up itself unless another program handles them)
+    Associate {
+        /// Remove the association instead
+        #[arg(long)]
+        remove: bool,
+    },
     /// Shows the CA certificate that signs the EK certificates of native
     /// TPMs (for attestation verifiers that should trust them)
     TpmCa,
@@ -655,8 +663,9 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 for (depth, s) in tree.ordered() {
                     let here = if tree.current == Some(s.id) { "  ← current state" } else { "" };
+                    let live = if s.is_live() { "  (with memory)" } else { "" };
                     println!(
-                        "{}{}  {}  {}{here}",
+                        "{}{}  {}  {}{live}{here}",
                         "  ".repeat(depth),
                         &s.id.to_string()[..8],
                         s.created.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"),
@@ -668,13 +677,17 @@ fn run(cli: Cli) -> Result<()> {
                 let b = lib.find(&vm)?;
                 let name = name.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
                 let s = snapshot::create(&b, &name)?;
-                println!("Snapshot “{}” created ({}).", s.name, &s.id.to_string()[..8]);
+                let live = if s.is_live() { ", with memory – the VM kept running" } else { "" };
+                println!("Snapshot “{}” created ({}{live}).", s.name, &s.id.to_string()[..8]);
             }
             SnapshotCommand::Restore { vm, snapshot: query } => {
                 let b = lib.find(&vm)?;
                 let s = snapshot::load(&b)?.find(&query)?.clone();
                 snapshot::restore(&b, s.id)?;
                 println!("“{}” is back at snapshot “{}”.", b.config.name, s.name);
+                if s.is_live() {
+                    println!("The next start resumes the VM where the snapshot was taken.");
+                }
             }
             SnapshotCommand::Delete { vm, snapshot: query } => {
                 let b = lib.find(&vm)?;
@@ -751,6 +764,20 @@ fn run(cli: Cli) -> Result<()> {
             }
             #[cfg(not(windows))]
             bail!("Hyper-V is only available on Windows");
+        }
+
+        Command::Associate { remove } => {
+            if remove {
+                vc_core::assoc::unregister()?;
+                println!(".vcraft files are no longer opened by VirtualCraft.");
+            } else {
+                let gui = std::env::current_exe()?.with_file_name(if cfg!(windows) { "virtualcraft.exe" } else { "virtualcraft" });
+                if !gui.is_file() {
+                    bail!("VirtualCraft GUI not found next to the CLI ({})", gui.display());
+                }
+                vc_core::assoc::register(&gui)?;
+                println!(".vcraft files now open with {}.", gui.display());
+            }
         }
 
         Command::TpmCa => {

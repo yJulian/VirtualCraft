@@ -290,6 +290,23 @@ pub fn resume(vm: &VmBundle) -> Result<()> {
     control(vm)?.execute("cont", None).map(drop)
 }
 
+/// Takes a live snapshot of a running VM through its VM process (native
+/// backend: memory and device state included); returns the snapshot ID.
+pub fn live_snapshot(vm: &VmBundle, name: &str) -> Result<String> {
+    let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
+    if info.backend != BackendKind::Native {
+        bail!(
+            "Snapshots of a running VM need the native backend – shut “{}” down first",
+            vm.config.name
+        );
+    }
+    let mut q = control(vm)?;
+    // Writing the memory of a large VM takes a while.
+    q.set_timeout(Duration::from_secs(900))?;
+    let reply = q.execute("vc-snapshot", Some(json!({ "name": name })))?;
+    reply.get("id").and_then(|v| v.as_str()).map(str::to_string).context("VM process sent no snapshot ID")
+}
+
 pub fn reset(vm: &VmBundle) -> Result<()> {
     control(vm)?.execute("system_reset", None).map(drop)
 }

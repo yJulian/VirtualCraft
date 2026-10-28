@@ -2,7 +2,11 @@
 
 use std::collections::VecDeque;
 
+use anyhow::Result;
+use serde_json::Value;
+
 use crate::bus::{IrqLine, PioDevice};
+use crate::state::{load_fields, save_fields};
 
 pub const COM1_BASE: u16 = 0x3F8;
 pub const COM1_IRQ: u8 = 4;
@@ -96,6 +100,15 @@ impl Serial {
 }
 
 impl PioDevice for Serial {
+    fn save_state(&self) -> Option<Value> {
+        Some(save_fields!(self; ier, lcr, mcr, scr, dll, dlm, fifo_enabled, thr_pending, rx))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; ier, lcr, mcr, scr, dll, dlm, fifo_enabled, thr_pending, rx);
+        Ok(())
+    }
+
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         let value = match offset {
             0 if self.lcr & LCR_DLAB != 0 => self.dll,

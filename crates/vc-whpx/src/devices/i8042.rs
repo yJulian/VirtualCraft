@@ -4,7 +4,12 @@
 
 use std::collections::VecDeque;
 
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 use crate::bus::{IrqLine, PioDevice};
+use crate::state::{load_fields, save_fields};
 
 pub const DATA_PORT: u16 = 0x60;
 pub const KBD_IRQ: u8 = 1;
@@ -26,7 +31,7 @@ const MAX_QUEUE: usize = 256;
 
 pub type ResetHandler = Box<dyn Fn() + Send>;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Mouse {
     reporting: bool,
     id: u8,
@@ -251,6 +256,15 @@ impl I8042 {
 }
 
 impl PioDevice for I8042 {
+    fn save_state(&self) -> Option<Value> {
+        Some(save_fields!(self; ctr, status_cmd, pending_cmd, pending_kbd_cmd, out, mouse))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; ctr, status_cmd, pending_cmd, pending_kbd_cmd, out, mouse);
+        Ok(())
+    }
+
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         data.fill(0);
         match offset {

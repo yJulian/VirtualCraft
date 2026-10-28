@@ -10,10 +10,15 @@ use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 use crate::bus::{read_le, write_le, IrqLine};
 use crate::devices::ioapic::IoApic;
 use crate::memory::GuestMemory;
-use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
+use crate::pci::{self, BarKind, BarSpec, PciConfig, PciDevice};
+use crate::state::{load_fields, save_fields};
 
 const MMIO_SIZE: u64 = 0x2_0000;
 const IO_SIZE: u64 = 0x40;
@@ -82,7 +87,7 @@ const MAX_PENDING_RX: usize = 512;
 
 pub type RxQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
 struct TxContext {
     ipcss: usize,
     ipcso: usize,
@@ -97,7 +102,7 @@ struct TxContext {
     tcp: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Eeprom {
     old: u32,
     val_in: u32,
@@ -676,6 +681,16 @@ impl PciDevice for E1000 {
 
     fn config_changed(&mut self) {
         self.update_irq();
+    }
+
+    fn save_state(&self) -> Value {
+        pci::with_config(save_fields!(self; regs, ee, phy, io_addr, ctx, tx_packet, tx_tse, tx_popts), &self.cfg)
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; regs, ee, phy, io_addr, ctx, tx_packet, tx_tse, tx_popts);
+        self.cfg.restore(&state["config"])?;
+        Ok(())
     }
 
     fn bar_read(&mut self, bar: usize, off: u64, data: &mut [u8]) {

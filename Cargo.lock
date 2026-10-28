@@ -4121,6 +4121,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "flate2",
+ "serde",
  "serde_json",
  "smoltcp",
  "vc-core",

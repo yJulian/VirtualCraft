@@ -5,7 +5,12 @@
 //! the commands OVMF, Linux and Windows' `cdrom.sys` issue for a read-only
 //! data disc (ISO image, 2048-byte sectors).
 
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use vc_disk::DiskImage;
+
+use crate::state::{load_fields, save_fields};
 
 pub const STATUS_ERR: u8 = 0x01;
 pub const STATUS_DSC: u8 = 0x10;
@@ -64,7 +69,7 @@ impl Completion {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct Sense {
     key: u8,
     asc: u8,
@@ -105,6 +110,16 @@ impl AtaDrive {
             sense: Sense::default(),
             media_event_pending: true,
         }
+    }
+
+    /// Drive state for snapshots (the medium itself is the disk image).
+    pub fn save_state(&self) -> Value {
+        save_fields!(self; sense, media_event_pending)
+    }
+
+    pub fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; sense, media_event_pending);
+        Ok(())
     }
 
     pub fn kind(&self) -> DriveKind {

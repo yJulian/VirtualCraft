@@ -40,7 +40,9 @@ fn main() -> eframe::Result {
         centered: true,
         ..Default::default()
     };
-    eframe::run_native("VirtualCraft", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    // A package or bundle to open (double-click on a .vcraft file).
+    let open = std::env::args_os().nth(1).map(PathBuf::from);
+    eframe::run_native("VirtualCraft", options, Box::new(|cc| Ok(Box::new(App::new(cc, open)))))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,7 +137,7 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
         chrome::apply_theme(&cc.egui_ctx);
         chrome::native_window_style(cc);
 
@@ -165,7 +167,33 @@ impl App {
         };
         app.reload();
         app.selected = app.vms.first().map(|v| v.path.clone());
+        // Release builds open .vcraft packages on double-click (unless another
+        // program handles them); development builds leave the setting alone.
+        if cfg!(not(debug_assertions)) {
+            if let Err(e) = std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| vc_core::assoc::ensure(&exe)) {
+                eprintln!("File association for .vcraft: {e:#}");
+            }
+        }
+        if let Some(path) = open {
+            app.open_path(&cc.egui_ctx, path);
+        }
         app
+    }
+
+    /// Opens a package or bundle given on the command line: a package of a VM
+    /// that is already in the library just selects that VM.
+    fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(PACKAGE_EXTENSION)) {
+            if let Ok(m) = package::inspect(&path) {
+                if let Some(e) = self.vms.iter().find(|v| v.bundle.as_ref().is_ok_and(|b| b.config.id == m.vm_id)) {
+                    self.selected = Some(e.path.clone());
+                    return self.toast(format!("“{}” is already in the library", m.vm_name), false);
+                }
+            }
+            self.import_package(ctx, path);
+        } else {
+            self.open_bundle(&path);
+        }
     }
 
     fn reload(&mut self) {
@@ -569,15 +597,20 @@ impl App {
 
     fn snapshots(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, vm: &VmBundle, state: &VmState) {
         let editable = !state.is_active() && self.jobs.is_empty();
-        if state.is_active() {
+        // The native VMM snapshots a running VM live (memory included).
+        let live = state.is_active() && runtime::load(vm).is_some_and(|i| i.backend == vc_core::BackendKind::Native);
+        let can_take = (editable || live) && self.jobs.is_empty();
+        if live {
+            ui.label(RichText::new("Snapshots of the running VM include its memory: restoring one resumes the VM where it was. Shut the VM down to restore or delete snapshots.").weak());
+        } else if state.is_active() {
             ui.label(RichText::new("Shut the VM down to take, restore or delete snapshots.").weak());
         }
         ui.horizontal(|ui| {
             ui.add_enabled(
-                editable,
+                can_take,
                 egui::TextEdit::singleline(&mut self.snapshot_name).hint_text("Name of the new snapshot").desired_width(260.0),
             );
-            if ui.add_enabled(editable, egui::Button::new("📷 Take snapshot")).clicked() {
+            if ui.add_enabled(can_take, egui::Button::new("📷 Take snapshot")).clicked() {
                 let name = match self.snapshot_name.trim() {
                     "" => chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
                     n => n.to_string(),
@@ -616,6 +649,9 @@ impl App {
                     ui.add_space(depth as f32 * 18.0);
                     ui.label(RichText::new(&s.name).strong());
                     ui.label(RichText::new(s.created.with_timezone(&chrono_local()).format("%Y-%m-%d %H:%M").to_string()).weak());
+                    if s.is_live() {
+                        ui.label(RichText::new("▶ with memory").weak()).on_hover_text("Taken while the VM was running: restoring it resumes the VM at that point");
+                    }
                     if tree.current == Some(s.id) {
                         ui.label(RichText::new("◀ current state builds on this").color(Color32::from_rgb(90, 160, 230)));
                     }

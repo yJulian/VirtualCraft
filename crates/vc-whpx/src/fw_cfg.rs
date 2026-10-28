@@ -1,7 +1,11 @@
 //! QEMU-compatible firmware configuration device (`fw_cfg`, I/O 0x510/0x511).
 //! OVMF reads the memory map, CPU count, boot order and ACPI tables from it.
 
+use anyhow::Result;
+use serde_json::Value;
+
 use crate::bus::PioDevice;
+use crate::state::{load_fields, save_fields};
 
 pub const FW_CFG_PORT: u16 = 0x510;
 
@@ -68,6 +72,15 @@ impl FwCfg {
 }
 
 impl PioDevice for FwCfg {
+    fn save_state(&self) -> Option<Value> {
+        Some(save_fields!(self; selector, offset))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; selector, offset);
+        Ok(())
+    }
+
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         if offset != 1 {
             return data.fill(0);

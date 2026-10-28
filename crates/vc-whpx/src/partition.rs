@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::memory::GuestMemory;
 use crate::sys::{self, check, Api, Handle, InterruptControl, RegisterValue, RunVpExitContext};
@@ -203,6 +203,32 @@ impl Partition {
         };
         check(hr, "WHvTranslateGva")?;
         Ok((result.result_code, gpa))
+    }
+
+    /// Opaque processor state (local APIC, XSAVE area) for snapshots.
+    pub fn get_state(&self, vp: u32, kind: u32) -> Result<Vec<u8>> {
+        let get = self.api.get_virtual_processor_state.context("WHvGetVirtualProcessorState is missing (Windows 10 2004 or later needed)")?;
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let mut written = 0u32;
+            // SAFETY: buf has buf.len() writable bytes.
+            let hr = unsafe { get(self.handle, vp, kind, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut written) };
+            if hr == sys::WHV_E_INSUFFICIENT_BUFFER && buf.len() < 1 << 20 {
+                let len = (written as usize).max(buf.len() * 2);
+                buf.resize(len, 0);
+                continue;
+            }
+            check(hr, &format!("WHvGetVirtualProcessorState({kind:#x})"))?;
+            buf.truncate(written as usize);
+            return Ok(buf);
+        }
+    }
+
+    pub fn set_state(&self, vp: u32, kind: u32, data: &[u8]) -> Result<()> {
+        let set = self.api.set_virtual_processor_state.context("WHvSetVirtualProcessorState is missing (Windows 10 2004 or later needed)")?;
+        // SAFETY: data is a valid buffer of data.len() bytes.
+        let hr = unsafe { set(self.handle, vp, kind, data.as_ptr() as *const c_void, data.len() as u32) };
+        check(hr, &format!("WHvSetVirtualProcessorState({kind:#x})"))
     }
 
     pub fn api(&self) -> &'static Api {

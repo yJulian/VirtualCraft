@@ -7,12 +7,16 @@
 
 use std::sync::{Arc, Mutex};
 
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+
 use crate::ata::{AtaCommand, AtaDrive, DriveKind, STATUS_ERR, STATUS_OK};
 use crate::bus::{read_le, write_le, IrqLine};
 use crate::devices::ioapic::IoApic;
 use crate::memory::GuestMemory;
 use crate::partition::Partition;
-use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
+use crate::pci::{self, BarKind, BarSpec, PciConfig, PciDevice};
+use crate::state::{self, load_fields, save_fields};
 
 pub const MAX_PORTS: usize = 6;
 const ABAR: usize = 5;
@@ -522,6 +526,39 @@ impl PciDevice for Ahci {
 
     fn config_mut(&mut self) -> &mut PciConfig {
         &mut self.cfg
+    }
+
+    fn save_state(&self) -> Value {
+        let ports: Vec<Value> = self
+            .ports
+            .iter()
+            .map(|p| {
+                let mut s = save_fields!(p; clb, fb, is, ie, cmd, tfd, sig, sctl, serr, sact, ci, sig_fis_pending);
+                s["drive"] = p.drive.as_ref().map_or(Value::Null, AtaDrive::save_state);
+                s
+            })
+            .collect();
+        let mut s = save_fields!(self; ghc, msi_active, intx_disabled);
+        s["ports"] = json!(ports);
+        pci::with_config(s, &self.cfg)
+    }
+
+    fn restore_state(&mut self, s: &Value) -> Result<()> {
+        load_fields!(self, s; ghc, msi_active, intx_disabled);
+        let ports: Vec<Value> = state::field(s, "ports")?;
+        if ports.len() != self.ports.len() {
+            bail!("invalid AHCI state");
+        }
+        for (p, ps) in self.ports.iter_mut().zip(&ports) {
+            load_fields!(p, ps; clb, fb, is, ie, cmd, tfd, sig, sctl, serr, sact, ci, sig_fis_pending);
+            match (&mut p.drive, &ps["drive"]) {
+                (Some(d), v) if !v.is_null() => d.restore_state(v)?,
+                (None, Value::Null) => {}
+                _ => bail!("the VM state's SATA drives do not match the VM"),
+            }
+        }
+        // Interrupt path as saved (no message on restore).
+        self.cfg.restore(&s["config"])
     }
 
     fn config_changed(&mut self) {

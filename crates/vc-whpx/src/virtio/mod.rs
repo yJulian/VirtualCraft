@@ -5,11 +5,16 @@ pub mod net;
 
 use std::sync::{Arc, Mutex};
 
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 use crate::bus::{read_le, write_le};
 use crate::devices::ioapic::IoApic;
 use crate::memory::GuestMemory;
 use crate::partition::Partition;
-use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
+use crate::pci::{self, BarKind, BarSpec, PciConfig, PciDevice};
+use crate::state::{load_fields, save_fields};
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 const VENDOR_VIRTIO: u16 = 0x1AF4;
@@ -32,7 +37,7 @@ const MSIX_PBA: u64 = 0x5000;
 const NO_VECTOR: u16 = 0xFFFF;
 
 /// A split virtqueue.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Virtqueue {
     pub max_size: u16,
     pub size: u16,
@@ -178,7 +183,7 @@ pub trait VirtioDevice: Send {
     fn reset(&mut self) {}
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct MsixEntry {
     addr: u64,
     data: u32,
@@ -503,6 +508,21 @@ impl PciDevice for VirtioPci {
             }
             _ => {}
         }
+    }
+
+    fn save_state(&self) -> Value {
+        pci::with_config(
+            save_fields!(self; device_feature_sel, driver_feature_sel, driver_features, status, config_generation,
+                queue_sel, queues, config_vector, isr, msix, msix_pending),
+            &self.cfg,
+        )
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; device_feature_sel, driver_feature_sel, driver_features, status, config_generation,
+            queue_sel, queues, config_vector, isr, msix, msix_pending);
+        self.cfg.restore(&state["config"])?;
+        Ok(())
     }
 
     fn config_changed(&mut self) {

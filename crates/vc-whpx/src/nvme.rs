@@ -9,13 +9,17 @@
 
 use std::sync::{Arc, Mutex};
 
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use vc_disk::DiskImage;
 
 use crate::bus::{read_le, write_le, IrqLine};
 use crate::devices::ioapic::IoApic;
 use crate::memory::GuestMemory;
 use crate::partition::Partition;
-use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
+use crate::pci::{self, BarKind, BarSpec, PciConfig, PciDevice};
+use crate::state::{load_fields, save_fields};
 
 const BAR_SIZE: u64 = 0x4000;
 const DOORBELL_BASE: u64 = 0x1000;
@@ -55,7 +59,7 @@ const SC_INVALID_CQ: u16 = 0x100;
 const SC_INVALID_VECTOR: u16 = 0x108;
 const SC_INVALID_DELETE_SQ: u16 = 0x10C;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Sq {
     base: u64,
     entries: u32,
@@ -65,7 +69,7 @@ struct Sq {
     active: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Cq {
     base: u64,
     entries: u32,
@@ -77,7 +81,7 @@ struct Cq {
     active: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct MsixEntry {
     addr: u64,
     data: u32,
@@ -823,6 +827,16 @@ impl PciDevice for Nvme {
 
     fn config_changed(&mut self) {
         self.update_intx();
+    }
+
+    fn save_state(&self) -> Value {
+        pci::with_config(save_fields!(self; cc, csts, aqa, asq, acq, intms, sqs, cqs, msix, msix_pending, pending_aer), &self.cfg)
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; cc, csts, aqa, asq, acq, intms, sqs, cqs, msix, msix_pending, pending_aer);
+        self.cfg.restore(&state["config"])?;
+        Ok(())
     }
 
     fn bar_read(&mut self, bar: usize, off: u64, data: &mut [u8]) {

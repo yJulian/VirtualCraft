@@ -4,11 +4,13 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
+use serde_json::Value;
 
 use crate::memory::HostBuffer;
 use crate::partition::Partition;
-use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
+use crate::pci::{self, BarKind, BarSpec, PciConfig, PciDevice};
+use crate::state::{load_fields, save_fields};
 use crate::sys::map_flags;
 
 pub const VRAM_SIZE: usize = 16 << 20;
@@ -116,6 +118,29 @@ impl PciDevice for StdVga {
 
     fn config_mut(&mut self) -> &mut PciConfig {
         &mut self.cfg
+    }
+
+    fn save_state(&self) -> Value {
+        pci::with_config(save_fields!(self; dispi, vga_regs), &self.cfg)
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; dispi, vga_regs);
+        self.cfg.restore(&state["config"])?;
+        self.config_changed();
+        Ok(())
+    }
+
+    fn save_blob(&self) -> Option<Vec<u8>> {
+        Some(self.vram.to_vec())
+    }
+
+    fn restore_blob(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() != VRAM_SIZE {
+            bail!("invalid video memory in VM state");
+        }
+        self.vram.write(0, data);
+        Ok(())
     }
 
     fn config_changed(&mut self) {

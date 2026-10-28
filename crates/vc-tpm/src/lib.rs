@@ -349,6 +349,24 @@ struct Bank {
     pcrs: Vec<Vec<u8>>,
 }
 
+/// See [`Tpm::save_volatile`].
+#[derive(Serialize, Deserialize)]
+struct Volatile {
+    started: bool,
+    banks: Vec<(u16, Vec<Blob>)>,
+    pcr_update_counter: u32,
+    platform_auth: Blob,
+    platform_policy: Blob,
+    enables: [bool; 4],
+    null_seed: Blob,
+    objects: Vec<Option<Blob>>,
+    sessions: Vec<(u32, Blob)>,
+    saved_sessions: Vec<(u32, u64)>,
+    context_sequence: u64,
+    /// Milliseconds since power-on (TPMS_TIME_INFO.time).
+    time_ms: u64,
+}
+
 /// An HMAC or policy session.
 struct Session {
     auth_hash: u16,
@@ -1657,6 +1675,59 @@ impl Tpm {
         out.tpm2b(&nonce_tpm);
         self.sessions.insert(handle, Session { auth_hash, session_key, nonce_tpm, cipher, bind: bind_name, policy });
         Ok(handle)
+    }
+
+    // ------------------------------------------------------ live snapshots
+
+    /// The state a power cycle would lose (PCRs, loaded objects, sessions,
+    /// hierarchy switches), for live snapshots of the VM. The persistent
+    /// part is the state file.
+    pub fn save_volatile(&self) -> Vec<u8> {
+        let v = Volatile {
+            started: self.started,
+            banks: self.banks.iter().map(|b| (b.alg, b.pcrs.iter().cloned().map(Blob).collect())).collect(),
+            pcr_update_counter: self.pcr_update_counter,
+            platform_auth: Blob(self.platform_auth.clone()),
+            platform_policy: Blob(self.platform_policy.clone()),
+            enables: [self.ph_enable, self.sh_enable, self.eh_enable, self.ph_enable_nv],
+            null_seed: Blob(self.null_seed.clone()),
+            objects: self.objects.iter().map(|o| o.as_ref().map(|o| Blob(o.to_bytes()))).collect(),
+            sessions: self.sessions.iter().map(|(&h, s)| (h, Blob(s.to_bytes()))).collect(),
+            saved_sessions: self.saved_sessions.iter().map(|(&h, &seq)| (h, seq)).collect(),
+            context_sequence: self.context_sequence,
+            time_ms: self.power_on.elapsed().as_millis() as u64,
+        };
+        serde_json::to_vec(&v).expect("serializable TPM state")
+    }
+
+    /// Restores what [`Tpm::save_volatile`] saved (the TPM must have been
+    /// opened from the snapshot's state file).
+    pub fn restore_volatile(&mut self, data: &[u8]) -> Result<()> {
+        let v: Volatile = serde_json::from_slice(data).context("TPM snapshot state is invalid")?;
+        let invalid = || anyhow::anyhow!("TPM snapshot state is invalid");
+        self.started = v.started;
+        self.banks = v.banks.into_iter().map(|(alg, pcrs)| Bank { alg, pcrs: pcrs.into_iter().map(|b| b.0).collect() }).collect();
+        self.pcr_update_counter = v.pcr_update_counter;
+        self.platform_auth = v.platform_auth.0;
+        self.platform_policy = v.platform_policy.0;
+        [self.ph_enable, self.sh_enable, self.eh_enable, self.ph_enable_nv] = v.enables;
+        self.null_seed = v.null_seed.0;
+        self.objects = Default::default();
+        for (slot, o) in self.objects.iter_mut().zip(v.objects) {
+            *slot = match o {
+                Some(b) => Some(Object::from_bytes(&b.0).ok_or_else(invalid)?),
+                None => None,
+            };
+        }
+        self.sessions = v
+            .sessions
+            .into_iter()
+            .map(|(h, b)| Session::from_bytes(&b.0).map(|s| (h, s)).ok_or_else(invalid))
+            .collect::<Result<_>>()?;
+        self.saved_sessions = v.saved_sessions.into_iter().collect();
+        self.context_sequence = v.context_sequence;
+        self.power_on = Instant::now().checked_sub(std::time::Duration::from_millis(v.time_ms)).unwrap_or_else(Instant::now);
+        Ok(())
     }
 
     // ----------------------------------------------------------- TestParms

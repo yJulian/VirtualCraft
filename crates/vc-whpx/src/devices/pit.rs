@@ -5,8 +5,13 @@
 
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 use super::timer::Timer;
 use crate::bus::{IrqLine, PioDevice};
+use crate::state::{load_fields, save_fields};
 
 pub const PIT_PORT: u16 = 0x40;
 pub const SPEAKER_PORT: u16 = 0x61;
@@ -14,19 +19,20 @@ pub const SPEAKER_PORT: u16 = 0x61;
 pub const PIT_GSI: u8 = 2;
 const PIT_HZ: u64 = 1_193_182;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Access {
     Lo,
     Hi,
     LoHi,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Channel {
     mode: u8,
     access: Access,
     reload: u32,
     /// When counting started (None: not yet loaded or gate low).
+    #[serde(with = "crate::state::age_opt")]
     start: Option<Instant>,
     latch: Option<u16>,
     status_latch: Option<u8>,
@@ -114,12 +120,20 @@ impl Pit {
         let c = &mut self.channels[ch];
         c.start = c.gate.then(Instant::now);
         if ch == 0 {
-            let c = self.channels[0];
-            match c.start {
-                Some(start) if c.periodic() => self.timer.arm(start + c.period(), Some(c.period())),
-                Some(start) if c.mode == 0 || c.mode == 4 => self.timer.arm(start + c.period(), None),
-                _ => self.timer.disarm(),
+            self.arm_timer();
+        }
+    }
+
+    /// Programs the IRQ 0 timer from channel 0's state.
+    fn arm_timer(&self) {
+        let c = self.channels[0];
+        match c.start {
+            Some(start) if c.periodic() => self.timer.arm(start + c.period(), Some(c.period())),
+            // A one-shot count that already expired does not fire again.
+            Some(start) if (c.mode == 0 || c.mode == 4) && start + c.period() > Instant::now() => {
+                self.timer.arm(start + c.period(), None)
             }
+            _ => self.timer.disarm(),
         }
     }
 
@@ -217,6 +231,16 @@ impl Pit {
 }
 
 impl PioDevice for Pit {
+    fn save_state(&self) -> Option<Value> {
+        Some(save_fields!(self; channels, speaker))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; channels, speaker);
+        self.arm_timer();
+        Ok(())
+    }
+
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         data.fill(0);
         data[0] = match offset {

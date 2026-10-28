@@ -6,6 +6,7 @@
 //! ├── vm.toml          configuration
 //! ├── disks/           disk images (vhdx, qcow2, ...)
 //! ├── nvram/           UEFI variable store, TPM state
+//! ├── snapshots/       machine state (memory, devices) of live snapshots
 //! └── .runtime/        transient state of a running VM (never packaged)
 //! ```
 
@@ -22,6 +23,7 @@ pub const CONFIG_FILE: &str = "vm.toml";
 pub const RUNTIME_DIR: &str = ".runtime";
 pub const DISKS_DIR: &str = "disks";
 pub const NVRAM_DIR: &str = "nvram";
+pub const SNAPSHOTS_DIR: &str = "snapshots";
 pub const TPM_STATE_FILE: &str = "tpm2.json";
 
 #[derive(Debug, Clone)]
@@ -92,6 +94,11 @@ impl VmBundle {
 
     pub fn nvram_dir(&self) -> PathBuf {
         self.root.join(NVRAM_DIR)
+    }
+
+    /// Machine states of live snapshots.
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.root.join(SNAPSHOTS_DIR)
     }
 
     /// Persistent state of the VM's TPM 2.0.

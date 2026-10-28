@@ -813,3 +813,31 @@ fn ek_certificates() {
     p.tpm2b(b"x").u16(0);
     assert_eq!(call(&mut t, 0x137, &[RH_PLATFORM, EK_CERT_RSA_INDEX], &[Auth::Pw(b"")], &p.buf).unwrap_err(), rc::NV_LOCKED);
 }
+
+#[test]
+fn volatile_state_survives_save_and_restore() {
+    let dir = std::env::temp_dir().join(format!("vc-tpm-vol-{}", std::process::id()));
+    let path = dir.join("tpm2.json");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut t = Tpm::open(Some(&path)).unwrap();
+    t.execute(&cmd(0x144, &[], false, &[0, 0]), 0);
+    let mut p = Writer::default();
+    p.tpm2b(b"measured");
+    assert_eq!(rc_of(&t.execute(&cmd(0x13C, &[7], true, &p.buf), 0)), 0);
+    let pcr7 = pcr_read(&mut t, ALG_SHA256, 7);
+    let srk = srk(&mut t);
+    let s = start_session(&mut t, 1);
+    call(&mut t, 0x16B, &[s], &[], &[]).unwrap();
+    let digest = policy_digest(&mut t, s);
+    let saved = t.save_volatile();
+    drop(t);
+
+    // A new TPM process on the same state file, as after loading a VM snapshot.
+    let mut t = Tpm::open(Some(&path)).unwrap();
+    t.restore_volatile(&saved).unwrap();
+    assert_eq!(pcr_read(&mut t, ALG_SHA256, 7), pcr7);
+    assert_eq!(policy_digest(&mut t, s), digest);
+    assert!(call(&mut t, 0x173, &[srk], &[], &[]).is_ok(), "loaded objects are back");
+    assert_eq!(rc_of(&t.execute(&cmd(0x144, &[], false, &[0, 0]), 0)), rc::INITIALIZE, "still started");
+    std::fs::remove_dir_all(dir).unwrap();
+}

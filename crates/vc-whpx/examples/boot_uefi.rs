@@ -9,7 +9,8 @@
 //! `VC_INPUT_DELAY` seconds on the serial console), `VC_KEYS`
 //! ("5:spc;30:ret,tab" – at second 5 press space, at 30 Enter then Tab),
 //! `VC_SHOTS=<n>` (additional screenshot every n seconds, numbered), `VC_KEYS_AFTER=<text>`
-//! (`VC_KEYS` times count from the first serial output containing the text).
+//! (`VC_KEYS` times count from the first serial output containing the text),
+//! `VC_SAVE=<seconds>:<file>` (save the VM state then and continue), `VC_RESTORE=<file>` (start from a saved state).
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -141,6 +142,20 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    if let Some((secs, path)) = env("VC_SAVE").as_deref().and_then(|v| v.split_once(':')) {
+        let (secs, path): (u64, String) = (secs.parse()?, path.into());
+        let current = current.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            if let Some(vm) = current.lock().unwrap().clone() {
+                let t = Instant::now();
+                let result = vm.pause_sync().and_then(|_| vm.save_state(path.as_ref()));
+                eprintln!("\n[state saved in {:?}: {result:?}]", t.elapsed());
+                vm.resume();
+            }
+        });
+    }
+    let mut restore = env("VC_RESTORE");
     loop {
         let vm = Vm::new(&VmSpec {
             uuid: [9; 16],
@@ -175,6 +190,11 @@ fn main() -> anyhow::Result<()> {
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
             tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()), ek_ca: env("VC_TPM_CA").map(Into::into) }),
         })?;
+        if let Some(path) = restore.take() {
+            let t = Instant::now();
+            vm.restore_state(path.as_ref())?;
+            eprintln!("[state restored in {:?}]", t.elapsed());
+        }
         *current.lock().unwrap() = Some(vm.clone());
         vm.start()?;
         let reason = vm.wait();

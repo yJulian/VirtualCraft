@@ -3,7 +3,8 @@
 //!
 //! Environment: `VC_CPUS` (vCPU count), `VC_MEM` (MiB, default 512), `VC_DISK` (attach .vhdx/.img),
 //! `VC_FB` (enable framebuffer), `VC_NET` (NAT network), `VC_NIC=e1000`, `VC_SATA` (disk on AHCI), `VC_NVME` (disk on NVMe), `VC_TPM` (TPM 2.0: `1` or a state file),
-//! `VC_INPUT` ("cmd1;cmd2" typed after `VC_INPUT_DELAY` s, default 3).
+//! `VC_INPUT` ("cmd1;cmd2" typed after `VC_INPUT_DELAY` s, default 3),
+//! `VC_SAVE=<seconds>:<file>` (save the VM state then and continue), `VC_RESTORE=<file>` (start from a saved state).
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -56,7 +57,32 @@ fn main() -> anyhow::Result<()> {
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
             tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()), ek_ca: env("VC_TPM_CA").map(Into::into) }),
     })?;
+    if let Some(path) = env("VC_RESTORE") {
+        let t = std::time::Instant::now();
+        vm.restore_state(path.as_ref())?;
+        eprintln!("[state restored in {:?}]", t.elapsed());
+    }
     vm.start()?;
+    if let Some((secs, path)) = env("VC_SAVE").as_deref().and_then(|v| v.split_once(':')) {
+        let (secs, path): (u64, String) = (secs.parse()?, path.into());
+        let vm = vm.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            let t = std::time::Instant::now();
+            let result = vm.pause_sync().and_then(|_| vm.save_state(path.as_ref()));
+            eprintln!("\n[state saved in {:?}: {result:?}]", t.elapsed());
+            vm.resume();
+        });
+    }
+    if let Some(secs) = env("VC_PEEK").and_then(|v| v.parse::<u64>().ok()) {
+        let vm = vm.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+                eprint!("\n[peek]\n{}", vm.debug_cpus());
+            }
+        });
+    }
     if let Some(script) = env("VC_INPUT") {
         let delay: u64 = env("VC_INPUT_DELAY").and_then(|v| v.parse().ok()).unwrap_or(3);
         let vm = vm.clone();

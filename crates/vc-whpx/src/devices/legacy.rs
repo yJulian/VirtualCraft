@@ -3,8 +3,12 @@
 
 use std::time::Instant;
 
+use anyhow::Result;
+use serde_json::{json, Value};
+
 use crate::acpi::{PM1_CNT_OFFSET, PM1_EVT_OFFSET, PM_TMR_OFFSET, S5_SLEEP_TYPE};
 use crate::bus::{read_le, write_le, IrqLine, PioDevice};
+use crate::state::{self, load_fields, save_fields};
 
 pub type EventHandler = Box<dyn Fn() + Send>;
 
@@ -64,6 +68,18 @@ impl AcpiPm {
 }
 
 impl PioDevice for AcpiPm {
+    fn save_state(&self) -> Option<Value> {
+        let mut s = save_fields!(self; status, enable, control);
+        s["timer_ns"] = json!(self.start.elapsed().as_nanos() as u64);
+        Some(s)
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; status, enable, control);
+        self.start = state::instant_aged(state::field(state, "timer_ns")?);
+        Ok(())
+    }
+
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         if (PM_TMR_OFFSET..PM_TMR_OFFSET + 4).contains(&offset) {
             let shift = (offset - PM_TMR_OFFSET) * 8;
@@ -109,6 +125,15 @@ pub struct Pic {
 }
 
 impl PioDevice for Pic {
+    fn save_state(&self) -> Option<Value> {
+        Some(save_fields!(self; imr))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; imr);
+        Ok(())
+    }
+
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         data.fill(0);
         if offset == 1 {

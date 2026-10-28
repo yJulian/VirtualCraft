@@ -39,7 +39,8 @@ virtualcraft-cli create "Mini" --kernel vmlinuz --initrd initramfs --copy-boot `
 virtualcraft-cli pack Alpine -o alpine.vcraft --compress
 virtualcraft-cli run alpine.vcraft --console # imports if necessary and starts
 
-# Snapshots (VM powered off): save, go back, delete
+# Snapshots: save, go back, delete (a running VM on the native backend keeps running,
+# its memory is saved too and restoring resumes it there)
 virtualcraft-cli snapshot create Alpine "Clean install"
 virtualcraft-cli snapshot list Alpine
 virtualcraft-cli snapshot restore Alpine "Clean install"
@@ -86,6 +87,7 @@ code. A new backend (e.g. Hyper-V/WMI or libvirt) only has to implement `vc_core
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP), linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
 | Network | built-in NAT like QEMU's “user” network: DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
 | TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json` |
+| Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC via `WHvGetVirtualProcessorState`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
 
 ISO images are attached natively to an ATAPI DVD drive on the AHCI controller; OVMF boots them via El Torito.
@@ -136,7 +138,8 @@ Name.vcvm/
 ├── vm.toml        configuration (paths relative to the bundle)
 ├── disks/         disk images (VHDX, RAW, …)
 ├── boot/          kernel/initrd for direct boot
-├── nvram/         UEFI variables (efivars.fd)
+├── nvram/         UEFI variables (efivars.fd), TPM state
+├── snapshots/     machine state of live snapshots (`<id>.vmstate`)
 ├── snapshots.toml snapshot tree (only if the VM has snapshots)
 └── .runtime/      runtime data (runtime.json, logs) – never packed
 ```
@@ -146,8 +149,8 @@ A bundle can be copied to a USB stick and added there via *File → Open VM bund
 
 ### Snapshots
 
-A snapshot saves all writable disks and the UEFI variables of a powered-off VM (GUI tab *Snapshots*
-or `virtualcraft-cli snapshot`). Each disk's current file is frozen as `disks/<name>.<id>.vhdx`, and
+A snapshot saves all writable disks, the UEFI variables and the TPM state (GUI tab *Snapshots* or
+`virtualcraft-cli snapshot`). Each disk's current file is frozen as `disks/<name>.<id>.vhdx`, and
 the VM continues on a new differencing VHDX under the original name, so `vm.toml` never changes:
 
 ```
@@ -160,7 +163,14 @@ Snapshots form a tree: restoring an older one and taking a new snapshot starts a
 a snapshot merges its data into everything that builds on it, so no other state changes. The
 differencing disks are regular Windows VHDX files (parent locator with relative path), which the
 native backend and Hyper-V open directly; QEMU cannot run VMs with snapshots. Snapshots need VHDX
-disks inside the bundle; they do not include the guest's memory.
+disks inside the bundle.
+
+Snapshots of a **running** VM (native backend) are live: the VM pauses for about a second per GiB of used
+memory, its complete machine state goes into `snapshots/<id>.vmstate`, the disks are frozen as above and
+the VM continues. Restoring such a snapshot (VM powered off) makes the next start resume exactly there
+instead of booting – applications, open files and the guest clock continue from that moment; network
+connections to the outside are gone. The state only fits the hardware it was taken with: after changing
+CPUs, memory or devices the VM boots normally. Restore and delete need the VM powered off.
 
 ### Package (`*.vcraft`)
 
@@ -176,6 +186,10 @@ checksums.sha256            SHA-256 of all files – always last, verified on im
 Disks, kernel and initrd located outside the bundle are embedded when packing. A package
 therefore always contains everything needed. On import, paths are checked for safety (no `..`),
 checksums are verified, and a new ID is generated if the VM ID already exists.
+
+On Windows the GUI opens `.vcraft` files on double-click: it registers itself for the current user on
+start unless another program handles the extension (`virtualcraft-cli associate [--remove]` to set or
+remove it explicitly). Opening a package of a VM that is already in the library just selects it.
 
 ### Library / portable mode
 
@@ -198,6 +212,8 @@ cargo run -p vc-whpx --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.
 #   VC_TRACE=<n> logs the first n VM exits plus flash and virtio-blk accesses,
 #   VC_TRACE_AHCI all AHCI commands and interrupts; VC_TPM=1|<state.json> adds a TPM 2.0,
 #   VC_TRACE_TPM logs every TPM command with its response code, VC_TPM_CA=<dir> EK certificates from that CA
+#   Both: VC_SAVE=<seconds>:<file> saves the machine state then (VM continues), VC_RESTORE=<file> starts from
+#   it, VC_PEEK=<n> prints RIP/TSC/activity of every vCPU every n seconds, VC_TRACE_STATE logs saved registers
 cargo run -p vc-tpm --example mssim -- [state.json] [port] [CA dir]   # TPM for tpm2-tools: -T mssim:host=127.0.0.1
 cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX interop tests
 ```
@@ -207,4 +223,3 @@ cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX int
 1. USB passthrough / more USB devices
 2. Secure Boot (OVMF build with Secure Boot, without SMM)
 3. KVM backend for Linux hosts (same device model as vc-whpx)
-4. Live snapshots (including guest memory), file association for `.vcraft`

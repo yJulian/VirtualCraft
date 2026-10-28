@@ -7,10 +7,12 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
 use vc_tpm::{EkCa, Tpm};
 
 use crate::bus::{read_le, write_le, MmioDevice};
+use crate::state::{self, load_fields, save_fields};
 
 pub const TPM_CRB_BASE: u64 = 0xFED4_0000;
 pub const TPM_CRB_SIZE: u64 = 0x1000;
@@ -103,6 +105,18 @@ impl TpmCrb {
 }
 
 impl MmioDevice for TpmCrb {
+    fn save_state(&self) -> Option<Value> {
+        let mut s = save_fields!(self; assigned, idle, cancel, buffer);
+        s["tpm"] = json!(String::from_utf8(self.tpm.save_volatile()).expect("JSON"));
+        Some(s)
+    }
+
+    fn restore_state(&mut self, s: &Value) -> Result<()> {
+        load_fields!(self, s; assigned, idle, cancel, buffer);
+        let tpm: String = state::field(s, "tpm")?;
+        self.tpm.restore_volatile(tpm.as_bytes()).context("TPM")
+    }
+
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) {
         if offset >= BUFFER {
             let start = (offset - BUFFER) as usize;

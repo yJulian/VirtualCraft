@@ -2,18 +2,51 @@
 
 use std::sync::{Arc, Mutex};
 
+use anyhow::Result;
+use serde_json::Value;
+
 use crate::devices::ioapic::IoApic;
 use crate::pci::PciBus;
 
 pub trait PioDevice: Send {
     fn pio_read(&mut self, offset: u16, data: &mut [u8]);
     fn pio_write(&mut self, offset: u16, data: &[u8]);
+
+    /// Register state for live snapshots (`None`: nothing to save).
+    fn save_state(&self) -> Option<Value> {
+        None
+    }
+
+    fn restore_state(&mut self, _state: &Value) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub trait MmioDevice: Send {
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]);
     fn mmio_write(&mut self, offset: u64, data: &[u8]);
+
+    /// Register state for live snapshots (`None`: nothing to save).
+    fn save_state(&self) -> Option<Value> {
+        None
+    }
+
+    fn restore_state(&mut self, _state: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    /// Bulk contents (flash) saved next to the register state.
+    fn save_blob(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn restore_blob(&mut self, _data: &[u8]) -> Result<()> {
+        Ok(())
+    }
 }
+
+pub type PioRef = Arc<Mutex<dyn PioDevice>>;
+pub type MmioRef = Arc<Mutex<dyn MmioDevice>>;
 
 struct PioEntry {
     base: u16,
@@ -46,6 +79,20 @@ impl Bus {
 
     pub fn add_mmio(&mut self, base: u64, len: u64, dev: Arc<Mutex<dyn MmioDevice>>) {
         self.mmio.push(MmioEntry { base, len, dev });
+    }
+
+    /// Port devices by base port (for snapshots).
+    pub fn pio_devices(&self) -> impl Iterator<Item = (u16, &PioRef)> {
+        self.pio.iter().map(|e| (e.base, &e.dev))
+    }
+
+    /// Memory-mapped devices by base address (for snapshots).
+    pub fn mmio_devices(&self) -> impl Iterator<Item = (u64, &MmioRef)> {
+        self.mmio.iter().map(|e| (e.base, &e.dev))
+    }
+
+    pub fn pci(&self) -> Option<&Arc<PciBus>> {
+        self.pci.as_ref()
     }
 
     /// Reads from an I/O port; unclaimed ports float high (0xFF).

@@ -3,7 +3,11 @@
 
 use std::sync::Arc;
 
+use anyhow::Result;
+use serde_json::Value;
+
 use crate::bus::{read_le, write_le, MmioDevice};
+use crate::state::{load_fields, save_fields};
 use crate::partition::Partition;
 
 pub const IOAPIC_BASE: u64 = 0xFEC0_0000;
@@ -159,6 +163,15 @@ impl IoApic {
 }
 
 impl MmioDevice for IoApic {
+    fn save_state(&self) -> Option<Value> {
+        Some(save_fields!(self; id, select, redirection, pending, lines))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; id, select, redirection, pending, lines);
+        Ok(())
+    }
+
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) {
         let value = match offset {
             0x00 => self.select as u64,

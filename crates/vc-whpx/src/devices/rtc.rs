@@ -5,8 +5,12 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+
 use super::timer::Timer;
 use crate::bus::{IrqLine, PioDevice};
+use crate::state::{self, load_fields, save_fields};
 
 pub const RTC_PORT: u16 = 0x70;
 pub const RTC_IRQ: u8 = 8;
@@ -169,6 +173,25 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 impl PioDevice for Rtc {
+    fn save_state(&self) -> Option<Value> {
+        let mut s = save_fields!(self; index, offset);
+        s["nvram"] = json!(self.nvram.to_vec());
+        s["flags"] = json!(self.flags.load(Ordering::SeqCst));
+        Some(s)
+    }
+
+    fn restore_state(&mut self, s: &Value) -> Result<()> {
+        load_fields!(self, s; index, offset);
+        let nvram: Vec<u8> = state::field(s, "nvram")?;
+        if nvram.len() != self.nvram.len() {
+            bail!("invalid CMOS contents in VM state");
+        }
+        self.nvram.copy_from_slice(&nvram);
+        self.flags.store(state::field(s, "flags")?, Ordering::SeqCst);
+        self.update_periodic();
+        Ok(())
+    }
+
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         data.fill(0);
         if offset != 1 {

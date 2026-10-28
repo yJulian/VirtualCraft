@@ -42,6 +42,8 @@ mod nvme;
 #[cfg(windows)]
 mod smbios;
 #[cfg(windows)]
+mod state;
+#[cfg(windows)]
 mod tpm;
 #[cfg(windows)]
 mod usb;
@@ -61,6 +63,8 @@ pub mod partition;
 pub mod sys;
 #[cfg(windows)]
 pub mod vm;
+#[cfg(windows)]
+mod vmstate;
 #[cfg(windows)]
 mod flash;
 #[cfg(windows)]

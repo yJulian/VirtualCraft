@@ -1,5 +1,7 @@
-//! Snapshots: saved states of a powered-off VM's disks, UEFI variables and
-//! TPM.
+//! Snapshots: saved states of a VM's disks, UEFI variables and TPM. Running
+//! VMs on the native backend are snapshotted live by their VM process,
+//! which also saves memory and device state; restoring such a snapshot
+//! resumes the VM where it was at its next start.
 //!
 //! Each snapshot freezes the current file of every writable disk (renamed to
 //! `<stem>.<id>.vhdx`) and the VM continues on a new differencing VHDX under
@@ -33,6 +35,9 @@ pub struct SnapshotTree {
     /// Snapshot the current state builds on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<Uuid>,
+    /// Live snapshot whose machine state the next start resumes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Uuid>,
     #[serde(default, rename = "snapshot")]
     pub snapshots: Vec<Snapshot>,
 }
@@ -53,6 +58,27 @@ pub struct Snapshot {
     /// Copy of the TPM state, if the VM had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tpm: Option<PathBuf>,
+    /// Machine state (memory, processors, devices) of a live snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PathBuf>,
+}
+
+impl Snapshot {
+    /// Taken while the VM was running (restoring it resumes the VM).
+    pub fn is_live(&self) -> bool {
+        self.state.is_some()
+    }
+}
+
+/// The running VM's side of a live snapshot (implemented by the native VMM;
+/// the VM is paused meanwhile).
+pub trait LiveVm {
+    /// Writes the complete machine state: processors, memory, devices.
+    fn save_state(&mut self, path: &Path) -> Result<()>;
+    /// Flushes and closes the writable disk images.
+    fn release_disks(&mut self) -> Result<()>;
+    /// Opens the disk images again (by then the new differencing files).
+    fn reopen_disks(&mut self) -> Result<()>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,13 +192,79 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Takes a snapshot of the (powered-off) VM.
+/// Takes a snapshot. A running VM (native backend) is snapshotted live by
+/// its VM process, including memory and device state.
 pub fn create(vm: &VmBundle, name: &str) -> Result<Snapshot> {
-    ensure_stopped(vm)?;
+    if runtime::state(vm).is_active() {
+        let id: Uuid = runtime::live_snapshot(vm, name)?.parse().context("invalid snapshot ID")?;
+        return load(vm)?.get(id).cloned().context("the VM process did not record the snapshot");
+    }
+    take(vm, name, None)
+}
+
+/// Takes a live snapshot from inside the VM process (see [`LiveVm`]).
+pub fn create_live(vm: &VmBundle, name: &str, live: &mut dyn LiveVm) -> Result<Snapshot> {
+    take(vm, name, Some(live))
+}
+
+/// Path of the machine state the next start should resume from (set by
+/// restoring a live snapshot). Reading it clears it: it applies once.
+pub fn take_resume_state(vm: &VmBundle) -> Result<Option<PathBuf>> {
+    let mut tree = load(vm)?;
+    let Some(id) = tree.resume.take() else { return Ok(None) };
+    save(vm, &tree)?;
+    Ok(tree.get(id).and_then(|s| s.state.as_ref()).map(|p| vm.resolve(p)))
+}
+
+fn take(vm: &VmBundle, name: &str, mut live: Option<&mut dyn LiveVm>) -> Result<Snapshot> {
+    if live.is_none() {
+        ensure_stopped(vm)?;
+    }
     let mut tree = load(vm)?;
     let disks = snapshot_disks(vm)?;
     let id = Uuid::new_v4();
     let tag = &id.simple().to_string()[..8];
+
+    // Live: machine state first, then the disk files are released so that
+    // they can be renamed; they are reopened whatever happens.
+    let mut state = None;
+    if let Some(l) = live.as_deref_mut() {
+        fs::create_dir_all(vm.snapshots_dir())?;
+        let path = vm.snapshots_dir().join(format!("{tag}.vmstate"));
+        if let Err(e) = l.save_state(&path) {
+            let _ = fs::remove_file(&path);
+            return Err(e.context("save the machine state"));
+        }
+        if let Err(e) = l.release_disks() {
+            let _ = l.reopen_disks();
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        state = Some(path);
+    }
+    let result = freeze(vm, &mut tree, &disks, id, tag, name, state.as_deref());
+    if let Some(l) = live {
+        let reopened = l.reopen_disks();
+        if result.is_err() {
+            if let Some(p) = &state {
+                let _ = fs::remove_file(p);
+            }
+        }
+        reopened.context("reopen the disks after the snapshot")?;
+    }
+    result
+}
+
+/// Freezes the disks and copies firmware and TPM state for snapshot `id`.
+fn freeze(
+    vm: &VmBundle,
+    tree: &mut SnapshotTree,
+    disks: &[PathBuf],
+    id: Uuid,
+    tag: &str,
+    name: &str,
+    state: Option<&Path>,
+) -> Result<Snapshot> {
 
     // Freeze every disk; undo the ones already done if one fails.
     let mut frozen: Vec<SnapshotDisk> = Vec::new();
@@ -183,7 +275,7 @@ pub fn create(vm: &VmBundle, name: &str) -> Result<Snapshot> {
             let _ = fs::rename(&layer, &disk);
         }
     };
-    for disk in &disks {
+    for disk in disks {
         let path = vm.resolve(disk);
         let stem = path.file_stem().context("disk without file name")?.to_string_lossy().into_owned();
         let layer = path.with_file_name(format!("{stem}.{tag}.vhdx"));
@@ -235,10 +327,11 @@ pub fn create(vm: &VmBundle, name: &str) -> Result<Snapshot> {
         disks: frozen,
         nvram,
         tpm,
+        state: state.map(|p| vm.relativize(p)),
     };
     tree.snapshots.push(snapshot.clone());
     tree.current = Some(id);
-    save(vm, &tree)?;
+    save(vm, tree)?;
     Ok(snapshot)
 }
 
@@ -264,6 +357,7 @@ pub fn restore(vm: &VmBundle, id: Uuid) -> Result<()> {
         fs::copy(vm.resolve(tpm), vm.tpm_state_path()).context("restore TPM state")?;
     }
     tree.current = Some(id);
+    tree.resume = snapshot.is_live().then_some(id);
     save(vm, &tree)
 }
 
@@ -299,8 +393,11 @@ pub fn delete(vm: &VmBundle, id: Uuid) -> Result<()> {
             fs::remove_file(&layer).with_context(|| format!("remove {}", layer.display()))?;
         }
     }
-    for copy in snapshot.nvram.iter().chain(&snapshot.tpm) {
+    for copy in snapshot.nvram.iter().chain(&snapshot.tpm).chain(&snapshot.state) {
         let _ = fs::remove_file(vm.resolve(copy));
+    }
+    if tree.resume == Some(id) {
+        tree.resume = None;
     }
 
     for s in &mut tree.snapshots {
@@ -404,6 +501,56 @@ mod tests {
         assert_eq!(fs::read_to_string(vm.nvram_dir().join(NVRAM_FILE)).unwrap(), "vars-a");
         delete(&vm, a.id).unwrap();
         assert_eq!(fs::read_dir(vm.nvram_dir()).unwrap().count(), 2, "copies removed");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Stands in for the VM process: records the calls and checks that the
+    /// disk is closed while it gets frozen.
+    struct FakeVm<'a> {
+        vm: &'a VmBundle,
+        calls: Vec<&'static str>,
+    }
+
+    impl LiveVm for FakeVm<'_> {
+        fn save_state(&mut self, path: &Path) -> Result<()> {
+            self.calls.push("save");
+            fs::write(path, "machine state")?;
+            Ok(())
+        }
+        fn release_disks(&mut self) -> Result<()> {
+            self.calls.push("release");
+            Ok(())
+        }
+        fn reopen_disks(&mut self) -> Result<()> {
+            self.calls.push("reopen");
+            // The current disk is now a differencing file on the frozen layer.
+            assert!(vc_disk::vhdx::parent_of(&self.vm.root.join("disks/disk0.vhdx"))?.is_some());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn live_snapshot_resumes_once() {
+        let (tmp, vm) = bundle_with_disk();
+        write(&vm, b"live.");
+        let mut fake = FakeVm { vm: &vm, calls: Vec::new() };
+        let s = create_live(&vm, "Running", &mut fake).unwrap();
+        assert_eq!(fake.calls, ["save", "release", "reopen"]);
+        assert!(s.is_live());
+        let state = vm.resolve(s.state.as_ref().unwrap());
+        assert_eq!(fs::read_to_string(&state).unwrap(), "machine state");
+
+        write(&vm, b"later");
+        assert_eq!(take_resume_state(&vm).unwrap(), None, "nothing to resume before a restore");
+        restore(&vm, s.id).unwrap();
+        assert_eq!(read(&vm), b"live.");
+        assert_eq!(take_resume_state(&vm).unwrap(), Some(state.clone()));
+        assert_eq!(take_resume_state(&vm).unwrap(), None, "resumes only once");
+
+        restore(&vm, s.id).unwrap();
+        delete(&vm, s.id).unwrap();
+        assert!(!state.exists(), "machine state removed with the snapshot");
+        assert_eq!(load(&vm).unwrap().resume, None);
         fs::remove_dir_all(tmp).unwrap();
     }
 

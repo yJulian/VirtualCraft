@@ -3,7 +3,11 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+
 use crate::bus::{read_le, write_le, PioDevice};
+use crate::state::{load_fields, save_fields};
 
 pub const CONFIG_ADDRESS_PORT: u16 = 0xCF8;
 /// PIIX reset control register (byte access at 0xCF9).
@@ -213,6 +217,20 @@ impl PciConfig {
     pub fn raw_mut(&mut self) -> &mut [u8; 256] {
         &mut self.data
     }
+
+    /// Register contents for snapshots (layout and write masks are fixed).
+    pub fn save(&self) -> Value {
+        json!(self.data.to_vec())
+    }
+
+    pub fn restore(&mut self, state: &Value) -> Result<()> {
+        let data: Vec<u8> = serde_json::from_value(state.clone())?;
+        if data.len() != 256 {
+            bail!("invalid PCI configuration space in VM state");
+        }
+        self.data.copy_from_slice(&data);
+        Ok(())
+    }
 }
 
 pub trait PciDevice: Send {
@@ -236,6 +254,33 @@ pub trait PciDevice: Send {
     }
 
     fn bar_write(&mut self, _bar: usize, _offset: u64, _data: &[u8]) {}
+
+    /// State for live snapshots: the configuration space; devices with
+    /// registers of their own add them (see [`with_config`]).
+    fn save_state(&self) -> Value {
+        json!({ "config": self.config().save() })
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        self.config_mut().restore(&state["config"])?;
+        self.config_changed();
+        Ok(())
+    }
+
+    /// Bulk contents (video memory) saved next to the register state.
+    fn save_blob(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn restore_blob(&mut self, _data: &[u8]) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Adds the configuration space to a device's register state.
+pub fn with_config(mut state: Value, cfg: &PciConfig) -> Value {
+    state["config"] = cfg.save();
+    state
 }
 
 /// A device with only configuration space (chipset functions).
@@ -323,7 +368,8 @@ impl PciBus {
         bus
     }
 
-    fn refresh_windows(&self) {
+    /// Recomputes the decoded BARs (after configuration changes or a restore).
+    pub fn refresh_windows(&self) {
         let mut windows = Vec::new();
         for (slot, s) in self.slots.iter().enumerate() {
             let dev = s.dev.lock().unwrap();
@@ -375,6 +421,10 @@ impl PciBus {
         let Some(w) = self.find(port as u64, true) else { return false };
         self.slots[w.slot].dev.lock().unwrap().bar_write(w.bar, port as u64 - w.start, data);
         true
+    }
+
+    pub fn slots(&self) -> &[PciSlot] {
+        &self.slots
     }
 
     fn slot(&self, devfn: u8) -> Option<&PciSlot> {
@@ -465,6 +515,15 @@ impl PciConfigPorts {
 }
 
 impl PioDevice for PciConfigPorts {
+    fn save_state(&self) -> Option<Value> {
+        Some(save_fields!(self; address))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; address);
+        Ok(())
+    }
+
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
         match offset {
             0 if data.len() == 4 => write_le(data, self.address as u64),

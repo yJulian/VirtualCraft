@@ -131,6 +131,14 @@ pub mod reg {
     pub const DELIVERABILITY_NOTIFICATIONS: u32 = 0x8000_0004;
 }
 
+/// WHV_VIRTUAL_PROCESSOR_STATE_TYPE values.
+pub mod vp_state {
+    pub const INTERRUPT_CONTROLLER: u32 = 0x0000_1000;
+    pub const XSAVE: u32 = 0x0000_1001;
+}
+
+pub const WHV_E_INSUFFICIENT_BUFFER: Hresult = 0x8037_0301u32 as i32;
+
 pub mod interrupt_type {
     pub const FIXED: u64 = 0;
     pub const NMI: u64 = 4;
@@ -395,6 +403,10 @@ pub struct Api {
     pub request_interrupt: unsafe extern "system" fn(Handle, *const InterruptControl, u32) -> Hresult,
     pub translate_gva:
         unsafe extern "system" fn(Handle, u32, u64, u32, *mut TranslateGvaResult, *mut u64) -> Hresult,
+    /// Windows 10 2004 and later (live snapshots).
+    pub get_virtual_processor_state:
+        Option<unsafe extern "system" fn(Handle, u32, u32, *mut c_void, u32, *mut u32) -> Hresult>,
+    pub set_virtual_processor_state: Option<unsafe extern "system" fn(Handle, u32, u32, *const c_void, u32) -> Hresult>,
 
     pub emulator_create: unsafe extern "system" fn(*const EmulatorCallbacks, *mut Handle) -> Hresult,
     pub emulator_destroy: unsafe extern "system" fn(Handle) -> Hresult,
@@ -462,6 +474,8 @@ fn load() -> Result<Api, String> {
             set_virtual_processor_registers: symbol(hv, "WHvSetVirtualProcessorRegisters")?,
             request_interrupt: symbol(hv, "WHvRequestInterrupt")?,
             translate_gva: symbol(hv, "WHvTranslateGva")?,
+            get_virtual_processor_state: symbol(hv, "WHvGetVirtualProcessorState").ok(),
+            set_virtual_processor_state: symbol(hv, "WHvSetVirtualProcessorState").ok(),
             emulator_create: symbol(emu, "WHvEmulatorCreateEmulator")?,
             emulator_destroy: symbol(emu, "WHvEmulatorDestroyEmulator")?,
             emulator_try_io: symbol(emu, "WHvEmulatorTryIoEmulation")?,

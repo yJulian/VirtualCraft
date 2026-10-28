@@ -41,6 +41,7 @@ use crate::partition::{Partition, PartitionOptions};
 use crate::pci::{self, PciBus, PciConfigPorts, PciDevice, PciSlot};
 use crate::sys::{self, exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
 use crate::vga::StdVga;
+use crate::vmstate::DiskSlot;
 use crate::virtio::blk::Block;
 use crate::virtio::net::{Net, RxQueue};
 use crate::virtio::VirtioPci;
@@ -172,26 +173,33 @@ pub enum RunState {
     Stopping,
 }
 
+struct ControlState {
+    run: RunState,
+    reason: Option<StopReason>,
+    /// vCPU threads still running, and how many of them wait while paused.
+    alive: u32,
+    parked: u32,
+}
+
 struct Control {
-    /// Run state and stop reason.
-    state: Mutex<(RunState, Option<StopReason>)>,
+    state: Mutex<ControlState>,
     cv: Condvar,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     // Field order matters for drop: devices (holding partition references)
     // first, then the partition, then guest memory.
-    bus: Bus,
-    ioapic: Arc<Mutex<IoApic>>,
-    partition: Arc<Partition>,
+    pub(crate) bus: Bus,
+    pub(crate) ioapic: Arc<Mutex<IoApic>>,
+    pub(crate) partition: Arc<Partition>,
     control: Control,
-    cpus: u32,
+    pub(crate) cpus: u32,
     tsc_hz: u64,
     apic_hz: u64,
     /// Set once the host asked for a graceful shutdown: the guest's
     /// Ctrl+Alt+Del reboot then counts as power off.
     shutdown_requested: AtomicBool,
-    mem: Arc<GuestMemory>,
+    pub(crate) mem: Arc<GuestMemory>,
 }
 
 enum Display {
@@ -203,12 +211,14 @@ enum Display {
 pub struct Vm {
     // Dropped first: closing the channel ends the NAT thread.
     _net: Option<NetHandle>,
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
+    /// Writable disks, which a live snapshot closes and reopens.
+    pub(crate) disks: Vec<(DiskSpec, DiskSlot)>,
     serial: Arc<Mutex<Serial>>,
     i8042: Arc<Mutex<I8042>>,
     pm: Arc<Mutex<AcpiPm>>,
     display: Display,
-    flash: Option<Arc<Mutex<Flash>>>,
+    pub(crate) flash: Option<Arc<Mutex<Flash>>>,
     usb: Option<Arc<Mutex<Uhci>>>,
     shutdown_ctrl_alt_del: bool,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -351,12 +361,18 @@ impl Vm {
         // Disks: virtio-blk functions from SLOT_FIRST_DISK, SATA drives on
         // the ports of one AHCI controller. Boot order follows `spec.disks`.
         let mut boot_order = String::new();
+        let mut writable_disks = Vec::new();
         let mut sata = Vec::new();
         let mut virtio_slot = SLOT_FIRST_DISK;
         let mut nvme_count = 0;
         for (i, d) in spec.disks.iter().enumerate() {
-            let image = vc_disk::open(&d.path, d.format, d.read_only || d.cdrom)
+            let mut image = vc_disk::open(&d.path, d.format, d.read_only || d.cdrom)
                 .with_context(|| format!("open disk {}", d.path.display()))?;
+            if !d.read_only && !d.cdrom {
+                let slot = DiskSlot::new(image);
+                writable_disks.push((d.clone(), slot.clone()));
+                image = Box::new(slot);
+            }
             if d.bus == DiskBus::Sata || d.cdrom {
                 let port = sata.len();
                 if port >= ahci::MAX_PORTS {
@@ -479,7 +495,7 @@ impl Vm {
             ioapic,
             partition,
             control: Control {
-                state: Mutex::new((RunState::Running, None)),
+                state: Mutex::new(ControlState { run: RunState::Running, reason: None, alive: 0, parked: 0 }),
                 cv: Condvar::new(),
             },
             cpus: spec.cpus,
@@ -502,6 +518,7 @@ impl Vm {
         Ok(Arc::new(Vm {
             _net: net,
             shared,
+            disks: writable_disks,
             serial,
             i8042,
             pm,
@@ -516,6 +533,7 @@ impl Vm {
     /// Starts all vCPU threads.
     pub fn start(&self) -> Result<()> {
         let mut threads = self.threads.lock().unwrap();
+        self.shared.control.state.lock().unwrap().alive = self.shared.cpus;
         for vp in 0..self.shared.cpus {
             let shared = self.shared.clone();
             let handle = std::thread::Builder::new()
@@ -524,6 +542,8 @@ impl Vm {
                     if let Err(e) = run_vcpu(&shared, vp) {
                         shared.request_stop(StopReason::Crash(format!("vCPU {vp}: {e:#}")));
                     }
+                    shared.control.state.lock().unwrap().alive -= 1;
+                    shared.control.cv.notify_all();
                 })
                 .context("start vCPU thread")?;
             threads.push(handle);
@@ -545,28 +565,47 @@ impl Vm {
             .state
             .lock()
             .unwrap()
-            .1
+            .reason
             .clone()
             .unwrap_or(StopReason::PowerOff)
     }
 
     pub fn state(&self) -> RunState {
-        self.shared.control.state.lock().unwrap().0
+        self.shared.control.state.lock().unwrap().run
     }
 
     pub fn pause(&self) {
         let mut st = self.shared.control.state.lock().unwrap();
-        if st.0 == RunState::Running {
-            st.0 = RunState::Paused;
+        if st.run == RunState::Running {
+            st.run = RunState::Paused;
             drop(st);
             self.shared.kick_all();
         }
     }
 
+    /// Pauses and waits until every vCPU has left the hypervisor (needed
+    /// before reading processor state). Returns whether the VM was running.
+    pub fn pause_sync(&self) -> Result<bool> {
+        let was_running = self.state() == RunState::Running;
+        self.pause();
+        let mut st = self.shared.control.state.lock().unwrap();
+        loop {
+            match st.run {
+                RunState::Stopping => anyhow::bail!("the VM is shutting down"),
+                RunState::Paused if st.parked >= st.alive => return Ok(was_running),
+                RunState::Running => anyhow::bail!("the VM was resumed meanwhile"),
+                RunState::Paused => {
+                    st = self.shared.control.cv.wait_timeout(st, std::time::Duration::from_millis(100)).unwrap().0;
+                    self.shared.kick_all();
+                }
+            }
+        }
+    }
+
     pub fn resume(&self) {
         let mut st = self.shared.control.state.lock().unwrap();
-        if st.0 == RunState::Paused {
-            st.0 = RunState::Running;
+        if st.run == RunState::Paused {
+            st.run = RunState::Running;
             self.shared.control.cv.notify_all();
         }
     }
@@ -696,9 +735,9 @@ impl Shared {
             r => r,
         };
         let mut st = self.control.state.lock().unwrap();
-        if st.0 != RunState::Stopping {
-            st.0 = RunState::Stopping;
-            st.1 = Some(reason);
+        if st.run != RunState::Stopping {
+            st.run = RunState::Stopping;
+            st.reason = Some(reason);
         }
         self.control.cv.notify_all();
         drop(st);
@@ -715,10 +754,15 @@ impl Shared {
     fn wait_runnable(&self) -> bool {
         let mut st = self.control.state.lock().unwrap();
         loop {
-            match st.0 {
+            match st.run {
                 RunState::Running => return true,
                 RunState::Stopping => return false,
-                RunState::Paused => st = self.control.cv.wait(st).unwrap(),
+                RunState::Paused => {
+                    st.parked += 1;
+                    self.control.cv.notify_all();
+                    st = self.control.cv.wait(st).unwrap();
+                    st.parked -= 1;
+                }
             }
         }
     }

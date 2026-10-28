@@ -10,11 +10,16 @@
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 use crate::bus::{read_le, write_le, IrqLine};
 use crate::devices::ioapic::IoApic;
 use crate::devices::timer::Timer;
 use crate::memory::GuestMemory;
-use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
+use crate::pci::{self, BarKind, BarSpec, PciConfig, PciDevice};
+use crate::state::{load_fields, save_fields};
 
 const IO_BAR: usize = 4;
 const IO_SIZE: u64 = 0x20;
@@ -156,6 +161,7 @@ enum Reply {
     Stall,
 }
 
+#[derive(Serialize, Deserialize)]
 struct ControlTransfer {
     data: Vec<u8>,
     pos: usize,
@@ -163,7 +169,7 @@ struct ControlTransfer {
     set_address: Option<u8>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Tablet {
     address: u8,
     configuration: u8,
@@ -621,6 +627,18 @@ impl PciDevice for Uhci {
 
     fn config_changed(&mut self) {
         self.update_irq();
+    }
+
+    fn save_state(&self) -> Value {
+        pci::with_config(save_fields!(self; cmd, sts, intr, frnum, flbase, sofmod, ports, tablet), &self.cfg)
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; cmd, sts, intr, frnum, flbase, sofmod, ports, tablet);
+        self.cfg.restore(&state["config"])?;
+        self.last_frame = Instant::now();
+        self.update_irq();
+        Ok(())
     }
 
     fn bar_read(&mut self, bar: usize, off: u64, data: &mut [u8]) {

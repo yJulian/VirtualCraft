@@ -11,17 +11,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::bus::MmioDevice;
 use crate::memory::HostBuffer;
 use crate::partition::Partition;
+use crate::state;
 use crate::sys::map_flags;
 
 const BLOCK_SIZE: usize = 4096;
 const STATUS_READY: u8 = 0x80;
 const STATUS_PROGRAM_ERROR: u8 = 0x10;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Mode {
     ReadArray,
     Status,
@@ -173,6 +176,41 @@ impl Flash {
 }
 
 impl MmioDevice for Flash {
+    fn save_state(&self) -> Option<Value> {
+        let banks: Vec<Value> = self.banks.iter().map(|b| json!({ "mode": b.mode, "pending": b.pending, "status": b.status })).collect();
+        Some(json!({ "banks": banks }))
+    }
+
+    fn restore_state(&mut self, s: &Value) -> Result<()> {
+        let banks: Vec<Value> = state::field(s, "banks")?;
+        if banks.len() != self.banks.len() {
+            bail!("invalid flash state");
+        }
+        for (i, b) in banks.iter().enumerate() {
+            self.banks[i].mode = state::field(b, "mode")?;
+            self.banks[i].pending = state::field(b, "pending")?;
+            self.banks[i].status = state::field(b, "status")?;
+            self.update_mapping(i);
+        }
+        Ok(())
+    }
+
+    /// The variable store (the code volume comes from the firmware file).
+    fn save_blob(&self) -> Option<Vec<u8>> {
+        let mut vars = vec![0u8; self.banks[0].len];
+        self.buf.read(0, &mut vars);
+        Some(vars)
+    }
+
+    fn restore_blob(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() != self.banks[0].len {
+            bail!("the VM state's UEFI variable store does not fit this firmware");
+        }
+        self.buf.write(0, data);
+        self.dirty = true;
+        Ok(())
+    }
+
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) {
         let off = offset as usize;
         let Some(i) = self.bank_of(off) else { return data.fill(0xFF) };
