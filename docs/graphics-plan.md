@@ -1,0 +1,102 @@
+# Graphics acceleration without GPU-P
+
+Plan for accelerated 2D/3D graphics and automatic guest resolution in the native WHPX VMM, following the
+VirtualBox "VMSVGA" model: an emulated VMware SVGA II adapter with SVGA3D, translated to Direct3D 11 on the
+host. No GPU partitioning, no Hyper-V; everything is device emulation in `virtualcraft-vmm` (hypervisor
+independent, so it carries over to KVM later).
+
+## Starting point
+
+* `crates/vc-whpx/src/vga.rs`: Bochs stdvga (1234:1111), 16 MiB VRAM, DISPI, up to 2560×1600, legacy VGA.
+* The GUI fetches every frame via QMP `screendump` into a file (`vc-core/src/runtime.rs`) and polls about every
+  66 ms (`apps/virtualcraft/src/display.rs`). This is the bottleneck even for 2D.
+* virtio transport with MSI-X exists (`virtio/mod.rs`); there is no guest↔host agent channel yet.
+
+## Choice of device
+
+| Option | Linux guest | Windows guest | 3D effort |
+|---|---|---|---|
+| **VMware SVGA II + SVGA3D** (VBox "VMSVGA") | in-kernel `vmwgfx`, Mesa `svga` = 3D for free | own WDDM driver, 3D user part exists in Mesa (`d3d10umd` + `svga`) | host: SVGA3D → D3D11 |
+| virtio-gpu (2D / virgl / Venus) | good | 2D only (`viogpudo`) | virgl needs host GL, Venus needs a Windows port of virglrenderer |
+| own device + protocol | own DRM driver | everything ourselves | maximal |
+
+**Decision: VMSVGA.** Linux guests get 2D, 3D (OpenGL 4.x) and resizing without our own kernel driver; OVMF
+(`QemuVideoDxe`) and SeaVGABIOS already support the device; the Windows 3D user-mode driver can be built from
+Mesa (MIT). The register interface headers (`svga_reg.h`, `svga3d_*.h`) are MIT-licensed (Linux, Mesa).
+
+## Phase 0 – display pipeline (prerequisite)
+
+1. Replace `screendump` with a **shared-memory section** between VMM and GUI (`CreateFileMapping`): header
+   with format, size, sequence number, dirty rectangle; a named event signals new frames.
+2. Dirty tracking on VRAM via WHPX (`WHvMapGpaRangeFlagTrackDirtyPages` + `WHvQueryGpaRangeDirtyBitmap`) so
+   only changed areas are converted/copied.
+3. GUI uploads only dirty regions into its texture; later (3D) a **shared D3D11 texture**
+   (`IDXGIResource1::CreateSharedHandle`) for zero-copy presentation.
+4. Back channel GUI → VMM for resize hints (window size, DPI).
+
+## Phase 1 – 2D and automatic resolution
+
+Host (`vc-whpx/src/svga.rs`):
+* PCI 15AD:0405, BAR0 I/O index/value, BAR1 VRAM, BAR2 FIFO; legacy VGA reused from `StdVga`
+  (`SVGA_REG_ENABLE = 0` → VGA mode).
+* FIFO commands `UPDATE`, `RECT_COPY`, `DEFINE_CURSOR`/`DEFINE_ALPHA_CURSOR` (hardware cursor drawn as host
+  overlay), Screen Objects, GMR/GMR2, command buffers (`SVGA_REG_COMMAND_LOW/HIGH`) – batching matters because
+  WHPX exits are expensive.
+* IRQ via MSI/INTx; display topology (multi-monitor later).
+* Config `display = stdvga | svga`, VRAM size, later `accel3d`; GUI/CLI settings; snapshot state.
+
+Resize channel: **virtio-console** (cheap, reusable for clipboard, shared folders, time sync); Windows driver
+`vioser` from virtio-win, Linux in-kernel. No VMware backdoor port.
+
+Guest agent `vc-agent` (Rust, one codebase):
+* Linux: `DRM_VMW_UPDATE_LAYOUT` ioctl (like `VBoxClient --vmsvga`); the driver signals hotplug with a preferred
+  mode which GNOME/KDE (also Wayland) apply.
+* Windows: the KMD reports the new mode/EDID, the agent calls `SetDisplayConfig` (like VBoxTray).
+
+Windows kernel driver, stage 1: **WDDM display-only driver (KMDOD)** for the SVGA device – arbitrary modes,
+hardware cursor, dirty-rect present, no 3D (desktop composition via WARP).
+
+## Phase 2 – 3D
+
+Host: **SVGA3D DX → D3D11** (cf. VirtualBox `DevVGA-SVGA3d-dx-dx11.cpp`):
+* Only the DX path (`SVGA_CAP_DX`, SM4/5); no legacy SVGA3D (SM2/3). Mesa/vmwgfx use DX when offered.
+* Shaders arrive as DXBC – validate and patch, no real translation.
+* MOBs / guest-backed objects → D3D11 buffers/textures, staging ring for uploads, readback on demand.
+* Presents into the shared texture from phase 0.
+* **Security:** largest attack surface (VBox SVGA had many guest-to-host CVEs): strict bounds checks, fuzzing of
+  the command parser (cargo-fuzz), ideally the 3D renderer in a separate low-integrity process.
+* Snapshots: read back all surfaces, recreate on load.
+
+Linux guest: works once the host is correct – start here, the guest drivers are known-good, so bugs are on the
+host side. OpenGL yes, Vulkan no (Mesa `svga` has none).
+
+Windows guest, stage 2:
+* KMD becomes a full WDDM driver (allocations, paging, `DxgkDdiSubmitCommand`, fences, scheduler).
+* UMD from Mesa: `d3d10umd` frontend (D3D10/11 DDI) + `svga` gallium + own winsys over `D3DKMT*`; OpenGL via
+  Mesa's gallium WGL ICD.
+* Gap: D3D9 (no Windows UMD in Mesa) – last.
+
+## Cross-cutting
+
+* Driver signing: testsigning for development; distribution needs attestation signing via Microsoft Partner
+  Center (EV certificate).
+* Guest additions ISO (KMD, UMD, `vc-agent`, `vioser`), attachable via IDE/AHCI.
+
+## Order and rough effort
+
+| Step | Result | Effort |
+|---|---|---|
+| 1. Phase 0 | fast display, dirty tracking | 1–2 weeks |
+| 2. SVGA II 2D + virtio-console + `vc-agent` | Linux resizes with the window | 3–5 weeks |
+| 3. Windows KMDOD + agent | Windows resizes with the window | 4–6 weeks |
+| 4. SVGA3D DX → D3D11 | 3D for Linux guests | 3–6 months |
+| 5. Full WDDM + Mesa UMD | 3D for Windows guests | 6+ months |
+
+## Status
+
+- [ ] Phase 0 – shared-memory display
+- [ ] SVGA II 2D device
+- [ ] virtio-console + `vc-agent`
+- [ ] Windows KMDOD
+- [ ] SVGA3D DX host
+- [ ] Windows WDDM + UMD
