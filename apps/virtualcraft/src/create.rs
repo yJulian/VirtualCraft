@@ -250,7 +250,7 @@ impl CreateDialog {
                 let hint = match r.mode {
                     BootMode::Kernel => "Runs natively on the Windows Hypervisor Platform. Disks (VHDX/RAW) appear as /dev/vda…, console on ttyS0, networking via NAT (DHCP, guest 10.0.2.15).",
                     BootMode::Firmware if r.backend == BackendKind::HyperV => "Runs as a Hyper-V VM (generation 2): Windows guests with Secure Boot and TPM, optionally with a shared host GPU. Networking via the “Default Switch”.",
-                    BootMode::Firmware => "With UEFI the VM runs natively (built-in OVMF firmware, ISO as DVD drive, NAT networking) – for Linux and Windows. BIOS boot is handled by the optional QEMU backend.",
+                    BootMode::Firmware => "The VM runs natively (built-in OVMF or SeaBIOS firmware, ISO as DVD drive, NAT networking) – for Linux and Windows. Choose BIOS for systems from before UEFI such as Windows XP (IDE disks and legacy VGA).",
                 };
                 ui.label(RichText::new(hint).weak());
                 if let Some(e) = &self.error {

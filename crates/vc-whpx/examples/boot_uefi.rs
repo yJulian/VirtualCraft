@@ -2,9 +2,10 @@
 //! screenshot is written at the end. Guest reboots restart the VM (like
 //! `virtualcraft-vmm`), so whole OS installations can run through.
 //! Usage: boot_uefi <OVMF_CODE.fd> <vars.fd (will be modified)> <seconds> <screenshot.png> [disk|iso ...]
+//!        boot_uefi bios - <seconds> <screenshot.png> [disk|iso ...]   (bundled SeaBIOS)
 //!
-//! `.iso` files become ATAPI DVD drives, other images disks (virtio, or
-//! SATA with `VC_SATA`, NVMe with `VC_NVME`). Environment: `VC_CPUS`, `VC_MEM` (MiB), `VC_NET`
+//! `.iso` files become ATAPI DVD drives (IDE with the BIOS), other images disks (virtio, or
+//! SATA with `VC_SATA`, NVMe with `VC_NVME`, IDE with `VC_IDE`). Environment: `VC_CPUS`, `VC_MEM` (MiB), `VC_NET`
 //! (NAT network), `VC_NIC=e1000`, `VC_TPM` (TPM 2.0: `1` or a state file), `VC_INPUT` ("cmd1;cmd2" typed after
 //! `VC_INPUT_DELAY` seconds on the serial console), `VC_KEYS`
 //! ("5:spc;30:ret,tab" – at second 5 press space, at 30 Enter then Tab),
@@ -14,19 +15,25 @@
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    use anyhow::Context;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
-    let code = std::fs::read(&args[1])?;
+    // "bios" instead of the OVMF code: boot the bundled SeaBIOS (IDE for
+    // CD/DVD drives, and for disks with VC_IDE).
+    let bios = args[1] == "bios";
+    let code = if bios { Vec::new() } else { std::fs::read(&args[1])? };
+    let bios_fw = vc_whpx::firmware::locate_bios().context("no BIOS")?;
     let vars_path = std::path::PathBuf::from(&args[2]);
     let seconds: u64 = args[3].parse()?;
     let shot = args[4].clone();
     let env = |k: &str| std::env::var(k).ok();
     let sata = env("VC_SATA").is_some();
     let nvme = env("VC_NVME").is_some();
+    let ide = env("VC_IDE").is_some();
     let disks: Vec<DiskSpec> = args[5..]
         .iter()
         .map(|p| {
@@ -35,7 +42,9 @@ fn main() -> anyhow::Result<()> {
                 format: if p.ends_with(".vhdx") { vc_disk::NativeFormat::Vhdx } else { vc_disk::NativeFormat::Raw },
                 read_only: iso,
                 path: p.into(),
-                bus: if iso {
+                bus: if (iso && bios) || ide {
+                    DiskBus::Ide
+                } else if iso {
                     DiskBus::Sata
                 } else if nvme {
                     DiskBus::Nvme
@@ -161,7 +170,11 @@ fn main() -> anyhow::Result<()> {
             uuid: [9; 16],
             cpus: env("VC_CPUS").and_then(|v| v.parse().ok()).unwrap_or(2),
             memory_mib: env("VC_MEM").and_then(|v| v.parse().ok()).unwrap_or(1024),
-            boot: BootSpec::Uefi { code: code.clone(), vars: std::fs::read(&vars_path)?, vars_path: vars_path.clone() },
+            boot: if bios {
+                BootSpec::Bios { bios: bios_fw.bios()?, vga_rom: bios_fw.vga_rom()? }
+            } else {
+                BootSpec::Uefi { code: code.clone(), vars: std::fs::read(&vars_path)?, vars_path: vars_path.clone() }
+            },
             graphics: true,
             serial_sink: {
                 let (keys_start, trigger, serial_text) = (keys_start.clone(), trigger.clone(), serial_text.clone());

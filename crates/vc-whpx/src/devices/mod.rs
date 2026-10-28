@@ -3,6 +3,7 @@
 pub mod i8042;
 pub mod ioapic;
 pub mod legacy;
+pub mod pic;
 pub mod pit;
 pub mod rtc;
 pub mod serial;

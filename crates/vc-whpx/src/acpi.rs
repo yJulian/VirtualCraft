@@ -115,9 +115,24 @@ fn tpm2() -> Vec<u8> {
     t
 }
 
+/// `Processor (Cnnn, id, 0, 0) {}` – the ACPI 1.0/2.0 processor object that
+/// guests from before ACPI 3.0 (Windows XP/2003) look for.
+fn processor(cpu: u32) -> Vec<u8> {
+    let mut body = format!("C{cpu:03X}").into_bytes();
+    body.push(cpu as u8);
+    body.extend_from_slice(&0u32.to_le_bytes()); // no P_BLK
+    body.push(0);
+    let mut v = vec![0x5B, 0x83];
+    // Processor bodies are tiny: one-byte PkgLength.
+    v.push((body.len() + 1) as u8);
+    v.extend(body);
+    v
+}
+
 /// DSDT: PCI root bridge (resources + INTx routing), ISA devices,
-/// processors, the TPM and `\_S5`.
-fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool) -> Vec<u8> {
+/// processors, the TPM and `\_S5`. `legacy`: processors as `Processor`
+/// objects in `\_PR` and a revision 1 table (32-bit AML integers).
+fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool, legacy: bool) -> Vec<u8> {
     let crs = Resources::default()
         .bus_numbers(0, 0xFF)
         .io_fixed(pci::CONFIG_ADDRESS_PORT, 8)
@@ -148,16 +163,24 @@ fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool) -> Vec<u8> {
     let mut sb = aml::device("PCI0", &pci0);
     // Processor objects for every MADT entry (Windows only starts CPUs it
     // finds in the namespace).
+    let mut pr = Vec::new();
     for cpu in 0..cpus {
-        let mut c = aml::name("_HID", aml::string("ACPI0007"));
-        c.extend(aml::name("_UID", aml::integer(cpu as u64)));
-        sb.extend(aml::device(&format!("C{cpu:03X}"), &c));
+        if legacy {
+            pr.extend(processor(cpu));
+        } else {
+            let mut c = aml::name("_HID", aml::string("ACPI0007"));
+            c.extend(aml::name("_UID", aml::integer(cpu as u64)));
+            sb.extend(aml::device(&format!("C{cpu:03X}"), &c));
+        }
     }
     if tpm {
         sb.extend(tpm_device());
     }
 
-    let mut t = header(b"DSDT", 2);
+    let mut t = header(b"DSDT", if legacy { 1 } else { 2 });
+    if legacy {
+        t.extend(aml::scope_root("_PR_", &pr));
+    }
     t.extend(aml::scope_root("_SB_", &sb));
     // Name (\_S5, Package () { 5, 5 })
     let typ = S5_SLEEP_TYPE as u8;
@@ -166,12 +189,14 @@ fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool) -> Vec<u8> {
     t
 }
 
-fn fadt() -> Vec<u8> {
-    let mut t = header(b"FACP", 6);
+/// FADT revision 6, or for `legacy` guests revision 3 (ACPI 2.0, as QEMU's
+/// i440FX machine, which Windows XP/2003 accept).
+fn fadt(pm_base: u16, legacy: bool) -> Vec<u8> {
+    let mut t = header(b"FACP", if legacy { 3 } else { 6 });
     t.resize(276, 0);
-    let evt = PM_IO_BASE + PM1_EVT_OFFSET;
-    let cnt = PM_IO_BASE + PM1_CNT_OFFSET;
-    let tmr = PM_IO_BASE + PM_TMR_OFFSET;
+    let evt = pm_base + PM1_EVT_OFFSET;
+    let cnt = pm_base + PM1_CNT_OFFSET;
+    let tmr = pm_base + PM_TMR_OFFSET;
     t[46..48].copy_from_slice(&(SCI_IRQ as u16).to_le_bytes());
     // SMI_CMD = 0: ACPI mode is always on.
     t[56..60].copy_from_slice(&(evt as u32).to_le_bytes()); // PM1a_EVT_BLK
@@ -194,13 +219,18 @@ fn fadt() -> Vec<u8> {
     t[148..160].copy_from_slice(&gas_io(evt, 32, 2)); // X_PM1a_EVT_BLK
     t[172..184].copy_from_slice(&gas_io(cnt, 16, 2)); // X_PM1a_CNT_BLK
     t[208..220].copy_from_slice(&gas_io(tmr, 32, 3)); // X_PM_TMR_BLK
-    t[268..276].copy_from_slice(b"VCRAFTHV");
+    if legacy {
+        t[131] = 0;
+        t.truncate(244);
+    } else {
+        t[268..276].copy_from_slice(b"VCRAFTHV");
+    }
     set_len(&mut t);
     t
 }
 
-fn madt(cpus: u32) -> Vec<u8> {
-    let mut t = header(b"APIC", 5);
+fn madt(cpus: u32, legacy: bool) -> Vec<u8> {
+    let mut t = header(b"APIC", if legacy { 1 } else { 5 });
     t.extend_from_slice(&0xFEE0_0000u32.to_le_bytes()); // local APIC address
     // PCAT_COMPAT: the 8259 stand-in exists (and gets masked by the guest).
     t.extend_from_slice(&1u32.to_le_bytes());
@@ -234,10 +264,23 @@ pub struct AcpiTables {
     checksums: Vec<(bool, usize, usize, usize)>,
 }
 
+/// Base of the ACPI PM register block: where OVMF puts it on i440FX, or
+/// where SeaBIOS programs it for BIOS boots.
+pub fn pm_io_base(legacy: bool) -> u16 {
+    if legacy {
+        PM_IO_BASE_BIOS
+    } else {
+        PM_IO_BASE
+    }
+}
+
+pub const PM_IO_BASE_BIOS: u16 = 0x600;
+
 impl AcpiTables {
     /// `pci_mem_start`: start of the 32-bit PCI memory window (end of low RAM);
-    /// `tpm`: describe the TPM 2.0 CRB device.
-    pub fn build(cpus: u32, pci_mem_start: u32, tpm: bool) -> Self {
+    /// `tpm`: describe the TPM 2.0 CRB device; `legacy`: tables for BIOS
+    /// guests (RSDP 1.0 with an RSDT, revision 3 FADT, `Processor` objects).
+    pub fn build(cpus: u32, pci_mem_start: u32, tpm: bool, legacy: bool) -> Self {
         let mut tables = Vec::new();
         let mut pointers = Vec::new();
         let mut checksums = Vec::new();
@@ -251,12 +294,12 @@ impl AcpiTables {
         };
 
         let facs_off = place(&mut tables, facs(), 64);
-        let dsdt_t = dsdt(cpus, pci_mem_start, tpm);
+        let dsdt_t = dsdt(cpus, pci_mem_start, tpm, legacy);
         let dsdt_len = dsdt_t.len();
         let dsdt_off = place(&mut tables, dsdt_t, 8);
         checksums.push((false, dsdt_off + 9, dsdt_off, dsdt_len));
 
-        let mut f = fadt();
+        let mut f = fadt(pm_io_base(legacy), legacy);
         f[36..40].copy_from_slice(&(facs_off as u32).to_le_bytes());
         f[40..44].copy_from_slice(&(dsdt_off as u32).to_le_bytes());
         f[140..148].copy_from_slice(&(dsdt_off as u64).to_le_bytes());
@@ -267,7 +310,7 @@ impl AcpiTables {
         pointers.push((false, fadt_off + 140, 8));
         checksums.push((false, fadt_off + 9, fadt_off, fadt_len));
 
-        let m = madt(cpus);
+        let m = madt(cpus, legacy);
         let madt_len = m.len();
         let madt_off = place(&mut tables, m, 8);
         checksums.push((false, madt_off + 9, madt_off, madt_len));
@@ -281,27 +324,36 @@ impl AcpiTables {
             entries.push(off);
         }
 
-        let mut x = header(b"XSDT", 1);
+        // Root table: XSDT (64-bit pointers) or for legacy guests the RSDT.
+        let (signature, entry_size) = if legacy { (b"RSDT", 4) } else { (b"XSDT", 8) };
+        let mut x = header(signature, 1);
         for &t in &entries {
-            x.extend_from_slice(&(t as u64).to_le_bytes());
+            x.extend_from_slice(&(t as u64).to_le_bytes()[..entry_size]);
         }
         set_len(&mut x);
-        let xsdt_len = x.len();
-        let xsdt_off = place(&mut tables, x, 8);
+        let root_len = x.len();
+        let root_off = place(&mut tables, x, 8);
         for i in 0..entries.len() {
-            pointers.push((false, xsdt_off + 36 + i * 8, 8));
+            pointers.push((false, root_off + 36 + i * entry_size, entry_size as u8));
         }
-        checksums.push((false, xsdt_off + 9, xsdt_off, xsdt_len));
+        checksums.push((false, root_off + 9, root_off, root_len));
 
-        let mut rsdp = vec![0u8; 36];
+        let mut rsdp = vec![0u8; if legacy { 20 } else { 36 }];
         rsdp[0..8].copy_from_slice(b"RSD PTR ");
         rsdp[9..15].copy_from_slice(OEM_ID);
-        rsdp[15] = 2; // ACPI 2.0+
-        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
-        rsdp[24..32].copy_from_slice(&(xsdt_off as u64).to_le_bytes());
-        pointers.push((true, 24, 8));
-        checksums.push((true, 8, 0, 20));
-        checksums.push((true, 32, 0, 36));
+        if legacy {
+            // ACPI 1.0 RSDP: revision 0, RSDT address.
+            rsdp[16..20].copy_from_slice(&(root_off as u32).to_le_bytes());
+            pointers.push((true, 16, 4));
+            checksums.push((true, 8, 0, 20));
+        } else {
+            rsdp[15] = 2; // ACPI 2.0+
+            rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+            rsdp[24..32].copy_from_slice(&(root_off as u64).to_le_bytes());
+            pointers.push((true, 24, 8));
+            checksums.push((true, 8, 0, 20));
+            checksums.push((true, 32, 0, 36));
+        }
 
         AcpiTables {
             rsdp,

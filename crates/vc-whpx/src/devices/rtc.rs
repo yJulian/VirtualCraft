@@ -78,6 +78,11 @@ impl Rtc {
         rtc
     }
 
+    /// Presets a CMOS byte (firmware configuration).
+    pub fn set_nvram(&mut self, index: u8, value: u8) {
+        self.nvram[(index & 0x7F) as usize] = value;
+    }
+
     fn now(&self) -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -94,7 +94,9 @@ Windows guest, stage 2:
 
 ## Status
 
-- [ ] Phase 0 – shared-memory display
+- [x] Phase 0 – shared-memory display (`vc-core/src/framebuffer.rs`, `vc-whpx/src/screen.rs`, `vc-display`
+  command, WHPX dirty tracking for the stdvga VRAM, partial texture uploads in the GUI). Still open: shared
+  D3D11 texture (needed with 3D) and the resize back channel (needed with the SVGA device).
 - [ ] SVGA II 2D device
 - [ ] virtio-console + `vc-agent`
 - [ ] Windows KMDOD

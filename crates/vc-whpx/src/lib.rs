@@ -2,10 +2,11 @@
 //!
 //! This crate is a small virtual machine monitor (VMM) that talks to
 //! `WinHvPlatform.dll` directly – no QEMU involved. It boots Linux via the
-//! Linux boot protocol or any UEFI OS (Linux, Windows) through OVMF, on a
-//! PC device model: i440FX/PIIX PCI, IOAPIC, PIT, RTC, i8042 keyboard and
-//! mouse, 16550 UART, AHCI (SATA disks, ATAPI DVD), virtio-blk/-net,
-//! e1000, Bochs VGA, ACPI and SMBIOS.
+//! Linux boot protocol, any UEFI OS (Linux, Windows) through OVMF, or
+//! BIOS-era systems through SeaBIOS, on a PC device model: i440FX/PIIX
+//! PCI, IOAPIC, 8259 PIC, PIT, RTC, i8042 keyboard and mouse, 16550 UART,
+//! PIIX3 IDE, AHCI (SATA disks, ATAPI DVD), virtio-blk/-net, e1000,
+//! Bochs/standard VGA, ACPI and SMBIOS.
 
 pub mod backend;
 pub mod firmware;
@@ -37,6 +38,8 @@ mod aml;
 mod ata;
 #[cfg(windows)]
 mod e1000;
+#[cfg(windows)]
+mod ide;
 #[cfg(windows)]
 mod nvme;
 #[cfg(windows)]
@@ -73,6 +76,7 @@ mod fw_cfg;
 pub mod nat;
 #[cfg(windows)]
 pub mod pci;
+pub mod screen;
 #[cfg(windows)]
 mod vga;
 #[cfg(windows)]

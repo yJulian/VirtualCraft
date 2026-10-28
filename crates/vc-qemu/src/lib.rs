@@ -251,7 +251,12 @@ impl Backend for QemuBackend {
         if self.install.is_none() {
             problems.push(self.info().detail);
         }
-        let sata = vm.config.disks.iter().filter(|d| d.interface == DiskInterface::Sata || d.cdrom).count()
+        let sata = vm
+            .config
+            .disks
+            .iter()
+            .filter(|d| matches!(d.interface, DiskInterface::Sata | DiskInterface::Ide) || d.cdrom)
+            .count()
             + vm.config.boot.iso.is_some() as usize;
         if sata > 6 {
             problems.push("At most 6 SATA devices (incl. CD-ROM)".into());
@@ -413,7 +418,8 @@ impl Backend for QemuBackend {
             push(match disk.interface {
                 DiskInterface::Virtio => format!("virtio-blk-pci,drive=vcdisk{i}{boot}"),
                 DiskInterface::Nvme => format!("nvme,drive=vcdisk{i},serial=vcraft{i}{boot}"),
-                DiskInterface::Sata => {
+                // q35 has no PIIX IDE: IDE disks go to the AHCI controller.
+                DiskInterface::Sata | DiskInterface::Ide => {
                     let s = format!("ide-hd,drive=vcdisk{i},bus=ide.{ahci_port}{boot}");
                     ahci_port += 1;
                     s

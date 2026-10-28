@@ -1,13 +1,26 @@
-//! QEMU-compatible firmware configuration device (`fw_cfg`, I/O 0x510/0x511).
-//! OVMF reads the memory map, CPU count, boot order and ACPI tables from it.
+//! QEMU-compatible firmware configuration device (`fw_cfg`, I/O 0x510/0x511,
+//! optionally the DMA interface at 0x514). OVMF and SeaBIOS read the memory
+//! map, CPU count, boot order, ACPI tables and option ROMs from it.
+
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::Value;
 
 use crate::bus::PioDevice;
+use crate::memory::GuestMemory;
 use crate::state::{load_fields, save_fields};
 
 pub const FW_CFG_PORT: u16 = 0x510;
+/// Ports claimed: selector, data and (with DMA) the 64-bit DMA address.
+pub const FW_CFG_PORT_COUNT: u16 = 0x0C;
+const DMA_OFFSET: u16 = 4;
+const DMA_SIGNATURE: &[u8; 8] = b"QEMU CFG";
+const DMA_ERROR: u32 = 0x01;
+const DMA_READ: u32 = 0x02;
+const DMA_SKIP: u32 = 0x04;
+const DMA_SELECT: u32 = 0x08;
+const DMA_WRITE: u32 = 0x10;
 
 const KEY_SIGNATURE: u16 = 0x00;
 const KEY_ID: u16 = 0x01;
@@ -24,6 +37,9 @@ pub struct FwCfg {
     offset: usize,
     items: Vec<(u16, Vec<u8>)>,
     files: Vec<(String, u16, usize)>,
+    /// Guest memory for the DMA interface (`None`: traditional only).
+    dma: Option<Arc<GuestMemory>>,
+    dma_address: u64,
 }
 
 impl FwCfg {
@@ -37,6 +53,47 @@ impl FwCfg {
         f.set(KEY_MAX_CPUS, cpus.to_le_bytes().to_vec());
         f.set(KEY_FILE_DIR, 0u32.to_be_bytes().to_vec());
         f
+    }
+
+    /// Offers the DMA interface: the firmware then transfers whole items
+    /// with one access instead of one I/O exit per byte.
+    pub fn enable_dma(&mut self, mem: Arc<GuestMemory>) {
+        self.dma = Some(mem);
+        self.set(KEY_ID, 3u32.to_le_bytes().to_vec());
+    }
+
+    /// Runs the `FWCfgDmaAccess` request at `addr` (big-endian fields:
+    /// control, length, address).
+    fn dma_transfer(&mut self, addr: u64) {
+        let Some(mem) = self.dma.clone() else { return };
+        let mut req = [0u8; 16];
+        if mem.read(addr, &mut req).is_err() {
+            return;
+        }
+        let control = u32::from_be_bytes(req[0..4].try_into().unwrap());
+        let length = u32::from_be_bytes(req[4..8].try_into().unwrap()) as usize;
+        let target = u64::from_be_bytes(req[8..16].try_into().unwrap());
+        if control & DMA_SELECT != 0 {
+            self.selector = (control >> 16) as u16;
+            self.offset = 0;
+        }
+        let mut status = 0;
+        if control & (DMA_READ | DMA_SKIP | DMA_WRITE) != 0 {
+            let data = self.current();
+            let available = data.len().saturating_sub(self.offset).min(length);
+            if control & DMA_READ != 0 {
+                let mut buf = vec![0u8; length];
+                buf[..available].copy_from_slice(&data[self.offset..self.offset + available]);
+                if mem.write(target, &buf).is_err() {
+                    status = DMA_ERROR;
+                }
+            } else if control & DMA_WRITE != 0 {
+                // Items are read-only here.
+                status = DMA_ERROR;
+            }
+            self.offset += available;
+        }
+        let _ = mem.write(addr, &status.to_be_bytes());
     }
 
     fn set(&mut self, key: u16, data: Vec<u8>) {
@@ -82,6 +139,13 @@ impl PioDevice for FwCfg {
     }
 
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
+        if offset >= DMA_OFFSET && self.dma.is_some() {
+            // The DMA address register reads back the "QEMU CFG" signature.
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = DMA_SIGNATURE.get((offset - DMA_OFFSET) as usize + i).copied().unwrap_or(0);
+            }
+            return;
+        }
         if offset != 1 {
             return data.fill(0);
         }
@@ -95,6 +159,23 @@ impl PioDevice for FwCfg {
         if offset == 0 && data.len() >= 2 {
             self.selector = u16::from_le_bytes([data[0], data[1]]);
             self.offset = 0;
+        } else if offset >= DMA_OFFSET && self.dma.is_some() {
+            // Big-endian address: high half at 0x514, the low half at 0x518
+            // starts the transfer (a 64-bit write would do both).
+            let mut v = 0u64;
+            for &b in data {
+                v = v << 8 | b as u64;
+            }
+            match (offset - DMA_OFFSET, data.len()) {
+                (0, 4) => self.dma_address = v << 32,
+                (4, 4) => {
+                    let addr = self.dma_address | v;
+                    self.dma_address = 0;
+                    self.dma_transfer(addr);
+                }
+                (0, 8) => self.dma_transfer(v),
+                _ => {}
+            }
         }
     }
 }

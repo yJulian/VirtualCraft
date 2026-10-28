@@ -89,6 +89,16 @@ impl Partition {
         check(hr, &format!("WHvUnmapGpaRange({gpa:#x}, {size:#x})"))
     }
 
+    /// Fetches and clears the dirty bits (one per 4 KiB page) of a range
+    /// mapped with [`sys::map_flags::TRACK_DIRTY_PAGES`].
+    pub fn query_dirty(&self, gpa: u64, size: u64, bitmap: &mut [u64]) -> Result<()> {
+        let query = self.api.query_gpa_range_dirty_bitmap.context("WHvQueryGpaRangeDirtyBitmap is missing")?;
+        assert!(bitmap.len() as u64 * 64 * 4096 >= size);
+        // SAFETY: bitmap has room for one bit per page of the range.
+        let hr = unsafe { query(self.handle, gpa, size, bitmap.as_mut_ptr(), (bitmap.len() * 8) as u32) };
+        check(hr, &format!("WHvQueryGpaRangeDirtyBitmap({gpa:#x}, {size:#x})"))
+    }
+
     pub fn map_memory(&self, mem: &GuestMemory) -> Result<()> {
         for (gpa, size, host) in mem.regions() {
             // SAFETY: host range is a live VirtualAlloc allocation of `size` bytes

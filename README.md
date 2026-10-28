@@ -1,6 +1,6 @@
 # VirtualCraft
 
-VM management in Rust – with its **own hypervisor backend directly on the Windows Hypervisor Platform (WHPX)**, without QEMU: **Windows and Linux guests** via **UEFI from installation ISOs** (OVMF is built in) or Linux via direct kernel boot, with SATA/AHCI, virtio and **NAT networking**. QEMU can optionally serve as a second backend (BIOS boot; later also KVM/HVF on Linux/macOS).
+VM management in Rust – with its **own hypervisor backend directly on the Windows Hypervisor Platform (WHPX)**, without QEMU: **Windows and Linux guests** via **UEFI or BIOS from installation ISOs** (OVMF and SeaBIOS are built in, BIOS-era systems such as Windows XP included) or Linux via direct kernel boot, with SATA/AHCI, IDE, virtio and **NAT networking**. QEMU can optionally serve as a second backend (later also KVM/HVF on Linux/macOS).
 
 * `virtualcraft` – GUI with its own title bar (borderless window, dark design): VM list with live status, live preview with mouse/keyboard input, integrated serial console for CLI-only VMs, creation wizard, settings, import/export (also via drag & drop)
 * `virtualcraft-cli` – the same features on the command line, including an interactive console
@@ -15,9 +15,10 @@ cargo build --release
 
 Requirement for the native backend: the Windows feature **“Windows Hypervisor Platform”** (`optionalfeatures.exe` or `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`). The DLL is only loaded at runtime; without the feature VirtualCraft still starts and shows the reason (`virtualcraft-cli host`).
 
-The UEFI firmware (EDK2/OVMF, BSD-licensed, see `firmware/`) is embedded in the programs. Custom firmware takes
-precedence: `OVMF_CODE.fd` + `OVMF_VARS.fd` in `VIRTUALCRAFT_FIRMWARE_DIR`, in the `firmware\` folder next to the
-programs, or in the program folder.
+The firmware (EDK2/OVMF, BSD-licensed, and SeaBIOS/SeaVGABIOS, LGPLv3, see `firmware/`) is embedded in the
+programs. Custom firmware takes precedence: `OVMF_CODE.fd` + `OVMF_VARS.fd` or `bios-256k.bin` +
+`vgabios-stdvga.bin` in `VIRTUALCRAFT_FIRMWARE_DIR`, in the `firmware\` folder next to the programs, or in the
+program folder.
 
 ## Quick start (CLI)
 
@@ -30,6 +31,9 @@ virtualcraft-cli stop Alpine                 # clean shutdown (--force = power o
 # Windows installation (Windows 10/11, Server): SATA disk, DVD drive, e1000 network, RTC in local time
 virtualcraft-cli create "Windows" --os windows --iso Win.iso --disk-size 64G --cpus 4 --memory 8G
 virtualcraft-cli start Windows               # display and input in the GUI (“Display” tab)
+
+# BIOS-era Windows (XP, Server 2003): SeaBIOS, IDE disk and DVD drive, standard VGA
+virtualcraft-cli create "XP" --os windows --firmware bios --no-tpm --iso XP.iso --disk-size 16G --cpus 1 --memory 2G
 
 # Linux via direct kernel boot (no firmware): kernel + initrd, console only
 virtualcraft-cli create "Mini" --kernel vmlinuz --initrd initramfs --copy-boot `
@@ -80,24 +84,25 @@ code. A new backend (e.g. Hyper-V/WMI or libvirt) only has to implement `vc_core
 | Hypervisor | `WinHvPlatform.dll` / `WinHvEmulation.dll` (loaded dynamically), partition, memory mapping, vCPU threads |
 | CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP via WHPX's APIC emulation, CPUID/MSR exits |
 | Timers | TSC/APIC frequency from WHPX (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time) |
-| Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT, 8259 placeholder |
-| ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects, `\_S5`, fixed power button – own AML generator; SMBIOS 3.0 (system, chassis, CPUs, memory) |
-| UEFI | OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`), `fw_cfg` with memory map, boot order and ACPI table loader |
-| Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X) |
-| Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP), linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
+| Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT; for BIOS boots two cascaded 8259 PICs (with ELCR) whose output is injected into the boot CPU as ExtINT through WHPX's pending-event register and interrupt-window exits |
+| ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects, `\_S5`, fixed power button – own AML generator; for BIOS guests ACPI 2.0 style tables (RSDP 1.0 + RSDT, FADT revision 3, `Processor` objects in `\_PR`) as Windows XP/2003 expect; SMBIOS 3.0 (system, chassis, CPUs, memory) |
+| Firmware | UEFI: OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`). BIOS: SeaBIOS from ROM below 4 GiB, aliased at 0xE0000, SeaVGABIOS as the VGA option ROM. Both get memory map, boot order, ACPI table loader and SMBIOS through `fw_cfg` (BIOS: with the DMA interface) |
+| Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X) |
+| Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window), linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
 | Network | built-in NAT like QEMU's “user” network: DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
 | TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json` |
 | Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC via `WHvGetVirtualProcessorState`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
 
-ISO images are attached natively to an ATAPI DVD drive on the AHCI controller; OVMF boots them via El Torito.
-Windows guests get SATA disks and an e1000 card and therefore need no extra drivers (tested: Windows Server
-2022 – setup, unattended installation). Keyboard input is forwarded as physical keys; the layout is set in the
+ISO images are attached natively to an ATAPI DVD drive on the AHCI controller (BIOS: on the secondary IDE
+channel); the firmware boots them via El Torito.
+Windows guests get SATA disks (BIOS: IDE disks) and an e1000 card and therefore need no extra drivers (tested:
+Windows Server 2022 – setup, unattended installation; Windows XP Professional x64 – BIOS, IDE). Keyboard input is forwarded as physical keys; the layout is set in the
 guest. Graphical VMs have a USB tablet: the mouse pointer in the guest sits exactly where it is in the preview
 (Windows, Linux and OVMF ship the drivers). Until the guest has loaded its USB driver, a PS/2 mouse serves as a
 fallback.
 
-**Not native yet:** BIOS boot, e1000e/RTL8139 (emulated as e1000),
+**Not native yet:** e1000e/RTL8139 (emulated as e1000), SMM, floppy drives,
 Secure Boot (the bundled OVMF has no Secure Boot; WHPX cannot run the SMM build),
 USB devices other than the tablet, UDP port forwards. Use the QEMU backend for these.
 
@@ -206,7 +211,9 @@ cargo test --workspace
 cargo run -p vc-whpx --example boot_linux -- <bzImage> <initrd> <seconds> "rdinit=/bin/sh"
 #   Environment variables: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2"
 cargo run -p vc-whpx --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.png [disk.vhdx|install.iso ...]
-#   .iso = DVD drive; VC_SATA, VC_NVME, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (screenshot every n s),
+cargo run -p vc-whpx --example boot_uefi -- bios - <seconds> shot.png [disk.vhdx|install.iso ...]   # SeaBIOS
+#   .iso = DVD drive; VC_SATA, VC_NVME, VC_IDE, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (screenshot every n s),
+#   VC_BIOS_LOG shows SeaBIOS' debug console (port 0x402),
 #   VC_KEYS="5:spc;30:ret" (keys on a schedule), VC_KEYS_AFTER=<text> (schedule starts after serial output)
 #   Guest reboots restart the VM – complete installations run through
 #   VC_TRACE=<n> logs the first n VM exits plus flash and virtio-blk accesses,

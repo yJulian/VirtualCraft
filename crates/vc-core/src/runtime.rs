@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::backend::{DisplaySession, Frame, InputEvent, RuntimeSummary, VmState};
 use crate::bundle::VmBundle;
 use crate::config::BackendKind;
+use crate::framebuffer::{FrameUpdate, FramebufferReader, Rect};
 use crate::process;
 use crate::qmp::Qmp;
 
@@ -345,15 +346,39 @@ pub fn open_display(vm: &VmBundle) -> Result<Box<dyn DisplaySession>> {
     let dump = vm
         .runtime_dir()
         .join(format!("screen-{}.ppm", std::process::id()));
-    Ok(Box::new(QmpDisplay { qmp, dump }))
+    // The native VMM shares its framebuffer; other backends only answer screendump.
+    let shared = qmp
+        .execute("vc-display", None)
+        .ok()
+        .and_then(|r| r.get("section").and_then(|s| s.as_str()).map(str::to_string))
+        .and_then(|name| FramebufferReader::open(&name).ok());
+    let inner = QmpDisplay { qmp, dump, last_poll: None };
+    Ok(match shared {
+        Some(reader) => Box::new(SharedDisplay { inner, reader, last_frame: Instant::now() }),
+        None => Box::new(inner),
+    })
 }
 
+/// Polls the picture with `screendump`.
 struct QmpDisplay {
     qmp: Qmp,
     dump: PathBuf,
+    last_poll: Option<Instant>,
 }
 
+const POLL_INTERVAL: Duration = Duration::from_millis(66);
+
 impl DisplaySession for QmpDisplay {
+    fn update(&mut self, timeout: Duration) -> Result<Option<FrameUpdate>> {
+        if let Some(remaining) = self.last_poll.and_then(|t| POLL_INTERVAL.checked_sub(t.elapsed())) {
+            std::thread::sleep(remaining.min(timeout));
+            return Ok(None);
+        }
+        self.last_poll = Some(Instant::now());
+        let f = self.frame()?;
+        Ok(Some(FrameUpdate { width: f.width, height: f.height, rect: Rect::full(f.width, f.height), rgba: f.rgba }))
+    }
+
     fn frame(&mut self) -> Result<Frame> {
         self.qmp.execute(
             "screendump",
@@ -396,6 +421,35 @@ impl DisplaySession for QmpDisplay {
 impl Drop for QmpDisplay {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.dump);
+    }
+}
+
+/// Reads the native VMM's shared framebuffer; input still goes over QMP.
+struct SharedDisplay {
+    inner: QmpDisplay,
+    reader: FramebufferReader,
+    last_frame: Instant,
+}
+
+impl DisplaySession for SharedDisplay {
+    fn update(&mut self, timeout: Duration) -> Result<Option<FrameUpdate>> {
+        let update = self.reader.next(timeout);
+        if update.is_some() {
+            self.last_frame = Instant::now();
+        } else if self.last_frame.elapsed() > Duration::from_secs(1) {
+            // A still picture: make sure the VM process is still there.
+            self.inner.qmp.execute("query-status", None)?;
+            self.last_frame = Instant::now();
+        }
+        Ok(update)
+    }
+
+    fn frame(&mut self) -> Result<Frame> {
+        self.inner.frame()
+    }
+
+    fn send_input(&mut self, events: &[InputEvent]) -> Result<()> {
+        self.inner.send_input(events)
     }
 }
 

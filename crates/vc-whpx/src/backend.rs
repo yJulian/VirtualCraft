@@ -91,16 +91,20 @@ impl Backend for NativeBackend {
         }
         let cfg = &vm.config;
         if cfg.boot.kernel.is_none() {
-            // Firmware boot: native only with UEFI (OVMF).
-            if cfg.hardware.firmware != Firmware::Uefi {
-                problems.push(
-                    "Only UEFI boot is supported natively – set the firmware to UEFI \
-                     (or specify a Linux kernel for direct boot)"
-                        .into(),
-                );
-            } else if crate::firmware::locate().is_none() {
-                problems.push(crate::firmware::missing_hint());
+            // Firmware boot: UEFI (OVMF) or BIOS (SeaBIOS).
+            match cfg.hardware.firmware {
+                Firmware::Uefi if crate::firmware::locate().is_none() => problems.push(crate::firmware::missing_hint()),
+                Firmware::Bios if crate::firmware::locate_bios().is_none() => {
+                    problems.push(crate::firmware::missing_bios_hint())
+                }
+                _ => {}
             }
+        }
+        let ide = cfg.disks.iter().filter(|d| d.interface == vc_core::DiskInterface::Ide && !d.cdrom).count()
+            + cfg.disks.iter().filter(|d| d.cdrom).count() * (cfg.hardware.firmware == Firmware::Bios) as usize
+            + (cfg.boot.iso.is_some() && cfg.hardware.firmware == Firmware::Bios) as usize;
+        if ide > 4 {
+            problems.push("At most 4 IDE drives (incl. CD/DVD) are supported natively".into());
         }
         for d in &cfg.disks {
             if crate::native_disk_format(d.format).is_none() {

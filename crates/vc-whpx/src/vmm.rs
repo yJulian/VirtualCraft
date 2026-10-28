@@ -7,14 +7,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use vc_core::config::{BootOrder, DiskInterface, DisplayMode, NetworkMode, OsType, Protocol};
+use vc_core::config::{BootOrder, DiskInterface, DisplayMode, Firmware, NetworkMode, OsType, Protocol};
+use vc_core::framebuffer::FramebufferWriter;
 use vc_core::{runtime, Library, VmBundle};
 
+use crate::screen::Screen;
 use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, StopReason, TpmSpec, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png};
 
@@ -39,6 +41,47 @@ struct Pointer {
 
 static POINTER: Mutex<Pointer> = Mutex::new(Pointer { nx: 0.0, ny: 0.0, x: 0.0, y: 0.0, buttons: 0 });
 
+/// Name of the shared framebuffer section, created on the first request.
+static DISPLAY: OnceLock<Result<String, String>> = OnceLock::new();
+
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Without reader pings for this long, rendering pauses.
+const VIEWER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Creates the shared framebuffer and a thread that publishes the guest
+/// picture into it (about 60 times a second while a window watches).
+fn start_display(current: CurrentVm) -> Result<String, String> {
+    let writer = FramebufferWriter::create().map_err(|e| format!("{e:#}"))?;
+    let name = writer.name().to_string();
+    std::thread::Builder::new()
+        .name("display".into())
+        .spawn(move || {
+            let mut screen = Screen::default();
+            let mut shown = std::sync::Weak::<Vm>::new();
+            let (mut ping, mut seen) = (writer.reader_ping(), Instant::now());
+            loop {
+                std::thread::sleep(FRAME_INTERVAL);
+                let now = writer.reader_ping();
+                if now != ping {
+                    (ping, seen) = (now, Instant::now());
+                } else if seen.elapsed() > VIEWER_TIMEOUT {
+                    continue;
+                }
+                let Some(vm) = current.lock().unwrap().clone() else { continue };
+                // A new machine after a reboot starts from a blank picture.
+                if !shown.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &vm)) {
+                    shown = Arc::downgrade(&vm);
+                    screen = Screen::default();
+                }
+                if let Some(dirty) = vm.update_screen(&mut screen) {
+                    writer.publish(screen.width, screen.height, &screen.rgba, dirty);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
 /// Locally administered MAC derived from the VM id (stable across starts).
 pub fn mac_for(id: &[u8; 16]) -> [u8; 6] {
     [0x52, 0x54, 0x00, id[0], id[1], id[2]]
@@ -60,6 +103,14 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             }
             BootSpec::Linux { kernel, initrd, cmdline }
         }
+        None if cfg.hardware.firmware == Firmware::Bios => {
+            let fw = firmware::locate_bios().with_context(firmware::missing_bios_hint)?;
+            eprintln!("BIOS: {}", fw.describe());
+            BootSpec::Bios {
+                bios: fw.bios().context("read BIOS")?,
+                vga_rom: fw.vga_rom().context("read VGA BIOS")?,
+            }
+        }
         None => {
             let fw = firmware::locate().with_context(firmware::missing_hint)?;
             let vars_path = bundle.nvram_dir().join("efivars.fd");
@@ -76,6 +127,10 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         }
     };
 
+    // BIOS guests get their CD/DVD drives on IDE, where every BIOS-era
+    // system finds them.
+    let bios = matches!(boot, BootSpec::Bios { .. });
+    let cdrom_bus = if bios { DiskBus::Ide } else { DiskBus::Sata };
     let mut disks = cfg
         .disks
         .iter()
@@ -86,22 +141,24 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
                     .with_context(|| format!("disk format {} is not supported natively", d.format.id()))?,
                 read_only: d.readonly,
                 bus: match d.interface {
-                    DiskInterface::Virtio if !d.cdrom => DiskBus::Virtio,
-                    DiskInterface::Nvme if !d.cdrom => DiskBus::Nvme,
-                    _ => DiskBus::Sata,
+                    _ if d.cdrom => cdrom_bus,
+                    DiskInterface::Virtio => DiskBus::Virtio,
+                    DiskInterface::Nvme => DiskBus::Nvme,
+                    DiskInterface::Ide => DiskBus::Ide,
+                    DiskInterface::Sata => DiskBus::Sata,
                 },
                 cdrom: d.cdrom,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // Installation media: the ISO is a DVD in an ATAPI drive on the AHCI
-    // controller; UEFI boots it via El Torito.
-    if let (Some(iso), true) = (&cfg.boot.iso, matches!(boot, BootSpec::Uefi { .. })) {
+    // Installation media: the ISO is a DVD in an ATAPI drive (AHCI, or IDE
+    // for BIOS guests); the firmware boots it via El Torito.
+    if let (Some(iso), false) = (&cfg.boot.iso, matches!(boot, BootSpec::Linux { .. })) {
         let iso = DiskSpec {
             path: bundle.resolve(iso),
             format: vc_disk::NativeFormat::Raw,
             read_only: true,
-            bus: DiskBus::Sata,
+            bus: cdrom_bus,
             cdrom: true,
         };
         if cfg.boot.order == BootOrder::CdromFirst || disks.is_empty() {
@@ -388,6 +445,13 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             };
             File::create(filename)?.write_all(&data)?;
             Ok(json!({}))
+        }
+        "vc-display" => {
+            if !need_vm()?.has_display() {
+                bail!("No display – the VM runs in console mode");
+            }
+            let name = DISPLAY.get_or_init(|| start_display(current.clone())).clone().map_err(anyhow::Error::msg)?;
+            Ok(json!({ "section": name }))
         }
         "input-send-event" => {
             let vm = need_vm()?;

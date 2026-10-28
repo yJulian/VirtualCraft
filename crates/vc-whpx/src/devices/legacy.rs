@@ -117,6 +117,70 @@ impl PioDevice for AcpiPm {
     }
 }
 
+/// APM control/status ports (I/O 0xB2/0xB3). There is no SMM: the ports
+/// only keep what is written, which is all firmware checks.
+#[derive(Default)]
+pub struct ApmPorts {
+    regs: [u8; 2],
+}
+
+pub const APM_PORT: u16 = 0xB2;
+
+impl PioDevice for ApmPorts {
+    fn save_state(&self) -> Option<Value> {
+        Some(save_fields!(self; regs))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        load_fields!(self, state; regs);
+        Ok(())
+    }
+
+    fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
+        data.fill(0);
+        data[0] = self.regs[offset as usize & 1];
+    }
+
+    fn pio_write(&mut self, offset: u16, data: &[u8]) {
+        self.regs[offset as usize & 1] = data[0];
+    }
+}
+
+/// QEMU's debug console (I/O 0x402) where SeaBIOS writes its log; shown on
+/// stderr with `VC_BIOS_LOG` (debugging aid).
+pub struct DebugCon {
+    enabled: bool,
+}
+
+pub const DEBUGCON_PORT: u16 = 0x402;
+
+impl DebugCon {
+    pub fn new() -> Self {
+        DebugCon { enabled: std::env::var_os("VC_BIOS_LOG").is_some() }
+    }
+}
+
+impl Default for DebugCon {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PioDevice for DebugCon {
+    fn pio_read(&mut self, _offset: u16, data: &mut [u8]) {
+        // The magic value tells SeaBIOS the console exists.
+        data.fill(0);
+        data[0] = if self.enabled { 0xE9 } else { 0xFF };
+    }
+
+    fn pio_write(&mut self, _offset: u16, data: &[u8]) {
+        if self.enabled {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(&data[..1]);
+        }
+    }
+}
+
 /// 8259A stand-in: remembers the interrupt mask so Linux' probe succeeds,
 /// never raises interrupts itself.
 #[derive(Default)]

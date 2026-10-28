@@ -6,6 +6,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::devices::ioapic::IoApic;
+use crate::devices::pic::DualPic;
 use crate::pci::PciBus;
 
 pub trait PioDevice: Send {
@@ -141,27 +142,47 @@ impl Bus {
     }
 }
 
-/// An interrupt line wired to one IOAPIC pin.
+/// An interrupt line wired to one IOAPIC pin and, for ISA interrupts of a
+/// BIOS-booted VM, also to the 8259 PIC.
 #[derive(Clone)]
 pub struct IrqLine {
     ioapic: Arc<Mutex<IoApic>>,
     pin: u8,
+    pic: Option<(Arc<Mutex<DualPic>>, u8)>,
 }
 
 impl IrqLine {
     pub fn new(ioapic: Arc<Mutex<IoApic>>, pin: u8) -> Self {
-        IrqLine { ioapic, pin }
+        IrqLine { ioapic, pin, pic: None }
+    }
+
+    /// ISA interrupt `irq`: IOAPIC pin `irq` (IRQ 0 is routed to pin 2, see
+    /// the MADT) plus PIC input `irq` if there is a PIC.
+    pub fn isa(ioapic: Arc<Mutex<IoApic>>, pic: Option<Arc<Mutex<DualPic>>>, irq: u8) -> Self {
+        IrqLine {
+            ioapic,
+            pin: if irq == 0 { 2 } else { irq },
+            pic: pic.map(|p| (p, irq)),
+        }
     }
 
     /// Signals one edge (ISA style devices).
     pub fn trigger(&self) {
         self.ioapic.lock().unwrap().trigger(self.pin);
+        if let Some((pic, irq)) = &self.pic {
+            let mut pic = pic.lock().unwrap();
+            pic.set_irq(*irq, true);
+            pic.set_irq(*irq, false);
+        }
     }
 
     /// Drives the line level (PCI INTx, SCI): level triggered pins are
     /// re-delivered after EOI while the line stays asserted.
     pub fn set_level(&self, high: bool) {
         self.ioapic.lock().unwrap().set_level(self.pin, high);
+        if let Some((pic, irq)) = &self.pic {
+            pic.lock().unwrap().set_irq(*irq, high);
+        }
     }
 
     pub fn pin(&self) -> u8 {

@@ -1,6 +1,7 @@
-//! Locating the UEFI firmware (OVMF/EDK2) for the native backend.
+//! Locating the firmware for the native backend: UEFI (OVMF/EDK2) and the
+//! legacy BIOS (SeaBIOS with SeaVGABIOS).
 //!
-//! VirtualCraft ships OVMF inside its binaries (feature `bundled-firmware`,
+//! VirtualCraft ships both inside its binaries (feature `bundled-firmware`,
 //! see `firmware/README.md`), so it needs neither QEMU nor extra files.
 //! External firmware takes precedence and is searched in this order:
 //! 1. `VIRTUALCRAFT_FIRMWARE_DIR`
@@ -119,5 +120,89 @@ pub fn system_firmware() -> Option<UefiFirmware> {
 pub fn missing_hint() -> String {
     "UEFI firmware (OVMF_CODE.fd + OVMF_VARS.fd) not found – please put it into the \
      “firmware” folder next to VirtualCraft (e.g. from the EDK2/OVMF project)"
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// Legacy BIOS (SeaBIOS + SeaVGABIOS)
+// ---------------------------------------------------------------------------
+
+const BIOS_NAMES: [&str; 2] = ["bios-256k.bin", "bios.bin"];
+const VGA_BIOS_NAME: &str = "vgabios-stdvga.bin";
+
+#[cfg(feature = "bundled-firmware")]
+static BUNDLED_BIOS: &[u8] = include_bytes!("../../../firmware/bios-256k.bin");
+#[cfg(feature = "bundled-firmware")]
+static BUNDLED_VGA_BIOS: &[u8] = include_bytes!("../../../firmware/vgabios-stdvga.bin");
+
+#[derive(Debug, Clone)]
+enum BiosSource {
+    Files { bios: PathBuf, vga: PathBuf },
+    #[cfg(feature = "bundled-firmware")]
+    Bundled,
+}
+
+/// SeaBIOS image plus the option ROM of the standard VGA adapter.
+#[derive(Debug, Clone)]
+pub struct BiosFirmware {
+    source: BiosSource,
+}
+
+impl BiosFirmware {
+    /// The BIOS image (128 or 256 KiB, mapped below 4 GiB).
+    pub fn bios(&self) -> Result<Vec<u8>> {
+        match &self.source {
+            BiosSource::Files { bios, .. } => std::fs::read(bios).with_context(|| format!("read {}", bios.display())),
+            #[cfg(feature = "bundled-firmware")]
+            BiosSource::Bundled => Ok(BUNDLED_BIOS.to_vec()),
+        }
+    }
+
+    /// The VGA BIOS for the Bochs/QEMU standard VGA (PCI 1234:1111).
+    pub fn vga_rom(&self) -> Result<Vec<u8>> {
+        match &self.source {
+            BiosSource::Files { vga, .. } => std::fs::read(vga).with_context(|| format!("read {}", vga.display())),
+            #[cfg(feature = "bundled-firmware")]
+            BiosSource::Bundled => Ok(BUNDLED_VGA_BIOS.to_vec()),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match &self.source {
+            BiosSource::Files { bios, .. } => bios.display().to_string(),
+            #[cfg(feature = "bundled-firmware")]
+            BiosSource::Bundled => "SeaBIOS (bundled with VirtualCraft)".into(),
+        }
+    }
+}
+
+fn find_bios_in(dirs: Vec<PathBuf>) -> Option<BiosFirmware> {
+    for dir in dirs {
+        let bios = BIOS_NAMES.iter().map(|n| dir.join(n)).find(|p| p.is_file());
+        let vga = dir.join(VGA_BIOS_NAME);
+        if let (Some(bios), true) = (bios, vga.is_file()) {
+            return Some(BiosFirmware { source: BiosSource::Files { bios, vga } });
+        }
+    }
+    None
+}
+
+pub fn locate_bios() -> Option<BiosFirmware> {
+    if let Some(fw) = find_bios_in(override_dirs()) {
+        return Some(fw);
+    }
+    #[cfg(feature = "bundled-firmware")]
+    {
+        Some(BiosFirmware { source: BiosSource::Bundled })
+    }
+    #[cfg(not(feature = "bundled-firmware"))]
+    {
+        find_bios_in(system_dirs())
+    }
+}
+
+pub fn missing_bios_hint() -> String {
+    "BIOS firmware (bios-256k.bin + vgabios-stdvga.bin, SeaBIOS) not found – please put it into the \
+     “firmware” folder next to VirtualCraft"
         .into()
 }

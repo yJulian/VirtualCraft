@@ -32,7 +32,7 @@ pub enum DriveKind {
 }
 
 /// Register contents of a host-to-device command.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct AtaCommand {
     pub command: u8,
     pub features: u16,

@@ -146,6 +146,7 @@ labeled_enum! {
         Virtio => ("virtio", "VirtIO (fast, needs drivers)"),
         Sata => ("sata", "SATA/AHCI (compatible)"),
         Nvme => ("nvme", "NVMe"),
+        Ide => ("ide", "IDE (legacy, e.g. Windows XP)"),
     }
     default = Virtio
 }
@@ -272,10 +273,11 @@ impl VmConfig {
     }
 
     /// Default disk interface for new disks of this guest (Windows has no
-    /// VirtIO drivers out of the box).
+    /// VirtIO drivers out of the box; BIOS-era Windows not even AHCI).
     pub fn default_disk_interface(&self) -> DiskInterface {
-        match self.os {
-            OsType::Windows => DiskInterface::Sata,
+        match (self.os, self.hardware.firmware) {
+            (OsType::Windows, Firmware::Bios) => DiskInterface::Ide,
+            (OsType::Windows, _) => DiskInterface::Sata,
             _ => DiskInterface::Virtio,
         }
     }

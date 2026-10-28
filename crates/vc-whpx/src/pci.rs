@@ -326,11 +326,12 @@ pub fn isa_bridge() -> ConfigOnly {
 }
 
 /// PIIX4 power management function (00:01.3): PM I/O space fixed at
-/// [`PM_IO_BASE`] and already enabled, so firmware keeps it there.
-pub fn pm_function() -> ConfigOnly {
+/// `pm_base` (see [`crate::acpi::pm_io_base`]) and already enabled, so
+/// firmware keeps it there.
+pub fn pm_function(pm_base: u16) -> ConfigOnly {
     let mut cfg = PciConfig::new(0x8086, 0x7113, 0x06_80_00, 0x03);
     cfg.set_writable(0x40..0x100);
-    let pmba = (PM_IO_BASE as u32 | 1).to_le_bytes().to_vec();
+    let pmba = (pm_base as u32 | 1).to_le_bytes().to_vec();
     ConfigOnly {
         cfg,
         fixed: vec![(0x40, pmba), (0x80, vec![0x01])],

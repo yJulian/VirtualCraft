@@ -7,15 +7,63 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, Event, Modifiers, PointerButton, Rect, RichText, Sense, Vec2};
-use vc_core::{runtime, Frame, InputEvent, MouseButton, VmBundle};
+use vc_core::{runtime, FrameUpdate, InputEvent, MouseButton, Rect as Area, VmBundle};
 
 use crate::keymap;
 
+/// The guest picture as the worker keeps it, plus what the view has not
+/// uploaded yet.
 #[derive(Default)]
 struct Shared {
-    frame: Option<Frame>,
-    seq: u64,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    /// Changed since the last upload.
+    dirty: Option<Area>,
+    resized: bool,
     error: Option<String>,
+}
+
+impl Shared {
+    fn apply(&mut self, u: FrameUpdate) {
+        if (u.width, u.height) != (self.width, self.height) || self.rgba.is_empty() {
+            self.width = u.width;
+            self.height = u.height;
+            self.rgba = vec![0; u.width as usize * u.height as usize * 4];
+            self.resized = true;
+        }
+        let stride = self.width as usize * 4;
+        let row = u.rect.w as usize * 4;
+        for (i, src) in u.rgba.chunks_exact(row.max(1)).take(u.rect.h as usize).enumerate() {
+            let off = (u.rect.y as usize + i) * stride + u.rect.x as usize * 4;
+            self.rgba[off..off + row].copy_from_slice(src);
+        }
+        self.dirty = Some(self.dirty.map_or(u.rect, |d| d.union(&u.rect)));
+        self.error = None;
+    }
+
+    fn has_picture(&self) -> bool {
+        !self.rgba.is_empty()
+    }
+
+    /// Takes the pending change as (whole picture?, position, image).
+    fn take_upload(&mut self) -> Option<(bool, [usize; 2], egui::ColorImage)> {
+        let full = Area::full(self.width, self.height);
+        let rect = if std::mem::take(&mut self.resized) {
+            self.dirty = None;
+            full
+        } else {
+            self.dirty.take()?
+        };
+        let stride = self.width as usize * 4;
+        let mut px = Vec::with_capacity(rect.w as usize * rect.h as usize * 4);
+        for y in rect.y..rect.y + rect.h {
+            let off = y as usize * stride + rect.x as usize * 4;
+            px.extend_from_slice(&self.rgba[off..off + rect.w as usize * 4]);
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([rect.w as usize, rect.h as usize], &px);
+        Some((rect == full, [rect.x as usize, rect.y as usize], img))
+    }
 }
 
 pub struct DisplayView {
@@ -24,7 +72,6 @@ pub struct DisplayView {
     stop: Arc<AtomicBool>,
     input: Sender<Vec<InputEvent>>,
     texture: Option<egui::TextureHandle>,
-    shown_seq: u64,
     capture: bool,
     mods: Modifiers,
     scale_to_fit: bool,
@@ -49,7 +96,6 @@ impl DisplayView {
             stop,
             input: tx,
             texture: None,
-            shown_seq: 0,
             capture: false,
             mods: Modifiers::default(),
             scale_to_fit: true,
@@ -94,22 +140,25 @@ impl DisplayView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let (frame, seq, error) = {
-            let s = self.shared.lock().unwrap();
-            (s.frame.clone(), s.seq, s.error.clone())
+        let (upload, size, error) = {
+            let mut s = self.shared.lock().unwrap();
+            if self.texture.is_none() && s.has_picture() {
+                s.resized = true;
+            }
+            let size = s.has_picture().then_some((s.width, s.height));
+            (s.take_upload(), size, s.error.clone())
         };
-        if frame.is_none() && error.is_some() {
+        if size.is_none() && error.is_some() {
             self.texture = None;
         }
-        if let Some(f) = frame.as_ref().filter(|_| seq != self.shown_seq) {
-            let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+        if let Some((full, pos, img)) = upload {
             match &mut self.texture {
+                Some(t) if !full => t.set_partial(pos, img, egui::TextureOptions::LINEAR),
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                 None => {
                     self.texture = Some(ui.ctx().load_texture("vm-display", img, egui::TextureOptions::LINEAR))
                 }
             }
-            self.shown_seq = seq;
         }
 
         ui.horizontal(|ui| {
@@ -117,8 +166,8 @@ impl DisplayView {
                 self.send_ctrl_alt_del();
             }
             ui.checkbox(&mut self.scale_to_fit, "Fit to window");
-            if let Some(f) = &frame {
-                ui.label(RichText::new(format!("{}×{}", f.width, f.height)).weak());
+            if let Some((w, h)) = size {
+                ui.label(RichText::new(format!("{w}×{h}")).weak());
             }
             ui.separator();
             if self.capture {
@@ -283,25 +332,19 @@ impl Worker {
                 if !batch.is_empty() && session.send_input(&batch).is_err() {
                     break;
                 }
-                match session.frame() {
-                    Ok(frame) => {
-                        let mut s = self.shared.lock().unwrap();
-                        s.frame = Some(frame);
-                        s.seq += 1;
-                        s.error = None;
+                match session.update(Duration::from_millis(16)) {
+                    Ok(Some(update)) => {
+                        self.shared.lock().unwrap().apply(update);
+                        self.ctx.request_repaint();
                     }
+                    Ok(None) => {}
                     Err(e) => {
-                        let mut s = self.shared.lock().unwrap();
-                        s.error = Some(format!("{e:#}"));
-                        s.frame = None;
-                        drop(s);
+                        *self.shared.lock().unwrap() = Shared { error: Some(format!("{e:#}")), ..Shared::default() };
                         self.ctx.request_repaint();
                         std::thread::sleep(Duration::from_secs(2));
                         break;
                     }
                 }
-                self.ctx.request_repaint();
-                std::thread::sleep(Duration::from_millis(66));
             }
         }
     }

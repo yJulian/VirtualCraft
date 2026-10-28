@@ -10,6 +10,7 @@ pub mod assoc;
 pub mod backend;
 pub mod bundle;
 pub mod config;
+pub mod framebuffer;
 pub mod library;
 pub mod package;
 pub mod process;
@@ -24,6 +25,7 @@ pub use backend::{
     MouseButton, RuntimeSummary, StartOptions, VmState,
 };
 pub use bundle::VmBundle;
+pub use framebuffer::{FrameUpdate, Rect};
 pub use config::*;
 pub use library::{Library, LibraryEntry};
 pub use util::sanitize_file_name;

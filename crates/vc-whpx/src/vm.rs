@@ -7,6 +7,9 @@
 //!   tables, assigns PCI resources and enters the kernel in 64-bit mode.
 //! * **UEFI** – OVMF runs from emulated flash at the top of 4 GiB and gets
 //!   memory map, ACPI tables and boot order through `fw_cfg`.
+//! * **BIOS** – SeaBIOS runs from ROM (aliased at 0xE0000) with the same
+//!   `fw_cfg` interface; the platform adds what real-mode software needs:
+//!   the 8259 PIC, a PIIX3 IDE controller and a legacy VGA.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -25,22 +28,26 @@ use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START
 use crate::bus::{Bus, IrqLine};
 use crate::devices::i8042::{self, I8042};
 use crate::devices::ioapic::{IoApic, IOAPIC_BASE, IOAPIC_SIZE};
-use crate::devices::legacy::{AcpiPm, Pic};
-use crate::devices::pit::{Pit, SpeakerPort, PIT_GSI, PIT_PORT, SPEAKER_PORT};
+use crate::devices::legacy::{AcpiPm, ApmPorts, DebugCon, Pic, APM_PORT, DEBUGCON_PORT};
+use crate::devices::pic::{DualPic, PicPort, PicPortKind, ELCR_PORT, MASTER_PORT, SLAVE_PORT};
+use crate::devices::pit::{Pit, SpeakerPort, PIT_PORT, SPEAKER_PORT};
 use crate::devices::rtc::{Rtc, RTC_IRQ, RTC_PORT};
 use crate::e1000::E1000;
+use crate::ide::{self, Ide, IdePort};
 use crate::smbios;
 use crate::usb::{self, Uhci};
 use crate::devices::serial::{Serial, SerialSink, COM1_BASE, COM1_IRQ};
 use crate::flash::Flash;
-use crate::fw_cfg::{FwCfg, FW_CFG_PORT};
-use crate::memory::GuestMemory;
+use crate::fw_cfg::{FwCfg, FW_CFG_PORT, FW_CFG_PORT_COUNT};
+use crate::memory::{GuestMemory, HostBuffer};
 use crate::mptable;
 use crate::nat::{self, NatConfig};
 use crate::partition::{Partition, PartitionOptions};
 use crate::pci::{self, PciBus, PciConfigPorts, PciDevice, PciSlot};
 use crate::sys::{self, exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
-use crate::vga::StdVga;
+use crate::screen::Screen;
+use crate::vga::{self, DispiPorts, StdVga, VgaPorts, VgaWindow};
+use vc_core::Rect;
 use crate::vmstate::DiskSlot;
 use crate::virtio::blk::Block;
 use crate::virtio::net::{Net, RxQueue};
@@ -75,6 +82,13 @@ pub enum BootSpec {
         vars: Vec<u8>,
         /// Where variable changes are persisted.
         vars_path: PathBuf,
+    },
+    /// Legacy BIOS (SeaBIOS).
+    Bios {
+        /// BIOS image (128 or 256 KiB), mapped to the top of 4 GiB.
+        bios: Vec<u8>,
+        /// Option ROM of the VGA adapter (SeaVGABIOS).
+        vga_rom: Vec<u8>,
     },
 }
 
@@ -119,6 +133,8 @@ pub enum DiskBus {
     Sata,
     /// NVMe controller with one namespace (own PCI function per disk)
     Nvme,
+    /// Legacy IDE channel of the PIIX3 (for guests without AHCI drivers)
+    Ide,
 }
 
 #[derive(Debug, Clone)]
@@ -191,7 +207,11 @@ pub(crate) struct Shared {
     // first, then the partition, then guest memory.
     pub(crate) bus: Bus,
     pub(crate) ioapic: Arc<Mutex<IoApic>>,
+    /// 8259 PIC of a BIOS-booted VM, injected into vCPU 0 as ExtINT.
+    pic: Option<Arc<Mutex<DualPic>>>,
     pub(crate) partition: Arc<Partition>,
+    /// BIOS ROM mapped below 4 GiB (dropped after the partition).
+    _rom: Option<HostBuffer>,
     control: Control,
     pub(crate) cpus: u32,
     tsc_hz: u64,
@@ -242,6 +262,7 @@ impl Vm {
         let tsc_hz = probe.tsc_frequency_hz.unwrap_or(2_000_000_000);
         let apic_hz = probe.apic_frequency_hz.unwrap_or(100_000_000);
         let uefi = matches!(spec.boot, BootSpec::Uefi { .. });
+        let bios = matches!(spec.boot, BootSpec::Bios { .. });
 
         let mut cpuid_leaves = vec![0x1];
         cpuid_leaves.extend(0x4000_0000..=0x4000_0010);
@@ -254,6 +275,15 @@ impl Vm {
 
         let layout = MemoryLayout::for_size(spec.memory_mib << 20);
         let mut ranges = layout.ranges();
+        if bios {
+            // The legacy VGA window 0xA0000-0xBFFFF is not RAM.
+            let vga_end = vga::VGA_WINDOW + vga::VGA_WINDOW_SIZE;
+            if layout.low_end < 2 << 20 {
+                anyhow::bail!("BIOS boot needs at least 2 MiB of memory");
+            }
+            ranges[0] = (0, vga::VGA_WINDOW);
+            ranges.insert(1, (vga_end, layout.low_end - vga_end));
+        }
         let linear_fb = (!uefi && spec.graphics).then_some(FramebufferInfo {
             base: FRAMEBUFFER_BASE,
             width: 1024,
@@ -277,22 +307,22 @@ impl Vm {
             })
         };
 
-        // Legacy platform devices
+        // Legacy platform devices. With a BIOS, ISA interrupts also reach
+        // the 8259 PIC, whose output vCPU 0 picks up (see `run_vcpu`).
         let ioapic = Arc::new(Mutex::new(IoApic::new(partition.clone(), spec.cpus as u8)));
-        let serial = Arc::new(Mutex::new(Serial::new(
-            IrqLine::new(ioapic.clone(), COM1_IRQ),
-            spec.serial_sink.clone(),
-        )));
+        let pic = bios.then(|| {
+            let p = partition.clone();
+            Arc::new(Mutex::new(DualPic::new(Box::new(move || p.cancel_run(0)))))
+        });
+        let isa_irq = |irq: u8| IrqLine::isa(ioapic.clone(), pic.clone(), irq);
+        let serial = Arc::new(Mutex::new(Serial::new(isa_irq(COM1_IRQ), spec.serial_sink.clone())));
         let i8042 = Arc::new(Mutex::new(I8042::new(
-            IrqLine::new(ioapic.clone(), i8042::KBD_IRQ),
-            IrqLine::new(ioapic.clone(), i8042::MOUSE_IRQ),
+            isa_irq(i8042::KBD_IRQ),
+            isa_irq(i8042::MOUSE_IRQ),
             stopper(StopReason::Reboot),
         )));
-        let pm = Arc::new(Mutex::new(AcpiPm::new(
-            stopper(StopReason::PowerOff),
-            IrqLine::new(ioapic.clone(), acpi::SCI_IRQ),
-        )));
-        let pit = Arc::new(Mutex::new(Pit::new(IrqLine::new(ioapic.clone(), PIT_GSI))));
+        let pm = Arc::new(Mutex::new(AcpiPm::new(stopper(StopReason::PowerOff), isa_irq(acpi::SCI_IRQ))));
+        let pit = Arc::new(Mutex::new(Pit::new(isa_irq(0))));
         let mut bus = Bus::default();
         bus.add_pio(COM1_BASE, 8, serial.clone());
         // Port 0x61 sits inside the i8042's 0x60-0x64 range; the first
@@ -300,25 +330,37 @@ impl Vm {
         bus.add_pio(SPEAKER_PORT, 1, Arc::new(Mutex::new(SpeakerPort::new(pit.clone()))));
         bus.add_pio(i8042::DATA_PORT, 5, i8042.clone());
         bus.add_pio(PIT_PORT, 4, pit);
-        bus.add_pio(
-            RTC_PORT,
-            2,
-            Arc::new(Mutex::new(Rtc::with_memory(
-                layout.low_end,
-                layout.high_size,
-                spec.rtc_utc_offset,
-                IrqLine::new(ioapic.clone(), RTC_IRQ),
-            ))),
-        );
-        bus.add_pio(0x20, 2, Arc::new(Mutex::new(Pic::default())));
-        bus.add_pio(0xA0, 2, Arc::new(Mutex::new(Pic::default())));
-        bus.add_pio(acpi::PM_IO_BASE, acpi::PM_PORT_COUNT, pm.clone());
+        let mut rtc = Rtc::with_memory(layout.low_end, layout.high_size, spec.rtc_utc_offset, isa_irq(RTC_IRQ));
+        // SeaBIOS waits for this many application processors to check in.
+        rtc.set_nvram(0x5F, (spec.cpus - 1) as u8);
+        bus.add_pio(RTC_PORT, 2, Arc::new(Mutex::new(rtc)));
+        match &pic {
+            Some(p) => {
+                bus.add_pio(MASTER_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Master))));
+                bus.add_pio(SLAVE_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Slave))));
+                bus.add_pio(ELCR_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Elcr))));
+                bus.add_pio(DEBUGCON_PORT, 1, Arc::new(Mutex::new(DebugCon::new())));
+                bus.add_pio(APM_PORT, 2, Arc::new(Mutex::new(ApmPorts::default())));
+            }
+            None => {
+                bus.add_pio(MASTER_PORT, 2, Arc::new(Mutex::new(Pic::default())));
+                bus.add_pio(SLAVE_PORT, 2, Arc::new(Mutex::new(Pic::default())));
+            }
+        }
+        let pm_base = acpi::pm_io_base(bios);
+        bus.add_pio(pm_base, acpi::PM_PORT_COUNT, pm.clone());
+        let mut pm_function = pci::pm_function(pm_base);
+        if bios {
+            // DEVACTB.APMC_EN: SMM counts as set up, so SeaBIOS does not
+            // wait for an SMI handler (WHPX has no SMM).
+            pm_function.cfg.set_u32(0x58, 1 << 25);
+        }
 
         // PCI
         let mut slots: Vec<PciSlot> = vec![
             PciSlot { devfn: 0, dev: Arc::new(Mutex::new(pci::host_bridge())) },
             PciSlot { devfn: 1 << 3, dev: Arc::new(Mutex::new(pci::isa_bridge())) },
-            PciSlot { devfn: (1 << 3) | 3, dev: Arc::new(Mutex::new(pci::pm_function())) },
+            PciSlot { devfn: (1 << 3) | 3, dev: Arc::new(Mutex::new(pm_function)) },
         ];
         // USB tablet on the PIIX3 UHCI function (00:01.2, INTD).
         let usb = spec.usb_tablet.then(|| {
@@ -327,9 +369,14 @@ impl Vm {
             uhci
         });
         let mut display = linear_fb.map_or(Display::None, Display::Linear);
-        if uefi && spec.graphics {
-            let vga = Arc::new(Mutex::new(StdVga::new(partition.clone())?));
+        if (uefi || bios) && spec.graphics {
+            let vga = Arc::new(Mutex::new(StdVga::new(partition.clone(), bios)?));
             slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: vga.clone() });
+            if bios {
+                bus.add_pio(vga::VGA_PORTS, vga::VGA_PORT_COUNT, Arc::new(Mutex::new(VgaPorts(vga.clone()))));
+                bus.add_pio(vga::DISPI_PORTS, vga::DISPI_PORT_COUNT, Arc::new(Mutex::new(DispiPorts(vga.clone()))));
+                bus.add_mmio(vga::VGA_WINDOW, vga::VGA_WINDOW_SIZE, Arc::new(Mutex::new(VgaWindow(vga.clone()))));
+            }
             display = Display::Vga(vga);
         }
         let mut net_parts = None;
@@ -363,6 +410,8 @@ impl Vm {
         let mut boot_order = String::new();
         let mut writable_disks = Vec::new();
         let mut sata = Vec::new();
+        // IDE: primary master/slave, secondary master/slave
+        let mut ide_drives: [Option<AtaDrive>; 4] = Default::default();
         let mut virtio_slot = SLOT_FIRST_DISK;
         let mut nvme_count = 0;
         for (i, d) in spec.disks.iter().enumerate() {
@@ -373,7 +422,19 @@ impl Vm {
                 writable_disks.push((d.clone(), slot.clone()));
                 image = Box::new(slot);
             }
-            if d.bus == DiskBus::Sata || d.cdrom {
+            if d.bus == DiskBus::Ide {
+                // Disks from the primary master on, CD/DVD drives from the
+                // secondary master on (where Windows setup expects them).
+                let order = if d.cdrom { [2, 3, 0, 1] } else { [0, 1, 2, 3] };
+                let pos = order
+                    .into_iter()
+                    .find(|&p| ide_drives[p].is_none())
+                    .context("at most 4 IDE drives are supported")?;
+                let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
+                ide_drives[pos] =
+                    Some(AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1])));
+                boot_order.push_str(&format!("/pci@i0cf8/ide@1,1/drive@{:x}/disk@{:x}\n", pos / 2, pos % 2));
+            } else if d.bus == DiskBus::Sata || d.cdrom {
                 let port = sata.len();
                 if port >= ahci::MAX_PORTS {
                     anyhow::bail!("at most {} SATA drives are supported", ahci::MAX_PORTS);
@@ -410,6 +471,16 @@ impl Vm {
             let ahci = Ahci::new(sata, mem.clone(), partition.clone(), ioapic.clone(), pci::intx_gsi(SLOT_AHCI, 0));
             slots.push(PciSlot { devfn: SLOT_AHCI << 3, dev: Arc::new(Mutex::new(ahci)) });
         }
+        if bios || ide_drives.iter().any(Option::is_some) {
+            // The PIIX3's IDE function (00:01.1) at the legacy ports.
+            let irqs = [isa_irq(ide::PRIMARY_IRQ), isa_irq(ide::SECONDARY_IRQ)];
+            let ide = Arc::new(Mutex::new(Ide::new(ide_drives, mem.clone(), irqs)));
+            for (channel, cmd, ctl) in [(0, ide::PRIMARY_CMD, ide::PRIMARY_CTL), (1, ide::SECONDARY_CMD, ide::SECONDARY_CTL)] {
+                bus.add_pio(cmd, 8, Arc::new(Mutex::new(IdePort::new(ide.clone(), channel, false))));
+                bus.add_pio(ctl, 1, Arc::new(Mutex::new(IdePort::new(ide.clone(), channel, true))));
+            }
+            slots.push(PciSlot { devfn: (1 << 3) | 1, dev: ide });
+        }
         let pci_bus = PciBus::new(slots);
         bus.add_pio(pci::CONFIG_ADDRESS_PORT, 8, Arc::new(Mutex::new(PciConfigPorts::new(
             pci_bus.clone(),
@@ -426,8 +497,41 @@ impl Vm {
             partition.create_vcpu(vp)?;
         }
 
-        let acpi_tables = AcpiTables::build(spec.cpus, layout.low_end as u32, spec.tpm.is_some());
+        let acpi_tables = AcpiTables::build(spec.cpus, layout.low_end as u32, spec.tpm.is_some(), bios);
         let mut flash = None;
+        let mut rom = None;
+        // fw_cfg contents shared by OVMF and SeaBIOS.
+        let firmware_config = |boot_order: String| {
+            let mut fw = FwCfg::new(spec.cpus as u16, spec.memory_mib << 20, spec.uuid);
+            let mut e820 = Vec::new();
+            for (addr, size) in [(0, layout.low_end), (HIGH_MEM_START, layout.high_size)] {
+                if size > 0 {
+                    e820.extend_from_slice(&addr.to_le_bytes());
+                    e820.extend_from_slice(&size.to_le_bytes());
+                    e820.extend_from_slice(&1u32.to_le_bytes());
+                }
+            }
+            fw.add_file("etc/e820", e820);
+            fw.add_file("bootorder", boot_order.into_bytes());
+            smbios::add_to_fw_cfg(
+                &mut fw,
+                spec.uuid,
+                spec.cpus,
+                &[(0, layout.low_end), (HIGH_MEM_START, layout.high_size)],
+            );
+            acpi_tables.add_to_fw_cfg(&mut fw);
+            fw
+        };
+        // Architectural reset state: CS = F000 with base FFFF0000, so
+        // execution starts at 0xFFFFFFF0 inside the firmware (WHPX uses the
+        // legacy 0xF0000 alias base by default).
+        let reset_vector = |partition: &Partition| {
+            partition.set_registers(
+                0,
+                &[reg::CS, reg::RIP],
+                &[RegisterValue::segment(0xFFFF_0000, 0xFFFF, 0xF000, 0x9B), RegisterValue::u64(0xFFF0)],
+            )
+        };
         match &spec.boot {
             BootSpec::Linux { kernel, initrd, cmdline } => {
                 pci_bus.assign_resources(PCI_MMIO_BASE, PCI_IO_BASE);
@@ -459,40 +563,46 @@ impl Vm {
                 let f = Arc::new(Mutex::new(f));
                 bus.add_mmio(base, len, f.clone());
                 flash = Some(f);
-
-                let mut fw = FwCfg::new(spec.cpus as u16, spec.memory_mib << 20, spec.uuid);
-                let mut e820 = Vec::new();
-                for (addr, size) in [(0, layout.low_end), (HIGH_MEM_START, layout.high_size)] {
-                    if size > 0 {
-                        e820.extend_from_slice(&addr.to_le_bytes());
-                        e820.extend_from_slice(&size.to_le_bytes());
-                        e820.extend_from_slice(&1u32.to_le_bytes());
-                    }
-                }
-                fw.add_file("etc/e820", e820);
-                fw.add_file("bootorder", boot_order.into_bytes());
-                smbios::add_to_fw_cfg(
-                    &mut fw,
-                    spec.uuid,
-                    spec.cpus,
-                    &[(0, layout.low_end), (HIGH_MEM_START, layout.high_size)],
-                );
-                acpi_tables.add_to_fw_cfg(&mut fw);
+                let fw = firmware_config(boot_order);
                 bus.add_pio(FW_CFG_PORT, 2, Arc::new(Mutex::new(fw)));
-                // Architectural reset state: CS = F000 with base FFFF0000, so
-                // execution starts at 0xFFFFFFF0 inside the flash (WHPX uses
-                // the legacy 0xF0000 alias base by default).
-                partition.set_registers(
-                    0,
-                    &[reg::CS, reg::RIP],
-                    &[RegisterValue::segment(0xFFFF_0000, 0xFFFF, 0xF000, 0x9B), RegisterValue::u64(0xFFF0)],
-                )?;
+                reset_vector(&partition)?;
+            }
+            BootSpec::Bios { bios: image, vga_rom } => {
+                let size = image.len();
+                if size == 0 || size % 0x1_0000 != 0 || size > 16 << 20 {
+                    anyhow::bail!("invalid BIOS image size ({size} bytes)");
+                }
+                // ROM at the top of 4 GiB (reset vector); its last 128 KiB
+                // also appear at 0xE0000-0xFFFFF. Real chipsets shadow that
+                // alias into RAM on request (PAM registers); here it is RAM
+                // from the start, holding the same contents.
+                let buf = HostBuffer::new(size)?;
+                buf.write(0, image);
+                // SAFETY: the buffer lives in `Shared` after the partition.
+                unsafe { partition.map_range(buf.as_ptr(), 0x1_0000_0000 - size as u64, size as u64, sys::map_flags::ROM)? };
+                rom = Some(buf);
+                let low = size.min(0x2_0000);
+                mem.write(0x10_0000 - low as u64, &image[size - low..])?;
+
+                let mut fw = firmware_config(boot_order);
+                if spec.graphics {
+                    // SeaBIOS runs "pciVVVV,DDDD.rom" as the device's option ROM.
+                    fw.add_file("pci1234,1111.rom", vga_rom.clone());
+                } else {
+                    // No display: SeaBIOS mirrors its text screen to COM1.
+                    fw.add_file("etc/sercon-port", (COM1_BASE as u64).to_le_bytes().to_vec());
+                }
+                fw.enable_dma(mem.clone());
+                bus.add_pio(FW_CFG_PORT, FW_CFG_PORT_COUNT, Arc::new(Mutex::new(fw)));
+                reset_vector(&partition)?;
             }
         }
 
         let shared = Arc::new(Shared {
             bus,
             ioapic,
+            pic,
+            _rom: rom,
             partition,
             control: Control {
                 state: Mutex::new(ControlState { run: RunState::Running, reason: None, alive: 0, parked: 0 }),
@@ -691,6 +801,19 @@ impl Vm {
         }
     }
 
+    /// Brings `screen` up to date with the guest picture; returns the
+    /// rectangle that changed.
+    pub fn update_screen(&self, screen: &mut Screen) -> Option<Rect> {
+        match &self.display {
+            Display::None => None,
+            Display::Vga(vga) => vga.lock().unwrap().update_screen(screen),
+            Display::Linear(_) => {
+                let (w, h, rgba) = self.framebuffer_rgba()?;
+                screen.replace(w, h, &rgba)
+            }
+        }
+    }
+
     pub fn cpus(&self) -> u32 {
         self.shared.cpus
     }
@@ -827,8 +950,16 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
     // local APIC emulation handles INIT/SIPI from the boot CPU.
     let trace = trace_limit();
     let mut traced = 0u64;
+    // The 8259 PIC is wired to the boot CPU's LINT0 (virtual wire mode).
+    let pic = if vp == 0 { shared.pic.as_deref() } else { None };
+    let mut pic_state = PicDelivery::default();
     while shared.wait_runnable() {
+        if let Some(pic) = pic {
+            pic_state.deliver(partition, pic)?;
+        }
         partition.run(vp, &mut exit)?;
+        pic_state.interruptible =
+            exit.exit_reason == exit_reason::X64_INTERRUPT_WINDOW || exit.vp_context.interruptible();
         if traced < trace {
             traced += 1;
             trace_exit(vp, &exit);
@@ -868,7 +999,7 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
                 }
             }
             exit_reason::X64_APIC_EOI => shared.ioapic.lock().unwrap().eoi(exit.first_u32() as u8),
-            exit_reason::X64_INTERRUPT_WINDOW => {}
+            exit_reason::X64_INTERRUPT_WINDOW => pic_state.window_requested = false,
             exit_reason::CANCELED => {}
             exit_reason::UNRECOVERABLE_EXCEPTION => {
                 // Triple fault: real hardware resets.
@@ -884,6 +1015,41 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Hands interrupts of the 8259 PIC to the boot CPU as ExtINT events. An
+/// event can only be injected where the guest accepts interrupts; otherwise
+/// the hypervisor is asked for an exit once it does (interrupt window).
+#[derive(Default)]
+struct PicDelivery {
+    /// The last exit happened at an interruptible point.
+    interruptible: bool,
+    window_requested: bool,
+}
+
+impl PicDelivery {
+    fn deliver(&mut self, partition: &Partition, pic: &Mutex<DualPic>) -> Result<()> {
+        let mut pic = pic.lock().unwrap();
+        if !pic.has_interrupt() {
+            return Ok(());
+        }
+        if self.interruptible {
+            let vector = pic.acknowledge();
+            drop(pic);
+            self.interruptible = false;
+            partition.set_register(0, reg::PENDING_EVENT, sys::ext_int_event(vector))
+        } else if !self.window_requested {
+            drop(pic);
+            self.window_requested = true;
+            partition.set_register(
+                0,
+                reg::DELIVERABILITY_NOTIFICATIONS,
+                RegisterValue::u64(sys::NOTIFY_INTERRUPT_WINDOW),
+            )
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Number of VM exits to log to stderr (`VC_TRACE=<n>`, debugging aid).

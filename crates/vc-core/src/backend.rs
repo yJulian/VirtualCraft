@@ -113,6 +113,9 @@ pub enum InputEvent {
 /// A long-lived connection for display preview and input.
 pub trait DisplaySession: Send {
     fn frame(&mut self) -> Result<Frame>;
+    /// Waits up to `timeout` for the picture to change and returns the
+    /// changed region (the whole picture on the first call).
+    fn update(&mut self, timeout: std::time::Duration) -> Result<Option<crate::framebuffer::FrameUpdate>>;
     fn send_input(&mut self, events: &[InputEvent]) -> Result<()>;
 }
 

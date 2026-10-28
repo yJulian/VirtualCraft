@@ -75,6 +75,8 @@ pub mod map_flags {
     pub const RWX: u32 = READ | WRITE | EXECUTE;
     /// ROM: reads/execution direct, writes cause a memory access exit.
     pub const ROM: u32 = READ | EXECUTE;
+    /// Record guest writes for `WHvQueryGpaRangeDirtyBitmap`.
+    pub const TRACK_DIRTY_PAGES: u32 = 0x8;
 }
 
 pub mod exit_reason {
@@ -128,8 +130,21 @@ pub mod reg {
     pub const APIC_BASE: u32 = 0x2003;
     pub const PENDING_INTERRUPTION: u32 = 0x8000_0000;
     pub const INTERRUPT_STATE: u32 = 0x8000_0001;
+    pub const PENDING_EVENT: u32 = 0x8000_0002;
     pub const DELIVERABILITY_NOTIFICATIONS: u32 = 0x8000_0004;
 }
+
+/// `WHV_X64_PENDING_EXT_INT_EVENT` in `PendingEvent`: an interrupt from
+/// the 8259 PIC (ExtINT), delivered regardless of the local APIC.
+pub fn ext_int_event(vector: u8) -> RegisterValue {
+    const PENDING: u64 = 1;
+    const TYPE_EXT_INT: u64 = 5;
+    RegisterValue::u64(PENDING | TYPE_EXT_INT << 1 | (vector as u64) << 8)
+}
+
+/// `WHV_X64_DELIVERABILITY_NOTIFICATIONS_REGISTER.InterruptNotification`:
+/// exit with `X64_INTERRUPT_WINDOW` once the guest can take an interrupt.
+pub const NOTIFY_INTERRUPT_WINDOW: u64 = 1 << 1;
 
 /// WHV_VIRTUAL_PROCESSOR_STATE_TYPE values.
 pub mod vp_state {
@@ -208,6 +223,14 @@ pub struct VpExitContext {
 impl VpExitContext {
     pub fn instruction_length(&self) -> u64 {
         (self.instruction_length_cr8 & 0x0F) as u64
+    }
+
+    /// The guest could take an external interrupt at the exit point: IF set,
+    /// no interrupt shadow (STI/MOV SS) and no event being delivered.
+    pub fn interruptible(&self) -> bool {
+        const INTERRUPTION_PENDING: u16 = 1 << 6;
+        const INTERRUPT_SHADOW: u16 = 1 << 12;
+        self.rflags & (1 << 9) != 0 && self.execution_state & (INTERRUPTION_PENDING | INTERRUPT_SHADOW) == 0
     }
 }
 
@@ -407,6 +430,8 @@ pub struct Api {
     pub get_virtual_processor_state:
         Option<unsafe extern "system" fn(Handle, u32, u32, *mut c_void, u32, *mut u32) -> Hresult>,
     pub set_virtual_processor_state: Option<unsafe extern "system" fn(Handle, u32, u32, *const c_void, u32) -> Hresult>,
+    /// Windows 10 1809 and later.
+    pub query_gpa_range_dirty_bitmap: Option<unsafe extern "system" fn(Handle, u64, u64, *mut u64, u32) -> Hresult>,
 
     pub emulator_create: unsafe extern "system" fn(*const EmulatorCallbacks, *mut Handle) -> Hresult,
     pub emulator_destroy: unsafe extern "system" fn(Handle) -> Hresult,
@@ -476,6 +501,7 @@ fn load() -> Result<Api, String> {
             translate_gva: symbol(hv, "WHvTranslateGva")?,
             get_virtual_processor_state: symbol(hv, "WHvGetVirtualProcessorState").ok(),
             set_virtual_processor_state: symbol(hv, "WHvSetVirtualProcessorState").ok(),
+            query_gpa_range_dirty_bitmap: symbol(hv, "WHvQueryGpaRangeDirtyBitmap").ok(),
             emulator_create: symbol(emu, "WHvEmulatorCreateEmulator")?,
             emulator_destroy: symbol(emu, "WHvEmulatorDestroyEmulator")?,
             emulator_try_io: symbol(emu, "WHvEmulatorTryIoEmulation")?,
