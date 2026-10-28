@@ -41,6 +41,7 @@ pub const ATTR_FIXED_PARENT: u32 = 1 << 4;
 pub const ATTR_SENSITIVE_DATA_ORIGIN: u32 = 1 << 5;
 pub const ATTR_USER_WITH_AUTH: u32 = 1 << 6;
 pub const ATTR_ADMIN_WITH_POLICY: u32 = 1 << 7;
+pub const ATTR_ENCRYPTED_DUPLICATION: u32 = 1 << 11;
 pub const ATTR_RESTRICTED: u32 = 1 << 16;
 pub const ATTR_DECRYPT: u32 = 1 << 17;
 pub const ATTR_SIGN: u32 = 1 << 18;
@@ -438,7 +439,20 @@ pub fn qualified_name(name_alg: u16, parent: &[u8], name: &[u8]) -> Vec<u8> {
 pub fn protect(name_alg: u16, seed: &[u8], sym_bits: u16, name: &[u8], data: &[u8]) -> Vec<u8> {
     let mut enc = Writer::default();
     enc.tpm2b(data);
-    let mut enc = enc.buf;
+    outer_wrap(name_alg, seed, sym_bits, name, enc.buf)
+}
+
+/// Reverses [`protect`]; `None` if the integrity check fails.
+pub fn unprotect(name_alg: u16, seed: &[u8], sym_bits: u16, name: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
+    let plain = outer_unwrap(name_alg, seed, sym_bits, name, blob)?;
+    let mut d = Reader::new(&plain);
+    let data = d.tpm2b(plain.len()).ok()?.to_vec();
+    (d.remaining() == 0).then_some(data)
+}
+
+/// The outer wrapper of [`protect`] around already marshaled bytes (for
+/// duplicates, whose contents may be an inner-wrapped blob).
+pub fn outer_wrap(name_alg: u16, seed: &[u8], sym_bits: u16, name: &[u8], mut enc: Vec<u8>) -> Vec<u8> {
     let key = kdfa(name_alg, seed, "STORAGE", name, &[], sym_bits as u32);
     crypto::aes_cfb(&key, &[0; 16], &mut enc, true);
     let ds = digest_size(name_alg).expect("name alg") as u32;
@@ -449,8 +463,7 @@ pub fn protect(name_alg: u16, seed: &[u8], sym_bits: u16, name: &[u8], data: &[u
     w.buf
 }
 
-/// Reverses [`protect`]; `None` if the integrity check fails.
-pub fn unprotect(name_alg: u16, seed: &[u8], sym_bits: u16, name: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
+pub fn outer_unwrap(name_alg: u16, seed: &[u8], sym_bits: u16, name: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
     let mut r = Reader::new(blob);
     let integrity = r.tpm2b(64).ok()?;
     let enc = &blob[r.position()..];
@@ -462,9 +475,29 @@ pub fn unprotect(name_alg: u16, seed: &[u8], sym_bits: u16, name: &[u8], blob: &
     let mut plain = enc.to_vec();
     let key = kdfa(name_alg, seed, "STORAGE", name, &[], sym_bits as u32);
     crypto::aes_cfb(&key, &[0; 16], &mut plain, false);
-    let mut d = Reader::new(&plain);
-    let data = d.tpm2b(plain.len()).ok()?.to_vec();
-    (d.remaining() == 0).then_some(data)
+    Some(plain)
+}
+
+/// Inner wrapper of a duplicate (Part 1, 23.3.2.3): H_nameAlg(sensitive ||
+/// name) as a TPM2B, then the TPM2B_SENSITIVE, all AES-CFB encrypted with
+/// `key` (zero IV).
+pub fn inner_wrap(name_alg: u16, key: &[u8], name: &[u8], sensitive: &[u8]) -> Vec<u8> {
+    let integrity = crypto::hash(name_alg, &[sensitive, name]).expect("name alg");
+    let mut w = Writer::default();
+    w.tpm2b(&integrity).bytes(sensitive);
+    crypto::aes_cfb(key, &[0; 16], &mut w.buf, true);
+    w.buf
+}
+
+/// Reverses [`inner_wrap`]: the TPM2B_SENSITIVE, or `None` if the
+/// integrity check fails.
+pub fn inner_unwrap(name_alg: u16, key: &[u8], name: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
+    let mut plain = blob.to_vec();
+    crypto::aes_cfb(key, &[0; 16], &mut plain, false);
+    let mut r = Reader::new(&plain);
+    let integrity = r.tpm2b(64).ok()?.to_vec();
+    let sensitive = &plain[r.position()..];
+    (crypto::hash(name_alg, &[sensitive, name])? == integrity).then(|| sensitive.to_vec())
 }
 
 #[derive(Clone)]

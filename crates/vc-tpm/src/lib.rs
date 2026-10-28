@@ -11,7 +11,8 @@
 //! * RSA (1024–3072) and ECC P-256 keys, keyed-hash (HMAC keys, sealed
 //!   data) and AES objects: primaries derived from the hierarchy seeds,
 //!   `Create`/`Load`/`LoadExternal`, `EvictControl` (persistent objects),
-//!   `ObjectChangeAuth`, `Unseal`
+//!   `ObjectChangeAuth`, `Unseal`, `Duplicate`/`Import` (inner and outer
+//!   wrapper, also for duplicates built outside the TPM)
 //! * `Sign`/`VerifySignature` (RSASSA, RSAPSS, ECDSA), `RSA_Encrypt`/
 //!   `RSA_Decrypt`, `HMAC`, `Quote`, `Certify`, `MakeCredential`/
 //!   `ActivateCredential`
@@ -19,7 +20,8 @@
 //!   bound), command/response HMACs, AES-CFB parameter encryption, saving
 //!   and loading of object and session contexts
 //! * policy assertions: PCR, AuthValue, Password, CommandCode, OR, Secret,
-//!   Authorize, Locality, CpHash, NameHash, NvWritten
+//!   Signed, Authorize, Locality, CpHash, NameHash, NvWritten,
+//!   DuplicationSelect
 //! * NV indices (ordinary, counter, bit field, extend) with read/write
 //!   locks
 //!
@@ -58,6 +60,7 @@ const ST_ATTEST_QUOTE: u16 = 0x8018;
 const ST_CREATION: u16 = 0x8021;
 const ST_VERIFIED: u16 = 0x8022;
 const ST_AUTH_SECRET: u16 = 0x8023;
+const ST_AUTH_SIGNED: u16 = 0x8025;
 const ST_HASHCHECK: u16 = 0x8024;
 
 /// Magic value at the start of every structure the TPM signs.
@@ -123,17 +126,20 @@ const COMMANDS: &[(u32, usize, usize, bool)] = &[
     (0x146, 0, 0, false), // StirRandom
     (0x147, 2, 2, false), // ActivateCredential
     (0x148, 2, 2, false), // Certify
+    (0x14B, 2, 1, false), // Duplicate
     (0x14E, 2, 1, false), // NV_Read
     (0x14F, 2, 1, false), // NV_ReadLock
     (0x150, 2, 1, false), // ObjectChangeAuth
     (0x151, 2, 1, false), // PolicySecret
     (0x153, 1, 1, false), // Create
     (0x155, 1, 1, false), // HMAC
+    (0x156, 1, 1, false), // Import
     (0x157, 1, 1, true),  // Load
     (0x158, 1, 1, false), // Quote
     (0x159, 1, 1, false), // RSA_Decrypt
     (0x15D, 1, 1, false), // Sign
     (0x15E, 1, 1, false), // Unseal
+    (0x160, 2, 0, false), // PolicySigned
     (0x161, 0, 0, true),  // ContextLoad
     (0x162, 1, 0, false), // ContextSave
     (0x163, 1, 0, false), // PolicyCpHash
@@ -160,6 +166,7 @@ const COMMANDS: &[(u32, usize, usize, bool)] = &[
     (0x180, 1, 0, false), // PolicyRestart
     (0x181, 0, 0, false), // ReadClock
     (0x182, 1, 1, false), // PCR_Extend
+    (0x188, 1, 0, false), // PolicyDuplicationSelect
     (0x189, 1, 0, false), // PolicyGetDigest
     (0x18A, 0, 0, false), // TestParms
     (0x18C, 1, 0, false), // PolicyPassword
@@ -168,6 +175,8 @@ const COMMANDS: &[(u32, usize, usize, bool)] = &[
 
 /// Commands whose first handle is authorized in the ADMIN role.
 const ADMIN_COMMANDS: &[u32] = &[0x13B, 0x147, 0x148, 0x150];
+/// TPM2_Duplicate, whose object handle is authorized in the DUP role.
+const CC_DUPLICATE: u32 = 0x14B;
 
 /// Algorithms reported by `TPM_CAP_ALGS` with their TPMA_ALGORITHM bits.
 const ALGORITHMS: &[(u16, u32)] = &[
@@ -729,10 +738,14 @@ impl Tpm {
     }
 
     /// Whether `handle` may be authorized by a password/HMAC session in the
-    /// role the command needs (USER or ADMIN); policy sessions always may.
+    /// role the command needs (USER, ADMIN or DUP); policy sessions always
+    /// may, and the DUP role (`Duplicate`) needs one.
     fn check_role(&self, code: u32, i: usize, handle: u32, policy: bool) -> Result<(), Rc> {
         if policy {
             return Ok(());
+        }
+        if i == 0 && code == CC_DUPLICATE {
+            return Err(rc::AUTH_UNAVAILABLE);
         }
         let admin = i == 0 && ADMIN_COMMANDS.contains(&code);
         let ok = match handle >> 24 {
@@ -791,7 +804,8 @@ impl Tpm {
                 let Some(&h) = authorized else { return Err(rc::session(rc::ATTRIBUTES, n)) };
                 let name_parts: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
                 let name_hash = crypto::hash(s.auth_hash, &name_parts).expect("session hash");
-                let admin = i == 0 && ADMIN_COMMANDS.contains(&code);
+                // ADMIN and DUP role policies must name the command.
+                let admin = i == 0 && (ADMIN_COMMANDS.contains(&code) || code == CC_DUPLICATE);
                 self.check_policy(ps, code, h, admin, &cp_hash, &name_hash, locality, n)?;
                 if ps.password_needed {
                     if trim_auth(&a.hmac) != trim_auth(&self.entity_auth(h)) {
@@ -926,11 +940,14 @@ impl Tpm {
             0x148 => self.certify(handles[0], handles[1], p, out)?,
             0x147 => self.activate_credential(handles[0], handles[1], p, out)?,
             0x168 => self.make_credential(handles[0], p, out)?,
+            0x14B => self.duplicate(handles[0], handles[1], p, out)?,
+            0x156 => self.import(handles[0], p, out)?,
             0x162 => self.context_save(handles[0], out)?,
             0x161 => return self.context_load(p).map(Some),
             0x165 => self.flush_context(p.u32()?)?,
             0x176 => return self.start_auth_session(handles[0], handles[1], p, out).map(Some),
-            0x151 | 0x163 | 0x16A | 0x16B | 0x16C | 0x16F | 0x170 | 0x171 | 0x17F | 0x180 | 0x189 | 0x18C | 0x18F => {
+            0x151 | 0x160 | 0x163 | 0x16A | 0x16B | 0x16C | 0x16F | 0x170 | 0x171 | 0x17F | 0x180 | 0x188 | 0x189 | 0x18C
+            | 0x18F => {
                 self.run_policy(code, handles, p, out)?
             }
             0x122 | 0x12A | 0x134 | 0x135 | 0x136 | 0x137 | 0x138 | 0x13B | 0x14E | 0x14F | 0x169 => {

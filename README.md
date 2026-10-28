@@ -85,7 +85,7 @@ code. A new backend (e.g. Hyper-V/WMI or libvirt) only has to implement `vc_core
 | Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP), linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
 | Network | built-in NAT like QEMU's “user” network: DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
-| TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend); state in `nvram/tpm2.json` |
+| TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend); state in `nvram/tpm2.json` |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
 
 ISO images are attached natively to an ATAPI DVD drive on the AHCI controller; OVMF boots them via El Torito.
@@ -96,9 +96,8 @@ guest. Graphical VMs have a USB tablet: the mouse pointer in the guest sits exac
 fallback.
 
 **Not native yet:** BIOS boot, e1000e/RTL8139 (emulated as e1000),
-Secure Boot (the bundled OVMF has no Secure Boot; WHPX cannot run the SMM build), TPM `Import`/`Duplicate`,
-`PolicySigned` and EK certificates, USB devices other than the tablet, UDP port forwards. Use the QEMU backend
-for these.
+Secure Boot (the bundled OVMF has no Secure Boot; WHPX cannot run the SMM build), TPM EK certificates,
+USB devices other than the tablet, UDP port forwards. Use the QEMU backend for these.
 
 ### Hyper-V backend (GPU partitioning)
 
@@ -206,6 +205,6 @@ cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX int
 ## Roadmap
 
 1. USB passthrough / more USB devices
-2. Secure Boot (OVMF build with Secure Boot, without SMM); TPM `Import`/`Duplicate`, `PolicySigned`, EK certificate
+2. Secure Boot (OVMF build with Secure Boot, without SMM); TPM EK certificate
 3. KVM backend for Linux hosts (same device model as vc-whpx)
 4. Live snapshots (including guest memory), file association for `.vcraft`

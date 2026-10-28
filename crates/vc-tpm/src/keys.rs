@@ -2,7 +2,10 @@
 //! signatures, RSA encryption, attestation and credentials.
 
 use super::*;
-use object::{Key, Scheme, Sensitive, ATTR_FIXED_PARENT, ATTR_FIXED_TPM, ATTR_RESTRICTED, ATTR_SIGN, ATTR_ST_CLEAR};
+use object::{
+    Key, Scheme, Sensitive, ATTR_ENCRYPTED_DUPLICATION, ATTR_FIXED_PARENT, ATTR_FIXED_TPM, ATTR_RESTRICTED, ATTR_SIGN,
+    ATTR_ST_CLEAR,
+};
 
 /// Persistent handles of the owner (evicted by `Clear`) and of the platform.
 pub(crate) const PERSISTENT_OWNER: std::ops::RangeInclusive<u32> = 0x8100_0000..=0x817F_FFFF;
@@ -485,6 +488,108 @@ impl Tpm {
         let (seed, secret) = key.encrypt_secret("IDENTITY").ok_or(rc::handle(rc::KEY, 1))?;
         let bits = key.public.sym.expect("storage key").bits;
         out.tpm2b(&object::protect(key.name_alg(), &seed, bits, &name, &credential)).tpm2b(&secret);
+        Ok(())
+    }
+
+    /// TPM2_Duplicate: the sensitive area of an object for another parent,
+    /// optionally under an inner (symmetric) and an outer (new parent's
+    /// seed) wrapper.
+    pub(crate) fn duplicate(&self, handle: u32, new_parent: u32, p: &mut Reader, out: &mut Writer) -> Result<(), Rc> {
+        let key_in = p.tpm2b(32)?.to_vec();
+        p.next_param();
+        let sym = object::read_sym(p)?;
+        let obj = self.object(handle).ok_or(rc::handle(rc::HANDLE, 1))?;
+        if obj.attributes() & ATTR_FIXED_PARENT != 0 {
+            return Err(rc::handle(rc::ATTRIBUTES, 1));
+        }
+        let sensitive = obj.sensitive.as_ref().ok_or(rc::handle(rc::TYPE, 1))?;
+        if obj.attributes() & ATTR_ENCRYPTED_DUPLICATION != 0 {
+            if sym.is_none() {
+                return Err(rc::param(rc::SYMMETRIC, 2));
+            }
+            if new_parent == RH_NULL {
+                return Err(rc::handle(rc::HIERARCHY, 2));
+            }
+        }
+        let mut data = Writer::default();
+        data.tpm2b(&sensitive.marshal(obj.public.kind));
+        let mut data = data.buf;
+        let mut key_out = Vec::new();
+        if let Some(sym) = sym {
+            if sym.mode != ALG_CFB {
+                return Err(rc::param(rc::MODE, 2));
+            }
+            let len = sym.bits as usize / 8;
+            // Without a caller-supplied key the TPM picks one and returns it.
+            let key = if key_in.is_empty() {
+                key_out = random(len);
+                key_out.clone()
+            } else if key_in.len() == len {
+                key_in
+            } else {
+                return Err(rc::param(rc::SIZE, 1));
+            };
+            data = object::inner_wrap(obj.name_alg(), &key, &obj.name, &data);
+        }
+        let (duplicate, secret) = if new_parent == RH_NULL {
+            (data, Vec::new())
+        } else {
+            let parent = self.object(new_parent).ok_or(rc::handle(rc::HANDLE, 2))?;
+            if !parent.public.is_storage_parent() {
+                return Err(rc::handle(rc::TYPE, 2));
+            }
+            let (seed, secret) = parent.encrypt_secret("DUPLICATE").ok_or(rc::handle(rc::KEY, 2))?;
+            let bits = parent.public.sym.expect("storage parent").bits;
+            (object::outer_wrap(parent.name_alg(), &seed, bits, &obj.name, data), secret)
+        };
+        out.tpm2b(&key_out).tpm2b(&duplicate).tpm2b(&secret);
+        Ok(())
+    }
+
+    /// TPM2_Import: takes a duplicate (from `Duplicate` or built outside the
+    /// TPM) and returns its private area wrapped for `parent`.
+    pub(crate) fn import(&self, parent: u32, p: &mut Reader, out: &mut Writer) -> Result<(), Rc> {
+        let key = p.tpm2b(32)?.to_vec();
+        p.next_param();
+        let public = object::parse_public(p.tpm2b(MAX_COMMAND)?)?;
+        p.next_param();
+        let duplicate = p.tpm2b(MAX_COMMAND)?.to_vec();
+        p.next_param();
+        let in_seed = p.tpm2b(MAX_COMMAND)?.to_vec();
+        p.next_param();
+        let sym = object::read_sym(p)?;
+        let parent = self.storage_parent(parent)?;
+        if public.has(ATTR_FIXED_TPM | ATTR_FIXED_PARENT)
+            || (public.has(ATTR_ENCRYPTED_DUPLICATION) && (sym.is_none() || in_seed.is_empty()))
+        {
+            return Err(rc::param(rc::ATTRIBUTES, 2));
+        }
+        let name = object::name(public.name_alg, &public.bytes);
+        let data = if in_seed.is_empty() {
+            duplicate
+        } else {
+            let seed = parent.decrypt_secret("DUPLICATE", &in_seed).ok_or(rc::param(rc::VALUE, 4))?;
+            let bits = parent.public.sym.expect("storage parent").bits;
+            object::outer_unwrap(parent.name_alg(), &seed, bits, &name, &duplicate).ok_or(rc::param(rc::INTEGRITY, 3))?
+        };
+        let data = match sym {
+            Some(sym) => {
+                if key.len() != sym.bits as usize / 8 {
+                    return Err(rc::param(rc::SIZE, 1));
+                }
+                object::inner_unwrap(public.name_alg, &key, &name, &data).ok_or(rc::param(rc::INTEGRITY, 3))?
+            }
+            None => data,
+        };
+        let mut r = Reader::new(&data);
+        let sensitive = r.tpm2b(data.len()).map_err(|_| rc::param(rc::INTEGRITY, 3))?;
+        if r.remaining() != 0 {
+            return Err(rc::param(rc::INTEGRITY, 3));
+        }
+        let sensitive = Sensitive::parse(sensitive, public.kind).ok_or(rc::param(rc::TYPE, 3))?;
+        // Object::new checks that the sensitive area belongs to the public one.
+        let obj = Object::new(public, Some(sensitive.clone()), parent.hierarchy, &parent.qualified_name)?;
+        out.tpm2b(&parent.wrap(&obj.name, &sensitive.marshal(obj.public.kind)));
         Ok(())
     }
 }

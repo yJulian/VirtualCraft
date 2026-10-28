@@ -2,6 +2,7 @@
 //! policyDigest, and the checks when such a session authorizes a command.
 
 use super::*;
+use object::ATTR_SIGN;
 
 /// State of a policy (or trial) session.
 #[derive(Clone, Default)]
@@ -93,7 +94,7 @@ impl Tpm {
     pub(crate) fn run_policy(&mut self, code: u32, handles: &[u32], p: &mut Reader, out: &mut Writer) -> Result<(), Rc> {
         let cc = code.to_be_bytes();
         // PolicySecret names the authorizing entity first.
-        let (h, n) = if code == 0x151 { (handles[1], 2) } else { (handles[0], 1) };
+        let (h, n) = if code == 0x151 || code == 0x160 { (handles[1], 2) } else { (handles[0], 1) };
         let hash = self.policy_session(h, n)?.auth_hash;
         match code {
             0x16B => {
@@ -231,6 +232,71 @@ impl Tpm {
                 extend(s, &[&policy_ref]);
                 // No timeout, NULL ticket.
                 out.u16(0).u16(ST_AUTH_SECRET).u32(RH_NULL).u16(0);
+            }
+            0x160 => {
+                // PolicySigned: the holder of a signing key approved this session
+                // by signing H(nonceTPM || expiration || cpHashA || policyRef).
+                let nonce = p.tpm2b(64)?.to_vec();
+                p.next_param();
+                let cp_hash = p.tpm2b(64)?.to_vec();
+                p.next_param();
+                let policy_ref = p.tpm2b(64)?.to_vec();
+                p.next_param();
+                let expiration = p.u32()?;
+                p.next_param();
+                let signature = p.bytes(p.remaining())?.to_vec();
+                let key = self.object(handles[0]).ok_or(rc::handle(rc::HANDLE, 1))?;
+                if key.attributes() & ATTR_SIGN == 0 {
+                    return Err(rc::handle(rc::ATTRIBUTES, 1));
+                }
+                let key_name = key.name.clone();
+                let s = &self.sessions[&h];
+                if !nonce.is_empty() && nonce != s.nonce_tpm {
+                    return Err(rc::param(rc::NONCE, 1));
+                }
+                // Trial sessions only compute the digest.
+                if !s.policy.as_ref().unwrap().trial {
+                    let sig_hash = signature.get(2..4).map(|b| u16::from_be_bytes([b[0], b[1]])).ok_or(rc::param(rc::SIZE, 5))?;
+                    let a_hash = crypto::hash(sig_hash, &[&nonce, &expiration.to_be_bytes(), &cp_hash, &policy_ref])
+                        .ok_or(rc::param(rc::HASH, 5))?;
+                    key.verify(&a_hash, &mut Reader::new(&signature)).map_err(|_| rc::param(rc::SIGNATURE, 5))?;
+                }
+                let s = self.policy_session(h, n)?;
+                if !cp_hash.is_empty() {
+                    let ps = s.policy.as_mut().unwrap();
+                    if ps.cp_hash.as_ref().is_some_and(|c| *c != cp_hash) {
+                        return Err(rc::CPHASH);
+                    }
+                    ps.cp_hash = Some(cp_hash);
+                }
+                extend(s, &[&cc, &key_name]);
+                extend(s, &[&policy_ref]);
+                // No timeout, NULL ticket.
+                out.u16(0).u16(ST_AUTH_SIGNED).u32(RH_NULL).u16(0);
+            }
+            0x188 => {
+                // PolicyDuplicationSelect: allow Duplicate of an object to a new parent.
+                let object_name = p.tpm2b(66)?.to_vec();
+                p.next_param();
+                let parent_name = p.tpm2b(66)?.to_vec();
+                p.next_param();
+                let include_object = p.u8()?;
+                let name_hash = crypto::hash(hash, &[&object_name, &parent_name]).expect("session hash");
+                let s = self.policy_session(h, n)?;
+                let ps = s.policy.as_mut().unwrap();
+                if ps.command_code.is_some_and(|c| c != 0x14B) {
+                    return Err(rc::COMMAND_CODE);
+                }
+                if ps.name_hash.is_some() {
+                    return Err(rc::CPHASH);
+                }
+                ps.name_hash = Some(name_hash);
+                ps.command_code = Some(0x14B);
+                if include_object != 0 {
+                    extend(s, &[&cc, &object_name, &parent_name, &[1]]);
+                } else {
+                    extend(s, &[&cc, &parent_name, &[0]]);
+                }
             }
             0x16A => {
                 // PolicyAuthorize: replace an approved policy by the signer's name.

@@ -647,3 +647,101 @@ fn session_context_save_and_load() {
     assert_eq!(policy_digest(&mut t, s), digest);
     assert_ne!(call(&mut t, 0x161, &[], &[], &blob).unwrap_err(), 0, "a session context loads only once");
 }
+
+#[test]
+fn duplicate_and_import() {
+    let mut t = started();
+    let srk = srk(&mut t);
+    // A second storage key (other hierarchy, so another key) as new parent.
+    let (new_parent, _) = create_primary(&mut t, RH_ENDORSEMENT, &rsa_template(SRK_ATTRIBUTES, &[], true, &[ALG_NULL], 0));
+
+    // Duplication needs a policy that names TPM2_Duplicate.
+    let trial = start_session(&mut t, 3);
+    call(&mut t, 0x16C, &[trial], &[], &0x14Bu32.to_be_bytes()).unwrap();
+    let policy = policy_digest(&mut t, trial);
+    call(&mut t, 0x165, &[], &[], &trial.to_be_bytes()).unwrap();
+    let (private, public) = create(&mut t, srk, &sealed_template(ATTR_USER_WITH_AUTH, &policy), b"pw", b"movable").unwrap();
+    let item = load(&mut t, srk, &private, &public);
+
+    let mut no_inner = Writer::default();
+    no_inner.u16(0).u16(ALG_NULL);
+    let mut inner = Writer::default();
+    inner.u16(0).u16(ALG_AES).u16(128).u16(ALG_CFB);
+    assert_eq!(
+        call(&mut t, 0x14B, &[item, new_parent], &[Auth::Pw(b"pw")], &no_inner.buf).unwrap_err(),
+        rc::AUTH_UNAVAILABLE,
+        "the DUP role needs a policy"
+    );
+    let mut duplicates = Vec::new();
+    for sym in [&no_inner, &inner] {
+        let session = start_session(&mut t, 1);
+        call(&mut t, 0x16C, &[session], &[], &0x14Bu32.to_be_bytes()).unwrap();
+        let (_, out) = call(&mut t, 0x14B, &[item, new_parent], &[Auth::Session(session, b"")], &sym.buf).unwrap();
+        let mut r = Reader::new(&out);
+        let key = r.tpm2b(32).unwrap().to_vec();
+        let dup = r.tpm2b(4096).unwrap().to_vec();
+        let seed = r.tpm2b(512).unwrap().to_vec();
+        assert_eq!(key.len(), if sym.buf.len() > 4 { 16 } else { 0 });
+        duplicates.push((key, dup, seed, &sym.buf[2..]));
+    }
+    call(&mut t, 0x165, &[], &[], &item.to_be_bytes()).unwrap();
+
+    let import = |t: &mut Tpm, key: &[u8], dup: &[u8], seed: &[u8], sym: &[u8]| {
+        let mut p = Writer::default();
+        p.tpm2b(key).tpm2b(&public).tpm2b(dup).tpm2b(seed).bytes(sym);
+        call(t, 0x156, &[new_parent], &[Auth::Pw(b"")], &p.buf).map(|(_, out)| Reader::new(&out).tpm2b(4096).unwrap().to_vec())
+    };
+    for (key, dup, seed, sym) in &duplicates {
+        let private = import(&mut t, key, dup, seed, sym).unwrap();
+        let item = load(&mut t, new_parent, &private, &public);
+        assert_eq!(unseal(&mut t, item, Auth::Pw(b"pw")).unwrap(), b"movable");
+        call(&mut t, 0x165, &[], &[], &item.to_be_bytes()).unwrap();
+    }
+    let (key, dup, seed, sym) = &duplicates[1];
+    let mut bad = dup.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(import(&mut t, key, &bad, seed, sym).unwrap_err(), rc::param(rc::INTEGRITY, 3));
+    assert_eq!(import(&mut t, &[0; 16], dup, seed, sym).unwrap_err(), rc::param(rc::INTEGRITY, 3), "wrong inner key");
+    // The duplicate is bound to the new parent.
+    let mut p = Writer::default();
+    p.tpm2b(key).tpm2b(&public).tpm2b(dup).tpm2b(seed).bytes(sym);
+    assert_ne!(call(&mut t, 0x156, &[srk], &[Auth::Pw(b"")], &p.buf).unwrap_err(), 0);
+}
+
+#[test]
+fn policy_signed() {
+    let mut t = started();
+    let srk = srk(&mut t);
+    let (signer, signer_name) = create_primary(&mut t, RH_OWNER, &ecc_template(SIGN_KEY, &[ALG_ECDSA, ALG_SHA256]));
+    let policy_signed = |t: &mut Tpm, session: u32, signature: &[u8]| {
+        let nonce = t.sessions[&session].nonce_tpm.clone();
+        let mut p = Writer::default();
+        p.tpm2b(&nonce).u16(0).u16(0).u32(0).bytes(signature);
+        call(t, 0x160, &[signer, session], &[], &p.buf).map(|_| ())
+    };
+    let sign = |t: &mut Tpm, digest: &[u8]| {
+        let mut p = Writer::default();
+        p.tpm2b(digest).u16(ALG_NULL).u16(ST_HASHCHECK).u32(RH_NULL).u16(0);
+        call(t, 0x15D, &[signer], &[Auth::Pw(b"")], &p.buf).unwrap().1
+    };
+
+    // The policy only depends on the signer's name (and policyRef).
+    let trial = start_session(&mut t, 3);
+    policy_signed(&mut t, trial, &[0x00, 0x10]).unwrap();
+    let policy = policy_digest(&mut t, trial);
+    let step = Sha256::new().chain_update([0u8; 32]).chain_update(0x160u32.to_be_bytes()).chain_update(&signer_name).finalize();
+    assert_eq!(policy, Sha256::digest(step).to_vec());
+    call(&mut t, 0x165, &[], &[], &trial.to_be_bytes()).unwrap();
+
+    let (private, public) = create(&mut t, srk, &sealed_template(FIXED, &policy), b"", b"signed").unwrap();
+    let item = load(&mut t, srk, &private, &public);
+    let session = start_session(&mut t, 1);
+    // aHash = H(nonceTPM || expiration || cpHashA || policyRef)
+    let nonce = t.sessions[&session].nonce_tpm.clone();
+    let a_hash = Sha256::new().chain_update(&nonce).chain_update([0u8; 4]).finalize().to_vec();
+    let wrong = sign(&mut t, &Sha256::digest(b"something else"));
+    assert_eq!(policy_signed(&mut t, session, &wrong).unwrap_err(), rc::param(rc::SIGNATURE, 5));
+    let signature = sign(&mut t, &a_hash);
+    policy_signed(&mut t, session, &signature).unwrap();
+    assert_eq!(unseal(&mut t, item, Auth::Session(session, b"")).unwrap(), b"signed");
+}
