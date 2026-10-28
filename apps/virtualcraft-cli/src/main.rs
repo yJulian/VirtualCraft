@@ -111,6 +111,9 @@ enum Command {
     /// Adds the account to the “Hyper-V Administrators” group (one-time,
     /// with an elevation prompt) so Hyper-V VMs start without a prompt
     HypervSetup,
+    /// Shows the CA certificate that signs the EK certificates of native
+    /// TPMs (for attestation verifiers that should trust them)
+    TpmCa,
     /// Removes a VM from the library
     Remove {
         vm: String,
@@ -748,6 +751,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             #[cfg(not(windows))]
             bail!("Hyper-V is only available on Windows");
+        }
+
+        Command::TpmCa => {
+            let ca = vc_tpm::EkCa::load_or_create(lib.base_dir())?;
+            println!("{}", lib.base_dir().join(vc_tpm::CA_CERT_FILE).display());
+            print!("{}", ca.certificate_pem());
         }
 
         Command::Remove { vm, delete_files } => {

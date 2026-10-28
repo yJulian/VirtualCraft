@@ -745,3 +745,71 @@ fn policy_signed() {
     policy_signed(&mut t, session, &signature).unwrap();
     assert_eq!(unseal(&mut t, item, Auth::Session(session, b"")).unwrap(), b"signed");
 }
+
+/// Splits a DER TLV into (tag, content, rest).
+fn der_next(b: &[u8]) -> (u8, &[u8], &[u8]) {
+    let (len, hdr) = match b[1] {
+        n if n < 0x80 => (n as usize, 2),
+        n => {
+            let k = (n & 0x7F) as usize;
+            (b[2..2 + k].iter().fold(0usize, |a, &x| a << 8 | x as usize), 2 + k)
+        }
+    };
+    (b[0], &b[hdr..hdr + len], &b[hdr + len..])
+}
+
+#[test]
+fn ek_certificates() {
+    use p256::ecdsa::signature::Verifier;
+    let mut t = Tpm::open(None).unwrap();
+    let ca = EkCa::create();
+    t.provision_ek_certificates(&ca).unwrap();
+    t.execute(&cmd(0x144, &[], false, &[0, 0]), 0);
+
+    let read_nv = |t: &mut Tpm, index: u32| {
+        let (_, public) = call(t, 0x169, &[index], &[], &[]).unwrap();
+        let nv_public = Reader::new(&public).tpm2b(1024).unwrap().to_vec();
+        let size = u16::from_be_bytes(nv_public[nv_public.len() - 2..].try_into().unwrap());
+        let mut data = Vec::new();
+        while data.len() < size as usize {
+            let n = (size as usize - data.len()).min(1024) as u16;
+            let mut p = Writer::default();
+            p.u16(n).u16(data.len() as u16);
+            let (_, out) = call(t, 0x14E, &[RH_OWNER, index], &[Auth::Pw(b"")], &p.buf).unwrap();
+            data.extend_from_slice(Reader::new(&out).tpm2b(1024).unwrap());
+        }
+        data
+    };
+    let rsa_cert = read_nv(&mut t, EK_CERT_RSA_INDEX);
+    let ecc_cert = read_nv(&mut t, EK_CERT_ECC_INDEX);
+
+    // The certificates hold the EKs that CreatePrimary gives for the default templates.
+    let ek_template = rsa_template(EK_ATTRIBUTES, &unhex(EK_POLICY), true, &[ALG_NULL], 256);
+    let (ek, _) = create_primary(&mut t, RH_ENDORSEMENT, &ek_template);
+    let modulus = t.object(ek).unwrap().public.unique.clone();
+    assert!(rsa_cert.windows(256).any(|w| w == modulus.as_slice()));
+
+    // Both are signed by the CA, and the CA certificate by itself.
+    let verifier = p256::ecdsa::VerifyingKey::from(ca.public_key());
+    for cert in [&rsa_cert, &ecc_cert, &ca.certificate_der().to_vec()] {
+        let (tag, body, rest) = der_next(cert);
+        assert_eq!((tag, rest.len()), (0x30, 0));
+        let (_, _, after_tbs) = der_next(body);
+        let tbs = &body[..body.len() - after_tbs.len()];
+        let (_, _, sig) = der_next(after_tbs);
+        let (_, bits, _) = der_next(sig);
+        let sig = p256::ecdsa::Signature::from_der(&bits[1..]).unwrap();
+        verifier.verify(tbs, &sig).unwrap();
+    }
+
+    // Provisioning again keeps the certificates.
+    t.provision_ek_certificates(&ca).unwrap();
+    assert_eq!(t.state.nv[&EK_CERT_RSA_INDEX].data(), rsa_cert.as_slice());
+    // A new CA replaces them.
+    t.provision_ek_certificates(&EkCa::create()).unwrap();
+    assert_ne!(t.state.nv[&EK_CERT_RSA_INDEX].data(), rsa_cert.as_slice());
+    // They cannot be overwritten from the guest.
+    let mut p = Writer::default();
+    p.tpm2b(b"x").u16(0);
+    assert_eq!(call(&mut t, 0x137, &[RH_PLATFORM, EK_CERT_RSA_INDEX], &[Auth::Pw(b"")], &p.buf).unwrap_err(), rc::NV_LOCKED);
+}

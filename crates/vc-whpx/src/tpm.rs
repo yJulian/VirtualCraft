@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use vc_tpm::Tpm;
+use vc_tpm::{EkCa, Tpm};
 
 use crate::bus::{read_le, write_le, MmioDevice};
 
@@ -52,10 +52,18 @@ pub struct TpmCrb {
 }
 
 impl TpmCrb {
-    /// `state`: file holding the TPM's persistent state (`None`: volatile).
-    pub fn new(state: Option<&Path>) -> Result<Self> {
+    /// `state`: file holding the TPM's persistent state (`None`: volatile);
+    /// `ek_ca`: directory of the CA that certifies the EK.
+    pub fn new(state: Option<&Path>, ek_ca: Option<&Path>) -> Result<Self> {
+        let mut tpm = Tpm::open(state)?;
+        if let Some(dir) = ek_ca {
+            // Without certificates the TPM still works; attestation does not.
+            if let Err(e) = EkCa::load_or_create(dir).and_then(|ca| tpm.provision_ek_certificates(&ca)) {
+                eprintln!("TPM: no EK certificates: {e:#}");
+            }
+        }
         Ok(TpmCrb {
-            tpm: Tpm::open(state)?,
+            tpm,
             assigned: false,
             idle: true,
             cancel: 0,

@@ -3,7 +3,7 @@
 
 use super::*;
 use object::{
-    Key, Scheme, Sensitive, ATTR_ENCRYPTED_DUPLICATION, ATTR_FIXED_PARENT, ATTR_FIXED_TPM, ATTR_RESTRICTED, ATTR_SIGN,
+    Key, Public, Scheme, Sensitive, ATTR_ENCRYPTED_DUPLICATION, ATTR_FIXED_PARENT, ATTR_FIXED_TPM, ATTR_RESTRICTED, ATTR_SIGN,
     ATTR_ST_CLEAR,
 };
 
@@ -98,7 +98,7 @@ impl Tpm {
     pub(crate) fn create_primary(&mut self, hierarchy: u32, p: &mut Reader, locality: u8, out: &mut Writer) -> Result<u32, Rc> {
         let (auth, data) = read_sensitive_create(p)?;
         p.next_param();
-        let mut public = object::parse_public(p.tpm2b(MAX_COMMAND)?)?;
+        let public = object::parse_public(p.tpm2b(MAX_COMMAND)?)?;
         p.next_param();
         let outside_info = p.tpm2b(66)?.to_vec();
         p.next_param();
@@ -108,47 +108,7 @@ impl Tpm {
             return Err(rc::param(rc::SIZE, 1));
         }
         self.free_object_slot()?;
-
-        // Primary keys derive from the hierarchy seed and the template, so the
-        // same template always gives the same key. RSA key generation is slow,
-        // so its results are cached (keyed by seed and template).
-        let seed = self.seed(hierarchy)?.to_vec();
-        let template_hash = crypto::hash(ALG_SHA256, &[&public.bytes]).expect("sha256");
-        let data_hash = crypto::hash(ALG_SHA256, &[&data]).expect("sha256");
-        let cache_key: String = crypto::hash(ALG_SHA256, &[&seed, &template_hash, &data_hash])
-            .expect("sha256")
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let cached = if hierarchy == RH_NULL {
-            self.null_primaries.get(&cache_key).cloned()
-        } else {
-            self.state.primaries.get(&cache_key).map(|(p, s)| (p.0.clone(), s.0.clone()))
-        };
-        let (public, mut sensitive) = match cached.and_then(|(p, s)| {
-            let p = object::parse_public(&p).ok()?;
-            let s = Sensitive::parse(&s, p.kind)?;
-            Some((p, s))
-        }) {
-            Some(hit) => hit,
-            None => {
-                let mut rng = object::seeded_rng(&crypto::kdfa(ALG_SHA256, &seed, "PRIMARY", &template_hash, &data_hash, 256));
-                let sensitive = object::generate(&mut public, &data, &mut rng)?;
-                if public.kind == object::ALG_RSA {
-                    let entry = (public.bytes.clone(), sensitive.marshal(public.kind));
-                    if hierarchy == RH_NULL {
-                        self.null_primaries.insert(cache_key, entry);
-                    } else {
-                        if self.state.primaries.len() >= 16 {
-                            self.state.primaries.clear();
-                        }
-                        self.state.primaries.insert(cache_key, (Blob(entry.0), Blob(entry.1)));
-                        self.commit();
-                    }
-                }
-                (public, sensitive)
-            }
-        };
+        let (public, mut sensitive) = self.derive_primary(hierarchy, public, &data)?;
         sensitive.auth = auth;
         let obj = Object::new(public, Some(sensitive), hierarchy, &hierarchy.to_be_bytes())?;
         out.tpm2b(&obj.public.bytes);
@@ -164,6 +124,50 @@ impl Tpm {
         );
         out.tpm2b(&obj.name);
         self.load_object(obj)
+    }
+
+    /// The key of a primary object: derived from the hierarchy seed and the
+    /// template, so the same template always gives the same key (with an
+    /// empty authValue). RSA key generation is slow, so its results are
+    /// cached (keyed by seed and template).
+    pub(crate) fn derive_primary(&mut self, hierarchy: u32, mut public: Public, data: &[u8]) -> Result<(Public, Sensitive), Rc> {
+        let seed = self.seed(hierarchy)?.to_vec();
+        let template_hash = crypto::hash(ALG_SHA256, &[&public.bytes]).expect("sha256");
+        let data_hash = crypto::hash(ALG_SHA256, &[data]).expect("sha256");
+        let cache_key: String = crypto::hash(ALG_SHA256, &[&seed, &template_hash, &data_hash])
+            .expect("sha256")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let cached = if hierarchy == RH_NULL {
+            self.null_primaries.get(&cache_key).cloned()
+        } else {
+            self.state.primaries.get(&cache_key).map(|(p, s)| (p.0.clone(), s.0.clone()))
+        };
+        Ok(match cached.and_then(|(p, s)| {
+            let p = object::parse_public(&p).ok()?;
+            let s = Sensitive::parse(&s, p.kind)?;
+            Some((p, s))
+        }) {
+            Some(hit) => hit,
+            None => {
+                let mut rng = object::seeded_rng(&crypto::kdfa(ALG_SHA256, &seed, "PRIMARY", &template_hash, &data_hash, 256));
+                let sensitive = object::generate(&mut public, data, &mut rng)?;
+                if public.kind == object::ALG_RSA {
+                    let entry = (public.bytes.clone(), sensitive.marshal(public.kind));
+                    if hierarchy == RH_NULL {
+                        self.null_primaries.insert(cache_key, entry);
+                    } else {
+                        if self.state.primaries.len() >= 16 {
+                            self.state.primaries.clear();
+                        }
+                        self.state.primaries.insert(cache_key, (Blob(entry.0), Blob(entry.1)));
+                        self.commit();
+                    }
+                }
+                (public, sensitive)
+            }
+        })
     }
 
     pub(crate) fn create(&mut self, parent: u32, p: &mut Reader, locality: u8, out: &mut Writer) -> Result<(), Rc> {

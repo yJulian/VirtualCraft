@@ -173,7 +173,7 @@ fn main() -> anyhow::Result<()> {
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
-            tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()) }),
+            tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()), ek_ca: env("VC_TPM_CA").map(Into::into) }),
         })?;
         *current.lock().unwrap() = Some(vm.clone());
         vm.start()?;

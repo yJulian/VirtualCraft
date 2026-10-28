@@ -30,6 +30,8 @@
 //! to the VM's UEFI variables.
 
 mod crypto;
+mod der;
+mod ekcert;
 mod keys;
 mod nv;
 mod object;
@@ -50,6 +52,7 @@ use object::{
     ATTR_ADMIN_WITH_POLICY, ATTR_DECRYPT, ATTR_USER_WITH_AUTH, ECC_NIST_P256,
 };
 use policy::PolicyState;
+pub use ekcert::{EkCa, CA_CERT_FILE, EK_CERT_ECC_INDEX, EK_CERT_RSA_INDEX};
 pub use rc::Rc;
 use wire::{Reader, Writer};
 

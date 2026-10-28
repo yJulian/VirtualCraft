@@ -174,8 +174,8 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
     }
     if cfg.hardware.tpm {
         notes.push(
-            "TPM 2.0 is emulated (measured boot, ECC keys, HMAC sessions); RSA keys, NV storage and \
-             sealing are not implemented yet, so BitLocker and Windows Hello cannot use it"
+            "TPM 2.0 is emulated; its EK certificates come from this installation's own CA \
+             (tpm-ca.crt in the library directory), so Microsoft's attestation service does not accept them"
                 .into(),
         );
     }

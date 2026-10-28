@@ -4159,6 +4159,7 @@ dependencies = [
  "serde_json",
  "vc-backends",
  "vc-core",
+ "vc-tpm",
 ]
 
 [[package]]

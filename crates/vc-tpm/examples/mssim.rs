@@ -2,13 +2,14 @@
 //! that tools built on tpm2-tss can talk to it (`--tcti mssim:host=…`).
 //!
 //! ```text
-//! cargo run -p vc-tpm --example mssim -- [state.json] [port]
+//! cargo run -p vc-tpm --example mssim -- [state.json] [port] [EK CA directory]
 //! tpm2_startup -c -T mssim:host=127.0.0.1,port=2321
 //! ```
 //!
 //! The command port is `port`, the platform port (power, NV, cancel
 //! signals) `port + 1`. Power-on starts a TPM from the state file, as a
-//! VM boot would.
+//! VM boot would. With a CA directory, the EK certificates are provisioned
+//! first (as the VMM does with the library's CA).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use vc_tpm::Tpm;
+use vc_tpm::{EkCa, Tpm};
 
 const SEND_COMMAND: u32 = 8;
 const REMOTE_HANDSHAKE: u32 = 15;
@@ -85,7 +86,11 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let state = args.next().map(PathBuf::from);
     let port: u16 = args.next().map_or(Ok(2321), |p| p.parse())?;
-    let tpm = Arc::new(Mutex::new(Tpm::open(state.as_deref())?));
+    let mut tpm = Tpm::open(state.as_deref())?;
+    if let Some(dir) = args.next() {
+        tpm.provision_ek_certificates(&EkCa::load_or_create(dir.as_ref())?)?;
+    }
+    let tpm = Arc::new(Mutex::new(tpm));
     let commands = TcpListener::bind(("127.0.0.1", port))?;
     let platform = TcpListener::bind(("127.0.0.1", port + 1))?;
     println!("TPM simulator on ports {port}/{}", port + 1);

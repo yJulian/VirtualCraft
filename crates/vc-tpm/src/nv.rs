@@ -16,6 +16,7 @@ const NV_PPREAD: u32 = 1 << 16;
 const NV_OWNERREAD: u32 = 1 << 17;
 const NV_AUTHREAD: u32 = 1 << 18;
 const NV_POLICYREAD: u32 = 1 << 19;
+const NV_NO_DA: u32 = 1 << 25;
 const NV_CLEAR_STCLEAR: u32 = 1 << 27;
 const NV_READLOCKED: u32 = 1 << 28;
 const NV_WRITTEN: u32 = 1 << 29;
@@ -45,6 +46,32 @@ pub(crate) struct NvIndex {
 }
 
 impl NvIndex {
+    /// A platform index holding a certificate, written and locked like a
+    /// manufacturer-provisioned EK certificate (readable with owner or
+    /// empty index authorization).
+    pub fn certificate(data: Vec<u8>) -> NvIndex {
+        NvIndex {
+            name_alg: ALG_SHA256,
+            attributes: NV_PPWRITE
+                | NV_WRITEDEFINE
+                | NV_WRITELOCKED
+                | NV_PPREAD
+                | NV_OWNERREAD
+                | NV_AUTHREAD
+                | NV_NO_DA
+                | NV_WRITTEN
+                | NV_PLATFORMCREATE,
+            auth_policy: Vec::new(),
+            auth: Vec::new(),
+            data_size: data.len() as u16,
+            data,
+        }
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
     fn kind(&self) -> u32 {
         (self.attributes >> 4) & 0xF
     }
