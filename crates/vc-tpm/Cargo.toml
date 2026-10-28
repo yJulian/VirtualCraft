@@ -11,8 +11,11 @@ anyhow.workspace = true
 cfb-mode = "0.8"
 getrandom.workspace = true
 hmac = "0.12"
-p256 = { version = "0.13", features = ["ecdh"] }
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+rand_chacha = "0.3"
+rand_core = "0.6"
+rsa = "0.9"
 serde.workspace = true
 serde_json.workspace = true
-sha1.workspace = true
-sha2.workspace = true
+sha1 = { workspace = true, features = ["oid"] }
+sha2 = { workspace = true, features = ["oid"] }

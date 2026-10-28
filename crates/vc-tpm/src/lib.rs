@@ -3,24 +3,35 @@
 //! native VMM exposes it through a CRB interface (`vc-whpx`), a KVM backend
 //! can reuse it unchanged.
 //!
-//! Implemented so far:
+//! Implemented:
 //! * startup, self tests, capability queries, random numbers, clock
 //! * PCR banks (SHA-1, SHA-256): extend, event, read, reset, allocate
-//! * hashing, `TestParms`, hierarchy control and authorization values,
-//!   `Clear`, dictionary-attack settings
-//! * ECC P-256 primary keys (derived from the hierarchy seeds), `ReadPublic`,
-//!   context save/load and flush
-//! * password and HMAC sessions (salted via ECDH, bound), command/response
-//!   HMACs and AES-CFB parameter encryption
+//! * hashing, `TestParms`, hierarchy control, authorization values and
+//!   policies, `Clear`, dictionary-attack settings
+//! * RSA (1024–3072) and ECC P-256 keys, keyed-hash (HMAC keys, sealed
+//!   data) and AES objects: primaries derived from the hierarchy seeds,
+//!   `Create`/`Load`/`LoadExternal`, `EvictControl` (persistent objects),
+//!   `ObjectChangeAuth`, `Unseal`
+//! * `Sign`/`VerifySignature` (RSASSA, RSAPSS, ECDSA), `RSA_Encrypt`/
+//!   `RSA_Decrypt`, `HMAC`, `Quote`, `Certify`, `MakeCredential`/
+//!   `ActivateCredential`
+//! * password, HMAC and policy sessions (salted via RSA-OAEP or ECDH,
+//!   bound), command/response HMACs, AES-CFB parameter encryption, saving
+//!   and loading of object and session contexts
+//! * policy assertions: PCR, AuthValue, Password, CommandCode, OR, Secret,
+//!   Authorize, Locality, CpHash, NameHash, NvWritten
+//! * NV indices (ordinary, counter, bit field, extend) with read/write
+//!   locks
 //!
-//! Still missing: RSA keys, child objects (`Create`/`Load`), policy
-//! sessions, NV indices, persistent objects and sealing.
-//!
-//! Persistent state (seeds, authorization values, PCR bank allocation,
-//! clock) is a JSON file next to the VM's UEFI variables.
+//! Persistent state (seeds, authorization values and policies, PCR bank
+//! allocation, clock, persistent objects, NV indices) is a JSON file next
+//! to the VM's UEFI variables.
 
 mod crypto;
+mod keys;
+mod nv;
 mod object;
+mod policy;
 mod rc;
 mod wire;
 
@@ -32,19 +43,27 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crypto::{digest_size, ALG_SHA1, ALG_SHA256, ALG_SHA384, ALG_SHA512};
-use object::{Object, ALG_AES, ALG_CFB, ALG_ECC, ALG_NULL, ALG_RSA, ATTR_DECRYPT, ECC_NIST_P256};
+use object::{
+    Object, ALG_AES, ALG_CFB, ALG_ECC, ALG_HMAC, ALG_KEYEDHASH, ALG_NULL, ALG_RSA, ALG_SYMCIPHER, ALG_XOR,
+    ATTR_ADMIN_WITH_POLICY, ATTR_DECRYPT, ATTR_USER_WITH_AUTH, ECC_NIST_P256,
+};
+use policy::PolicyState;
 pub use rc::Rc;
 use wire::{Reader, Writer};
 
 const ST_NO_SESSIONS: u16 = 0x8001;
 const ST_SESSIONS: u16 = 0x8002;
+const ST_ATTEST_CERTIFY: u16 = 0x8017;
+const ST_ATTEST_QUOTE: u16 = 0x8018;
 const ST_CREATION: u16 = 0x8021;
+const ST_VERIFIED: u16 = 0x8022;
+const ST_AUTH_SECRET: u16 = 0x8023;
 const ST_HASHCHECK: u16 = 0x8024;
 
-const ALG_HMAC: u16 = 0x0005;
-const ALG_KEYEDHASH: u16 = 0x0008;
-const ALG_XOR: u16 = 0x000A;
-const ALG_SYMCIPHER: u16 = 0x0025;
+/// Magic value at the start of every structure the TPM signs.
+const TPM_GENERATED: u32 = 0xFF54_4347;
+/// TPM_PT_FIRMWARE_VERSION_1 and _2.
+const FIRMWARE_VERSION: u64 = 0x0002_0000_0000_0000;
 
 const RH_OWNER: u32 = 0x4000_0001;
 const RH_NULL: u32 = 0x4000_0007;
@@ -67,6 +86,9 @@ const MAX_DIGESTS_PER_READ: usize = 8;
 const MAX_BUFFER: usize = 1024;
 const MAX_COMMAND: usize = 4096;
 const MAX_OBJECTS: usize = 3;
+const MAX_PERSISTENT: usize = 7;
+/// Sessions in TPM memory, and sessions in memory or saved.
+const MAX_LOADED_SESSIONS: usize = 16;
 const MAX_SESSIONS: usize = 64;
 /// Banks the TPM can allocate (in capability order).
 const PCR_BANKS: [u16; 2] = [ALG_SHA1, ALG_SHA256];
@@ -74,14 +96,24 @@ const PCR_BANKS: [u16; 2] = [ALG_SHA1, ALG_SHA256];
 /// Commands: code, handles in the request, of which need authorization,
 /// handle in the response.
 const COMMANDS: &[(u32, usize, usize, bool)] = &[
+    (0x120, 2, 1, false), // EvictControl
     (0x121, 1, 1, false), // HierarchyControl
+    (0x122, 2, 1, false), // NV_UndefineSpace
     (0x126, 1, 1, false), // Clear
     (0x127, 1, 1, false), // ClearControl
     (0x129, 1, 1, false), // HierarchyChangeAuth
+    (0x12A, 1, 1, false), // NV_DefineSpace
     (0x12B, 1, 1, false), // PCR_Allocate
+    (0x12E, 1, 1, false), // SetPrimaryPolicy
     (0x131, 1, 1, true),  // CreatePrimary
+    (0x134, 2, 1, false), // NV_Increment
+    (0x135, 2, 1, false), // NV_SetBits
+    (0x136, 2, 1, false), // NV_Extend
+    (0x137, 2, 1, false), // NV_Write
+    (0x138, 2, 1, false), // NV_WriteLock
     (0x139, 1, 1, false), // DictionaryAttackLockReset
     (0x13A, 1, 1, false), // DictionaryAttackParameters
+    (0x13B, 1, 1, false), // NV_ChangeAuth
     (0x13C, 1, 1, false), // PCR_Event
     (0x13D, 1, 1, false), // PCR_Reset
     (0x142, 0, 0, false), // IncrementalSelfTest
@@ -89,21 +121,53 @@ const COMMANDS: &[(u32, usize, usize, bool)] = &[
     (0x144, 0, 0, false), // Startup
     (0x145, 0, 0, false), // Shutdown
     (0x146, 0, 0, false), // StirRandom
+    (0x147, 2, 2, false), // ActivateCredential
+    (0x148, 2, 2, false), // Certify
+    (0x14E, 2, 1, false), // NV_Read
+    (0x14F, 2, 1, false), // NV_ReadLock
+    (0x150, 2, 1, false), // ObjectChangeAuth
+    (0x151, 2, 1, false), // PolicySecret
+    (0x153, 1, 1, false), // Create
+    (0x155, 1, 1, false), // HMAC
+    (0x157, 1, 1, true),  // Load
+    (0x158, 1, 1, false), // Quote
+    (0x159, 1, 1, false), // RSA_Decrypt
+    (0x15D, 1, 1, false), // Sign
+    (0x15E, 1, 1, false), // Unseal
     (0x161, 0, 0, true),  // ContextLoad
     (0x162, 1, 0, false), // ContextSave
+    (0x163, 1, 0, false), // PolicyCpHash
     (0x165, 0, 0, false), // FlushContext
+    (0x167, 0, 0, true),  // LoadExternal
+    (0x168, 1, 0, false), // MakeCredential
     (0x169, 1, 0, false), // NV_ReadPublic
+    (0x16A, 1, 0, false), // PolicyAuthorize
+    (0x16B, 1, 0, false), // PolicyAuthValue
+    (0x16C, 1, 0, false), // PolicyCommandCode
+    (0x16F, 1, 0, false), // PolicyLocality
+    (0x170, 1, 0, false), // PolicyNameHash
+    (0x171, 1, 0, false), // PolicyOR
     (0x173, 1, 0, false), // ReadPublic
+    (0x174, 1, 0, false), // RSA_Encrypt
     (0x176, 2, 0, true),  // StartAuthSession
+    (0x177, 1, 0, false), // VerifySignature
     (0x17A, 0, 0, false), // GetCapability
     (0x17B, 0, 0, false), // GetRandom
     (0x17C, 0, 0, false), // GetTestResult
     (0x17D, 0, 0, false), // Hash
     (0x17E, 0, 0, false), // PCR_Read
+    (0x17F, 1, 0, false), // PolicyPCR
+    (0x180, 1, 0, false), // PolicyRestart
     (0x181, 0, 0, false), // ReadClock
     (0x182, 1, 1, false), // PCR_Extend
+    (0x189, 1, 0, false), // PolicyGetDigest
     (0x18A, 0, 0, false), // TestParms
+    (0x18C, 1, 0, false), // PolicyPassword
+    (0x18F, 1, 0, false), // PolicyNvWritten
 ];
+
+/// Commands whose first handle is authorized in the ADMIN role.
+const ADMIN_COMMANDS: &[u32] = &[0x13B, 0x147, 0x148, 0x150];
 
 /// Algorithms reported by `TPM_CAP_ALGS` with their TPMA_ALGORITHM bits.
 const ALGORITHMS: &[(u16, u32)] = &[
@@ -147,6 +211,14 @@ fn trim_auth(a: &[u8]) -> &[u8] {
     &a[..end]
 }
 
+/// TPML_PCR_SELECTION
+fn write_selection(w: &mut Writer, selection: &[(u16, Vec<u8>)]) {
+    w.u32(selection.len() as u32);
+    for (alg, select) in selection {
+        w.u16(*alg).u8(select.len() as u8).bytes(select);
+    }
+}
+
 mod hex {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -164,6 +236,11 @@ mod hex {
     }
 }
 
+/// Binary data stored as hex in the state file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Blob(#[serde(with = "hex")] Vec<u8>);
+
 /// State that survives power cycles.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Persistent {
@@ -180,6 +257,12 @@ struct Persistent {
     endorsement_auth: Vec<u8>,
     #[serde(with = "hex", default)]
     lockout_auth: Vec<u8>,
+    #[serde(with = "hex", default)]
+    owner_policy: Vec<u8>,
+    #[serde(with = "hex", default)]
+    endorsement_policy: Vec<u8>,
+    #[serde(with = "hex", default)]
+    lockout_policy: Vec<u8>,
     #[serde(default)]
     disable_clear: bool,
     /// Active PCR banks, applied at the next `TPM2_Startup(CLEAR)`.
@@ -197,6 +280,18 @@ struct Persistent {
     recovery_time: u32,
     #[serde(default = "default_lockout_recovery")]
     lockout_recovery: u32,
+    /// Persistent objects (`EvictControl`) by handle.
+    #[serde(default)]
+    persistent: BTreeMap<u32, Blob>,
+    #[serde(default)]
+    nv: BTreeMap<u32, nv::NvIndex>,
+    /// Highest value any NV counter ever had.
+    #[serde(default)]
+    nv_counter_max: u64,
+    /// Generated RSA primary keys (public, sensitive) by hash of seed and
+    /// template: deriving them again would take a while.
+    #[serde(default)]
+    primaries: BTreeMap<String, (Blob, Blob)>,
 }
 
 fn default_max_tries() -> u32 {
@@ -218,6 +313,9 @@ impl Persistent {
             owner_auth: Vec::new(),
             endorsement_auth: Vec::new(),
             lockout_auth: Vec::new(),
+            owner_policy: Vec::new(),
+            endorsement_policy: Vec::new(),
+            lockout_policy: Vec::new(),
             disable_clear: false,
             pcr_banks: PCR_BANKS.to_vec(),
             reset_count: 0,
@@ -226,6 +324,10 @@ impl Persistent {
             max_tries: default_max_tries(),
             recovery_time: default_recovery_time(),
             lockout_recovery: default_lockout_recovery(),
+            persistent: BTreeMap::new(),
+            nv: BTreeMap::new(),
+            nv_counter_max: 0,
+            primaries: BTreeMap::new(),
         }
     }
 }
@@ -244,7 +346,49 @@ struct Session {
     cipher: Option<usize>,
     /// Name of the entity the session is bound to.
     bind: Option<Vec<u8>>,
-    policy: bool,
+    policy: Option<PolicyState>,
+}
+
+impl Session {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u16(self.auth_hash).tpm2b(&self.session_key).tpm2b(&self.nonce_tpm).u16(self.cipher.unwrap_or(0) as u16);
+        match &self.bind {
+            Some(b) => w.u8(1).tpm2b(b),
+            None => w.u8(0),
+        };
+        match &self.policy {
+            Some(ps) => {
+                w.u8(1);
+                ps.write(&mut w);
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        w.buf
+    }
+
+    fn from_bytes(data: &[u8]) -> Option<Session> {
+        let mut r = Reader::new(data);
+        let auth_hash = r.u16().ok()?;
+        digest_size(auth_hash)?;
+        let session_key = r.tpm2b(64).ok()?.to_vec();
+        let nonce_tpm = r.tpm2b(64).ok()?.to_vec();
+        let cipher = match r.u16().ok()? {
+            0 => None,
+            n => Some(n as usize),
+        };
+        let bind = match r.u8().ok()? {
+            0 => None,
+            _ => Some(r.tpm2b(66).ok()?.to_vec()),
+        };
+        let policy = match r.u8().ok()? {
+            0 => None,
+            _ => Some(PolicyState::read(&mut r)?),
+        };
+        (r.remaining() == 0).then_some(Session { auth_hash, session_key, nonce_tpm, cipher, bind, policy })
+    }
 }
 
 /// One entry of the command's authorization area.
@@ -263,6 +407,7 @@ pub struct Tpm {
     banks: Vec<Bank>,
     pcr_update_counter: u32,
     platform_auth: Vec<u8>,
+    platform_policy: Vec<u8>,
     ph_enable: bool,
     sh_enable: bool,
     eh_enable: bool,
@@ -270,7 +415,15 @@ pub struct Tpm {
     /// Seed of the NULL hierarchy (new at every TPM reset).
     null_seed: Vec<u8>,
     objects: [Option<Object>; MAX_OBJECTS],
+    /// Decoded persistent objects (the bytes live in `state.persistent`).
+    persistent: BTreeMap<u32, Object>,
+    /// RSA primaries of the NULL hierarchy (see `Persistent::primaries`).
+    null_primaries: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     sessions: BTreeMap<u32, Session>,
+    /// Saved session contexts: handle and sequence number of the context.
+    saved_sessions: BTreeMap<u32, u64>,
+    /// Per authorization of the current command: whether it is a policy session.
+    policy_auth: [bool; 3],
     context_sequence: u64,
     power_on: Instant,
     clock_base: u64,
@@ -280,13 +433,14 @@ impl Tpm {
     /// Opens the TPM whose persistent state lives at `path` (created on
     /// first use); `None` gives a TPM that forgets everything when dropped.
     pub fn open(path: Option<&Path>) -> Result<Tpm> {
-        let state = match path {
+        let state: Persistent = match path {
             Some(p) if p.exists() => {
                 let text = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
                 serde_json::from_str(&text).with_context(|| format!("{} is invalid", p.display()))?
             }
             _ => Persistent::new(),
         };
+        let persistent = state.persistent.iter().filter_map(|(&h, b)| Some((h, Object::from_bytes(&b.0)?))).collect();
         let mut tpm = Tpm {
             path: path.map(Path::to_path_buf),
             clock_base: state.clock_ms,
@@ -295,13 +449,18 @@ impl Tpm {
             banks: Vec::new(),
             pcr_update_counter: 0,
             platform_auth: Vec::new(),
+            platform_policy: Vec::new(),
             ph_enable: true,
             sh_enable: true,
             eh_enable: true,
             ph_enable_nv: true,
             null_seed: random(64),
             objects: Default::default(),
+            persistent,
+            null_primaries: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            saved_sessions: BTreeMap::new(),
+            policy_auth: [false; 3],
             context_sequence: 0,
             power_on: Instant::now(),
         };
@@ -346,9 +505,13 @@ impl Tpm {
 
     // ------------------------------------------------------- entity lookup
 
+    /// A transient or persistent object.
     fn object(&self, handle: u32) -> Option<&Object> {
-        let i = handle.checked_sub(HT_TRANSIENT)? as usize;
-        self.objects.get(i)?.as_ref()
+        match handle >> 24 {
+            0x80 => self.objects.get((handle - HT_TRANSIENT) as usize)?.as_ref(),
+            0x81 => self.persistent.get(&handle),
+            _ => None,
+        }
     }
 
     fn hierarchy_enabled(&self, handle: u32) -> bool {
@@ -364,15 +527,19 @@ impl Tpm {
     fn check_handle(&self, handle: u32, n: u32) -> Result<(), Rc> {
         let ok = match handle >> 24 {
             0x00 => (handle as usize) < PCR_COUNT,
+            0x01 => self.state.nv.get(&handle).is_some_and(|nv| self.nv_enabled(nv)),
             0x40 => {
                 if !self.hierarchy_enabled(handle) {
                     return Err(rc::handle(rc::HIERARCHY, n));
                 }
                 matches!(handle, RH_OWNER | RH_NULL | RH_LOCKOUT | RH_ENDORSEMENT | RH_PLATFORM | RH_PLATFORM_NV)
             }
-            0x80 => self.object(handle).is_some(),
+            0x80 | 0x81 => match self.object(handle) {
+                Some(o) if !self.hierarchy_enabled(o.hierarchy) => return Err(rc::handle(rc::HIERARCHY, n)),
+                o => o.is_some(),
+            },
             0x02 | 0x03 => self.sessions.contains_key(&handle),
-            _ => true, // NV and persistent handles are checked by the command
+            _ => false,
         };
         if ok {
             Ok(())
@@ -387,12 +554,26 @@ impl Tpm {
             RH_ENDORSEMENT => self.state.endorsement_auth.clone(),
             RH_LOCKOUT => self.state.lockout_auth.clone(),
             RH_PLATFORM | RH_PLATFORM_NV => self.platform_auth.clone(),
-            h if h >> 24 == 0x80 => self.object(h).map(|o| o.auth.clone()).unwrap_or_default(),
-            _ => Vec::new(),
+            h if h >> 24 == 0x01 => self.state.nv.get(&h).map(|nv| nv.auth.clone()).unwrap_or_default(),
+            h => self.object(h).map(|o| o.auth().to_vec()).unwrap_or_default(),
+        }
+    }
+
+    fn entity_policy(&self, handle: u32) -> Vec<u8> {
+        match handle {
+            RH_OWNER => self.state.owner_policy.clone(),
+            RH_ENDORSEMENT => self.state.endorsement_policy.clone(),
+            RH_LOCKOUT => self.state.lockout_policy.clone(),
+            RH_PLATFORM | RH_PLATFORM_NV => self.platform_policy.clone(),
+            h if h >> 24 == 0x01 => self.state.nv.get(&h).map(|nv| nv.auth_policy().to_vec()).unwrap_or_default(),
+            h => self.object(h).map(|o| o.public.auth_policy.clone()).unwrap_or_default(),
         }
     }
 
     fn entity_name(&self, handle: u32) -> Vec<u8> {
+        if let Some(nv) = self.state.nv.get(&handle) {
+            return nv.name(handle);
+        }
         match self.object(handle) {
             Some(o) => o.name.clone(),
             None => handle.to_be_bytes().to_vec(),
@@ -448,7 +629,11 @@ impl Tpm {
         }
         let mut params = command[r.position()..].to_vec();
 
-        self.check_authorizations(code, &handles, n_auth, &auths, &params)?;
+        self.check_authorizations(code, &handles, n_auth, &auths, &params, locality)?;
+        self.policy_auth = [false; 3];
+        for (i, a) in auths.iter().enumerate() {
+            self.policy_auth[i] = self.sessions.get(&a.handle).is_some_and(|s| s.policy.is_some());
+        }
 
         // Parameter decryption (first parameter, a TPM2B).
         if let Some(i) = auths.iter().position(|a| a.attributes & SA_DECRYPT != 0) {
@@ -490,6 +675,10 @@ impl Tpm {
                     // Password session: empty nonce and HMAC.
                     w.u16(0).u8(a.attributes & SA_CONTINUE).u16(0);
                 }
+                Some(s) if s.policy.as_ref().is_some_and(|ps| ps.password_needed) && i < n_auth => {
+                    // PolicyPassword: the password went in the clear, no HMAC back.
+                    w.tpm2b(&s.nonce_tpm).u8(a.attributes).u16(0);
+                }
                 Some(s) => {
                     let rp_hash = crypto::hash(s.auth_hash, &[&0u32.to_be_bytes(), &code.to_be_bytes(), &out_params])
                         .expect("session hash");
@@ -500,9 +689,14 @@ impl Tpm {
                 }
             }
         }
-        for a in &auths {
+        for (i, a) in auths.iter().enumerate() {
             if a.attributes & SA_CONTINUE == 0 {
                 self.sessions.remove(&a.handle);
+            } else if i < n_auth {
+                // A policy session starts over once it authorized a command.
+                if let Some(ps) = self.sessions.get_mut(&a.handle).and_then(|s| s.policy.as_mut()) {
+                    ps.reset();
+                }
             }
         }
         let len = w.buf.len() as u32;
@@ -510,41 +704,103 @@ impl Tpm {
         Ok(w.buf)
     }
 
-    /// HMAC key of a session: sessionKey, plus the authorized entity's
-    /// authValue unless the session is bound to that entity.
+    /// The authValue of `authorized` that goes into a session's keys: for
+    /// policy sessions only after `PolicyAuthValue`; for HMAC sessions not
+    /// in the HMAC key when the session is bound to that entity.
+    fn session_auth(&self, s: &Session, authorized: Option<&u32>, for_hmac: bool) -> Vec<u8> {
+        let Some(&h) = authorized else { return Vec::new() };
+        let include = match &s.policy {
+            Some(ps) => ps.auth_value_needed,
+            None => !(for_hmac && s.bind.as_deref() == Some(self.entity_name(h).as_slice())),
+        };
+        if include {
+            trim_auth(&self.entity_auth(h)).to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// HMAC key of a session: sessionKey || authValue (see [`Tpm::session_auth`]).
     fn hmac_key(&self, session: u32, authorized: Option<&u32>) -> Vec<u8> {
         let Some(s) = self.sessions.get(&session) else { return Vec::new() };
         let mut key = s.session_key.clone();
-        if let Some(&h) = authorized {
-            let bound_here = s.bind.as_deref() == Some(self.entity_name(h).as_slice());
-            if !bound_here {
-                key.extend_from_slice(trim_auth(&self.entity_auth(h)));
-            }
-        }
+        key.extend(self.session_auth(s, authorized, true));
         key
     }
 
-    fn check_authorizations(&self, code: u32, handles: &[u32], n_auth: usize, auths: &[AuthIn], params: &[u8]) -> Result<(), Rc> {
+    /// Whether `handle` may be authorized by a password/HMAC session in the
+    /// role the command needs (USER or ADMIN); policy sessions always may.
+    fn check_role(&self, code: u32, i: usize, handle: u32, policy: bool) -> Result<(), Rc> {
+        if policy {
+            return Ok(());
+        }
+        let admin = i == 0 && ADMIN_COMMANDS.contains(&code);
+        let ok = match handle >> 24 {
+            0x80 | 0x81 => {
+                let attributes = self.object(handle).map_or(0, Object::attributes);
+                if admin {
+                    attributes & ATTR_ADMIN_WITH_POLICY == 0
+                } else {
+                    attributes & ATTR_USER_WITH_AUTH != 0
+                }
+            }
+            // The ADMIN role of an NV index always needs a policy.
+            0x01 => !admin,
+            _ => true,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(rc::AUTH_UNAVAILABLE)
+        }
+    }
+
+    fn check_authorizations(
+        &self,
+        code: u32,
+        handles: &[u32],
+        n_auth: usize,
+        auths: &[AuthIn],
+        params: &[u8],
+        locality: u8,
+    ) -> Result<(), Rc> {
         for (i, a) in auths.iter().enumerate() {
             let n = i as u32 + 1;
             let authorized = handles.get(i).filter(|_| i < n_auth);
-            if a.handle == RS_PW {
+            let session = self.sessions.get(&a.handle);
+            if let Some(&h) = authorized {
+                self.check_role(code, i, h, session.is_some_and(|s| s.policy.is_some()))?;
+            }
+            let Some(s) = session else {
+                // Password session
                 let Some(&h) = authorized else { return Err(rc::session(rc::VALUE, n)) };
                 if trim_auth(&a.hmac) != trim_auth(&self.entity_auth(h)) {
                     return Err(rc::session(rc::AUTH_FAIL, n));
                 }
                 continue;
-            }
-            let s = &self.sessions[&a.handle];
-            if s.policy {
-                // Policy assertions come with a later phase.
-                return Err(rc::AUTH_UNAVAILABLE);
-            }
+            };
+            let names: Vec<Vec<u8>> = handles.iter().map(|&h| self.entity_name(h)).collect();
             let mut cp = vec![code.to_be_bytes().to_vec()];
-            cp.extend(handles.iter().map(|&h| self.entity_name(h)));
+            cp.extend(names.iter().cloned());
             cp.push(params.to_vec());
             let parts: Vec<&[u8]> = cp.iter().map(Vec::as_slice).collect();
             let cp_hash = crypto::hash(s.auth_hash, &parts).expect("session hash");
+
+            if let Some(ps) = &s.policy {
+                // Policy sessions only authorize; they cannot just encrypt or audit.
+                let Some(&h) = authorized else { return Err(rc::session(rc::ATTRIBUTES, n)) };
+                let name_parts: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+                let name_hash = crypto::hash(s.auth_hash, &name_parts).expect("session hash");
+                let admin = i == 0 && ADMIN_COMMANDS.contains(&code);
+                self.check_policy(ps, code, h, admin, &cp_hash, &name_hash, locality, n)?;
+                if ps.password_needed {
+                    if trim_auth(&a.hmac) != trim_auth(&self.entity_auth(h)) {
+                        return Err(rc::session(rc::AUTH_FAIL, n));
+                    }
+                    continue;
+                }
+            }
+
             // The first session also covers the nonces of separate
             // decrypt/encrypt sessions.
             let mut extra = Vec::new();
@@ -574,9 +830,7 @@ impl Tpm {
         let s = self.sessions.get(&auth.handle).ok_or(rc::session(rc::ATTRIBUTES, 1))?;
         let key_len = s.cipher.ok_or(rc::session(rc::SYMMETRIC, 1))?;
         let mut session_value = s.session_key.clone();
-        if let Some(&h) = authorized {
-            session_value.extend_from_slice(trim_auth(&self.entity_auth(h)));
-        }
+        session_value.extend(self.session_auth(s, authorized, false));
         let (newer, older) = if command { (&auth.nonce, &s.nonce_tpm) } else { (&s.nonce_tpm, &auth.nonce) };
         let k = crypto::kdfa(s.auth_hash, &session_value, "CFB", newer, older, (key_len as u32 + 16) * 8);
         Ok((k[..key_len].to_vec(), k[key_len..].to_vec()))
@@ -623,13 +877,7 @@ impl Tpm {
             0x17E => self.pcr_read(p, out)?,
             0x13D => self.pcr_reset(handles[0], locality)?,
             0x12B => self.pcr_allocate(handles[0], p, out)?,
-            0x17D => {
-                let data = p.tpm2b(MAX_BUFFER)?;
-                p.next_param();
-                let alg = p.u16()?;
-                let d = digest(alg, data).ok_or(rc::param(rc::HASH, 2))?;
-                out.tpm2b(&d).u16(ST_HASHCHECK).u32(RH_NULL).u16(0);
-            }
+            0x17D => self.hash(p, out)?,
             0x181 => {
                 let time = self.power_on.elapsed().as_millis() as u64;
                 out.u64(time)
@@ -640,6 +888,7 @@ impl Tpm {
             }
             0x121 => self.hierarchy_control(handles[0], p)?,
             0x129 => self.hierarchy_change_auth(handles[0], p)?,
+            0x12E => self.set_primary_policy(handles[0], p)?,
             0x126 => self.clear(handles[0])?,
             0x127 => {
                 let disable = p.u8()? != 0;
@@ -657,31 +906,36 @@ impl Tpm {
                 self.commit();
             }
             0x18A => self.test_parms(p)?,
-            0x131 => return self.create_primary(handles[0], p, out).map(Some),
+            0x131 => return self.create_primary(handles[0], p, locality, out).map(Some),
+            0x153 => self.create(handles[0], p, locality, out)?,
+            0x157 => return self.load(handles[0], p, out).map(Some),
+            0x167 => return self.load_external(p, out).map(Some),
             0x173 => {
                 let o = self.object(handles[0]).ok_or(rc::handle(rc::HANDLE, 1))?;
-                out.tpm2b(&o.public).tpm2b(&o.name).tpm2b(&o.qualified_name());
+                out.tpm2b(&o.public.bytes).tpm2b(&o.name).tpm2b(&o.qualified_name);
             }
+            0x120 => self.evict_control(handles[0], handles[1], p)?,
+            0x150 => self.object_change_auth(handles[0], handles[1], p, out)?,
+            0x15E => self.unseal(handles[0], out)?,
+            0x15D => self.sign(handles[0], p, out)?,
+            0x177 => self.verify_signature(handles[0], p, out)?,
+            0x174 => self.rsa_encrypt(handles[0], p, out)?,
+            0x159 => self.rsa_decrypt(handles[0], p, out)?,
+            0x155 => self.hmac(handles[0], p, out)?,
+            0x158 => self.quote(handles[0], p, out)?,
+            0x148 => self.certify(handles[0], handles[1], p, out)?,
+            0x147 => self.activate_credential(handles[0], handles[1], p, out)?,
+            0x168 => self.make_credential(handles[0], p, out)?,
             0x162 => self.context_save(handles[0], out)?,
             0x161 => return self.context_load(p).map(Some),
-            0x165 => {
-                let h = p.u32()?;
-                let removed = match h >> 24 {
-                    0x80 => self
-                        .objects
-                        .get_mut((h - HT_TRANSIENT) as usize)
-                        .and_then(Option::take)
-                        .is_some(),
-                    0x02 | 0x03 => self.sessions.remove(&h).is_some(),
-                    _ => false,
-                };
-                if !removed {
-                    return Err(rc::param(rc::HANDLE, 1));
-                }
-            }
+            0x165 => self.flush_context(p.u32()?)?,
             0x176 => return self.start_auth_session(handles[0], handles[1], p, out).map(Some),
-            // No NV indices exist yet.
-            0x169 => return Err(rc::handle(rc::HANDLE, 1)),
+            0x151 | 0x163 | 0x16A | 0x16B | 0x16C | 0x16F | 0x170 | 0x171 | 0x17F | 0x180 | 0x189 | 0x18C | 0x18F => {
+                self.run_policy(code, handles, p, out)?
+            }
+            0x122 | 0x12A | 0x134 | 0x135 | 0x136 | 0x137 | 0x138 | 0x13B | 0x14E | 0x14F | 0x169 => {
+                self.run_nv(code, handles, p, out)?
+            }
             _ => return Err(rc::COMMAND_CODE),
         }
         Ok(None)
@@ -699,6 +953,8 @@ impl Tpm {
         if kind == 0 {
             self.state.reset_count += 1;
             self.null_seed = random(64);
+            self.null_primaries.clear();
+            self.nv_startup();
         } else {
             self.state.restart_count += 1;
         }
@@ -710,12 +966,14 @@ impl Tpm {
             .collect();
         self.pcr_update_counter = 0;
         self.platform_auth.clear();
+        self.platform_policy.clear();
         self.ph_enable = true;
         self.sh_enable = true;
         self.eh_enable = true;
         self.ph_enable_nv = true;
         self.objects = Default::default();
         self.sessions.clear();
+        self.saved_sessions.clear();
         self.started = true;
         self.commit();
         Ok(())
@@ -743,16 +1001,20 @@ impl Tpm {
                 // TPM_CAP_HANDLES
                 let handles: Vec<u32> = match property >> 24 {
                     0x00 => (0..PCR_COUNT as u32).collect(),
+                    0x01 => self.state.nv.keys().copied().collect(),
                     0x40 => vec![RH_OWNER, RH_NULL, RS_PW, RH_LOCKOUT, RH_ENDORSEMENT, RH_PLATFORM, RH_PLATFORM_NV],
                     0x80 => (0..MAX_OBJECTS as u32)
                         .filter(|&i| self.objects[i as usize].is_some())
                         .map(|i| HT_TRANSIENT + i)
                         .collect(),
-                    0x02 | 0x03 => self.sessions.keys().copied().filter(|h| h >> 24 == property >> 24).collect(),
-                    0x01 | 0x81 => Vec::new(),
+                    0x81 => self.persistent.keys().copied().collect(),
+                    // TPM_HT_LOADED_SESSION and TPM_HT_SAVED_SESSION
+                    0x02 => self.sessions.keys().copied().collect(),
+                    0x03 => self.saved_sessions.keys().copied().collect(),
                     _ => return Err(rc::param(rc::VALUE, 2)),
                 };
-                let items: Vec<u32> = handles.into_iter().filter(|&h| h >= property).collect();
+                let mut items: Vec<u32> = handles.into_iter().filter(|&h| h >= property).collect();
+                items.sort_unstable();
                 let n = items.len().min(count);
                 out.u8((items.len() > n) as u8).u32(capability).u32(n as u32);
                 for h in &items[..n] {
@@ -818,8 +1080,11 @@ impl Tpm {
             | (self.sh_enable as u32) << 1
             | (self.eh_enable as u32) << 2
             | (self.ph_enable_nv as u32) << 3;
-        let loaded = self.objects.iter().filter(|o| o.is_some()).count() as u32;
-        let active = self.sessions.len() as u32;
+        let free_objects = self.objects.iter().filter(|o| o.is_none()).count() as u32;
+        let loaded = self.sessions.len() as u32;
+        let active = loaded + self.saved_sessions.len() as u32;
+        let persistent = self.persistent.len() as u32;
+        let counters = self.state.nv.values().filter(|nv| nv.is_counter()).count() as u32;
         vec![
             (0x100, ascii(b"2.0\0")), // FAMILY_INDICATOR
             (0x101, 0),               // LEVEL
@@ -832,17 +1097,17 @@ impl Tpm {
             (0x108, ascii(b"raft")),
             (0x109, 0),
             (0x10A, 1),                     // VENDOR_TPM_TYPE
-            (0x10B, 0x0002_0000),           // FIRMWARE_VERSION_1
-            (0x10C, 0),
+            (0x10B, (FIRMWARE_VERSION >> 32) as u32), // FIRMWARE_VERSION_1
+            (0x10C, FIRMWARE_VERSION as u32),
             (0x10D, MAX_BUFFER as u32),     // INPUT_BUFFER
             (0x10E, MAX_OBJECTS as u32),    // HR_TRANSIENT_MIN
-            (0x10F, 7),                     // HR_PERSISTENT_MIN
-            (0x110, MAX_OBJECTS as u32),    // HR_LOADED_MIN
+            (0x10F, MAX_PERSISTENT as u32), // HR_PERSISTENT_MIN
+            (0x110, MAX_LOADED_SESSIONS as u32), // HR_LOADED_MIN
             (0x111, MAX_SESSIONS as u32),   // ACTIVE_SESSIONS_MAX
             (0x112, PCR_COUNT as u32),
             (0x113, 3),                     // PCR_SELECT_MIN
             (0x114, 0xFFFF),                // CONTEXT_GAP_MAX
-            (0x116, 0),                     // NV_COUNTERS_MAX
+            (0x116, 0),                     // NV_COUNTERS_MAX (no limit)
             (0x117, 2048),                  // NV_INDEX_MAX
             (0x118, 0),                     // MEMORY
             (0x119, 1000),                  // CLOCK_UPDATE
@@ -853,7 +1118,7 @@ impl Tpm {
             (0x11E, MAX_COMMAND as u32),
             (0x11F, MAX_COMMAND as u32),
             (0x120, 64),                    // MAX_DIGEST
-            (0x121, 1024),                  // MAX_OBJECT_CONTEXT
+            (0x121, 2048),                  // MAX_OBJECT_CONTEXT
             (0x122, 512),                   // MAX_SESSION_CONTEXT
             (0x123, 1),                     // PS_FAMILY_INDICATOR (PC client)
             (0x124, 0),
@@ -868,16 +1133,16 @@ impl Tpm {
             (0x12D, 0),                     // MODES
             (0x200, permanent),
             (0x201, startup_clear),
-            (0x202, 0),                                   // HR_NV_INDEX
+            (0x202, self.state.nv.len() as u32),          // HR_NV_INDEX
             (0x203, loaded),                              // HR_LOADED
-            (0x204, MAX_OBJECTS as u32 - loaded),         // HR_LOADED_AVAIL
+            (0x204, MAX_LOADED_SESSIONS as u32 - loaded), // HR_LOADED_AVAIL
             (0x205, active),                              // HR_ACTIVE
             (0x206, MAX_SESSIONS as u32 - active),        // HR_ACTIVE_AVAIL
-            (0x207, MAX_OBJECTS as u32 - loaded),         // HR_TRANSIENT_AVAIL
-            (0x208, 0),                                   // HR_PERSISTENT
-            (0x209, 7),                                   // HR_PERSISTENT_AVAIL
-            (0x20A, 0),                                   // NV_COUNTERS
-            (0x20B, 0),                                   // NV_COUNTERS_AVAIL
+            (0x207, free_objects),                        // HR_TRANSIENT_AVAIL
+            (0x208, persistent),                          // HR_PERSISTENT
+            (0x209, MAX_PERSISTENT as u32 - persistent),  // HR_PERSISTENT_AVAIL
+            (0x20A, counters),                            // NV_COUNTERS
+            (0x20B, 64 - counters),                       // NV_COUNTERS_AVAIL
             (0x20C, 0),                                   // ALGORITHM_SET
             (0x20D, 1),                                   // LOADED_CURVES
             (0x20E, 0),                                   // LOCKOUT_COUNTER
@@ -973,6 +1238,24 @@ impl Tpm {
             .collect()
     }
 
+    /// The selected PCR values, banks in selection order and PCRs in
+    /// ascending order.
+    fn selected_pcrs<'a>(&'a self, selection: &'a [(u16, Vec<u8>)]) -> impl Iterator<Item = &'a [u8]> + 'a {
+        selection.iter().flat_map(move |(alg, select)| {
+            let bank = self.banks.iter().find(|b| b.alg == *alg);
+            (0..PCR_COUNT)
+                .filter(move |&pcr| select.get(pcr / 8).is_some_and(|b| b & (1 << (pcr % 8)) != 0))
+                .filter_map(move |pcr| bank.map(|b| b.pcrs[pcr].as_slice()))
+        })
+    }
+
+    /// Digest (with `alg`) over the selected PCR values, as used by
+    /// `PolicyPCR`, `Quote` and creation data.
+    fn pcr_composite(&self, alg: u16, selection: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let values: Vec<&[u8]> = self.selected_pcrs(selection).collect();
+        crypto::hash(alg, &values).expect("digest algorithm")
+    }
+
     fn pcr_read(&mut self, p: &mut Reader, out: &mut Writer) -> Result<(), Rc> {
         let selection = Self::read_selection(p)?;
         let mut returned = Vec::new();
@@ -992,10 +1275,8 @@ impl Tpm {
             }
             returned.push((*alg, out_select));
         }
-        out.u32(self.pcr_update_counter).u32(returned.len() as u32);
-        for (alg, select) in &returned {
-            out.u16(*alg).u8(select.len() as u8).bytes(select);
-        }
+        out.u32(self.pcr_update_counter);
+        write_selection(out, &returned);
         out.u32(values.len() as u32);
         for v in &values {
             out.tpm2b(v);
@@ -1044,6 +1325,24 @@ impl Tpm {
         Ok(())
     }
 
+    fn hash(&mut self, p: &mut Reader, out: &mut Writer) -> Result<(), Rc> {
+        let data = p.tpm2b(MAX_BUFFER)?.to_vec();
+        p.next_param();
+        let alg = p.u16()?;
+        p.next_param();
+        let hierarchy = p.u32()?;
+        let d = digest(alg, &data).ok_or(rc::param(rc::HASH, 2))?;
+        if !matches!(hierarchy, RH_OWNER | RH_ENDORSEMENT | RH_PLATFORM | RH_NULL) {
+            return Err(rc::param(rc::VALUE, 3));
+        }
+        // The ticket lets restricted keys sign the digest, unless the data
+        // could pass for a TPM-generated structure.
+        let generated = data.starts_with(&TPM_GENERATED.to_be_bytes());
+        let ticket = if generated { Vec::new() } else { self.ticket_hmac(hierarchy, &[&ST_HASHCHECK.to_be_bytes(), &d]) };
+        out.tpm2b(&d).u16(ST_HASHCHECK).u32(if ticket.is_empty() { RH_NULL } else { hierarchy }).tpm2b(&ticket);
+        Ok(())
+    }
+
     // --------------------------------------------------------- hierarchies
 
     fn hierarchy_control(&mut self, auth: u32, p: &mut Reader) -> Result<(), Rc> {
@@ -1077,25 +1376,51 @@ impl Tpm {
         Ok(())
     }
 
-    /// TPM2_Clear: new storage seed, owner/endorsement/lockout auth reset.
+    fn set_primary_policy(&mut self, auth: u32, p: &mut Reader) -> Result<(), Rc> {
+        let policy = p.tpm2b(64)?.to_vec();
+        p.next_param();
+        let alg = p.u16()?;
+        if !policy.is_empty() && digest_size(alg) != Some(policy.len()) {
+            return Err(rc::param(rc::SIZE, 1));
+        }
+        match auth {
+            RH_PLATFORM => self.platform_policy = policy,
+            RH_OWNER => self.state.owner_policy = policy,
+            RH_ENDORSEMENT => self.state.endorsement_policy = policy,
+            RH_LOCKOUT => self.state.lockout_policy = policy,
+            _ => return Err(rc::handle(rc::HANDLE, 1)),
+        }
+        self.commit();
+        Ok(())
+    }
+
+    /// TPM2_Clear: new storage seed; owner and endorsement objects, owner
+    /// NV indices and the owner/endorsement/lockout authorizations go.
     fn clear(&mut self, auth: u32) -> Result<(), Rc> {
         if auth != RH_PLATFORM && auth != RH_LOCKOUT {
             return Err(rc::handle(rc::HANDLE, 1));
         }
         if self.state.disable_clear {
-            return Err(rc::handle(rc::VALUE, 1)); // TPM_RC_DISABLED would be exact
+            return Err(rc::DISABLED);
         }
         self.state.sps = random(64);
         self.state.owner_auth.clear();
         self.state.endorsement_auth.clear();
         self.state.lockout_auth.clear();
+        self.state.owner_policy.clear();
+        self.state.endorsement_policy.clear();
+        self.state.lockout_policy.clear();
+        self.state.primaries.clear();
         self.sh_enable = true;
         self.eh_enable = true;
         for o in &mut self.objects {
-            if o.as_ref().is_some_and(|o| o.hierarchy == RH_OWNER) {
+            if o.as_ref().is_some_and(|o| matches!(o.hierarchy, RH_OWNER | RH_ENDORSEMENT)) {
                 *o = None;
             }
         }
+        self.persistent.retain(|h, _| !keys::PERSISTENT_OWNER.contains(h));
+        self.state.persistent.retain(|h, _| !keys::PERSISTENT_OWNER.contains(h));
+        self.state.nv.retain(|_, nv| nv.platform());
         self.commit();
         Ok(())
     }
@@ -1122,45 +1447,7 @@ impl Tpm {
         self.objects.iter().position(Option::is_none).ok_or(rc::OBJECT_MEMORY)
     }
 
-    fn create_primary(&mut self, hierarchy: u32, p: &mut Reader, out: &mut Writer) -> Result<u32, Rc> {
-        // inSensitive: TPM2B_SENSITIVE_CREATE { userAuth, data }
-        let sensitive = p.tpm2b(MAX_COMMAND)?;
-        let mut s = Reader::new(sensitive);
-        let user_auth = s.tpm2b(64).map_err(|_| rc::param(rc::SIZE, 1))?.to_vec();
-        if !s.tpm2b(MAX_BUFFER).map_err(|_| rc::param(rc::SIZE, 1))?.is_empty() {
-            return Err(rc::param(rc::VALUE, 1)); // no sensitive data for ECC keys
-        }
-        p.next_param();
-        let template = p.tpm2b(MAX_COMMAND)?.to_vec();
-        p.next_param();
-        let outside_info = p.tpm2b(64)?.to_vec();
-        p.next_param();
-        Self::read_selection(p)?; // creationPCR: not reflected in creationData
-
-        let slot = self.free_object_slot()?;
-        let obj = object::create_primary(self.seed(hierarchy)?, hierarchy, &template, &user_auth)?;
-
-        let mut cd = Writer::default();
-        cd.u32(0) // pcrSelect
-            .u16(0) // pcrDigest
-            .u8(1) // locality 0
-            .u16(ALG_NULL) // parentNameAlg
-            .tpm2b(&hierarchy.to_be_bytes())
-            .tpm2b(&hierarchy.to_be_bytes())
-            .tpm2b(&outside_info);
-        let creation_hash = digest(obj.name_alg, &cd.buf).expect("name alg");
-        let ticket = crypto::hmac(ALG_SHA256, &self.proof(hierarchy), &[&ST_CREATION.to_be_bytes(), &obj.name, &creation_hash])
-            .expect("sha256");
-        out.tpm2b(&obj.public)
-            .tpm2b(&cd.buf)
-            .tpm2b(&creation_hash)
-            .u16(ST_CREATION)
-            .u32(hierarchy)
-            .tpm2b(&ticket)
-            .tpm2b(&obj.name);
-        self.objects[slot] = Some(obj);
-        Ok(HT_TRANSIENT + slot as u32)
-    }
+    // ------------------------------------------------------------ contexts
 
     /// Keys protecting context blobs: (integrity, encryption).
     fn context_keys(&self) -> (Vec<u8>, Vec<u8>) {
@@ -1172,14 +1459,21 @@ impl Tpm {
     }
 
     fn context_save(&mut self, handle: u32, out: &mut Writer) -> Result<(), Rc> {
-        let obj = self.object(handle).ok_or(rc::handle(rc::HANDLE, 1))?;
-        // Saved sessions come with a later phase.
-        let mut plain = obj.to_bytes();
+        let (mut plain, saved, hierarchy) = match handle >> 24 {
+            0x80 => {
+                let obj = self.object(handle).ok_or(rc::handle(rc::HANDLE, 1))?;
+                (obj.to_bytes(), HT_TRANSIENT, obj.hierarchy)
+            }
+            // A saved session keeps its handle; it is no longer loaded.
+            0x02 | 0x03 => (self.sessions.remove(&handle).expect("checked handle").to_bytes(), handle, RH_NULL),
+            _ => return Err(rc::handle(rc::HANDLE, 1)),
+        };
         plain.extend_from_slice(&self.state.reset_count.to_be_bytes());
-        let hierarchy = obj.hierarchy;
         self.context_sequence += 1;
         let seq = self.context_sequence;
-        let saved = HT_TRANSIENT;
+        if saved != HT_TRANSIENT {
+            self.saved_sessions.insert(saved, seq);
+        }
         let (mac_key, enc_key) = self.context_keys();
         let iv = random(16);
         crypto::aes_cfb(&enc_key, &iv, &mut plain, true);
@@ -1201,7 +1495,12 @@ impl Tpm {
         let saved = p.u32()?;
         let hierarchy = p.u32()?;
         let blob = p.tpm2b(MAX_COMMAND)?;
-        if saved != HT_TRANSIENT || blob.len() < 48 {
+        let session = matches!(saved >> 24, 0x02 | 0x03);
+        if !(saved == HT_TRANSIENT || session) || blob.len() < 48 {
+            return Err(rc::param(rc::HANDLE, 1));
+        }
+        // Each session context can be loaded once, and only the latest one.
+        if session && self.saved_sessions.get(&saved) != Some(&seq) {
             return Err(rc::param(rc::HANDLE, 1));
         }
         let (mac_key, enc_key) = self.context_keys();
@@ -1220,6 +1519,15 @@ impl Tpm {
         crypto::aes_cfb(&enc_key, iv, &mut plain, false);
         let (body, reset) = plain.split_at(plain.len().saturating_sub(4));
         let reset_count = u32::from_be_bytes(reset.try_into().map_err(|_| rc::param(rc::INTEGRITY, 1))?);
+        if session {
+            let s = Session::from_bytes(body).ok_or(rc::param(rc::INTEGRITY, 1))?;
+            if self.sessions.len() >= MAX_LOADED_SESSIONS {
+                return Err(rc::SESSION_MEMORY);
+            }
+            self.saved_sessions.remove(&saved);
+            self.sessions.insert(saved, s);
+            return Ok(saved);
+        }
         // NULL-hierarchy objects do not survive a TPM reset.
         if hierarchy == RH_NULL && reset_count != self.state.reset_count {
             return Err(rc::param(rc::INTEGRITY, 1));
@@ -1231,6 +1539,27 @@ impl Tpm {
         let slot = self.free_object_slot()?;
         self.objects[slot] = Some(obj);
         Ok(HT_TRANSIENT + slot as u32)
+    }
+
+    fn flush_context(&mut self, h: u32) -> Result<(), Rc> {
+        let removed = match h >> 24 {
+            0x80 => self.objects.get_mut((h - HT_TRANSIENT) as usize).and_then(Option::take).is_some(),
+            0x02 | 0x03 => {
+                // Sessions share their number across both handle types.
+                let low = h & 0x00FF_FFFF;
+                let mut removed = false;
+                for t in [HT_HMAC_SESSION, HT_POLICY_SESSION] {
+                    removed |= self.sessions.remove(&(t | low)).is_some();
+                    removed |= self.saved_sessions.remove(&(t | low)).is_some();
+                }
+                removed
+            }
+            _ => false,
+        };
+        if !removed {
+            return Err(rc::param(rc::HANDLE, 1));
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ sessions
@@ -1261,11 +1590,12 @@ impl Tpm {
         let auth_hash = p.u16()?;
         let ds = digest_size(auth_hash).ok_or(rc::param(rc::HASH, 5))?;
         let policy = match kind {
-            0x00 => false,
-            0x01 | 0x03 => true,
+            0x00 => None,
+            0x01 => Some(PolicyState::new(auth_hash, false)),
+            0x03 => Some(PolicyState::new(auth_hash, true)),
             _ => return Err(rc::param(rc::VALUE, 3)),
         };
-        if self.sessions.len() >= MAX_SESSIONS {
+        if self.sessions.len() >= MAX_LOADED_SESSIONS || self.sessions.len() + self.saved_sessions.len() >= MAX_SESSIONS {
             return Err(rc::SESSION_MEMORY);
         }
 
@@ -1276,16 +1606,10 @@ impl Tpm {
             Vec::new()
         } else {
             let key = self.object(tpm_key).ok_or(rc::handle(rc::HANDLE, 1))?;
-            if key.attributes & ATTR_DECRYPT == 0 {
+            if key.attributes() & ATTR_DECRYPT == 0 {
                 return Err(rc::handle(rc::ATTRIBUTES, 1));
             }
-            let mut s = Reader::new(&encrypted_salt);
-            let qx = s.tpm2b(66).map_err(|_| rc::param(rc::SIZE, 2))?;
-            let qy = s.tpm2b(66).map_err(|_| rc::param(rc::SIZE, 2))?;
-            let z = key.ecdh(qx, qy)?;
-            let (tpm_x, _) = key.ecc_point().expect("ECC key");
-            let bits = digest_size(key.name_alg).expect("name alg") as u32 * 8;
-            crypto::kdfe(key.name_alg, &z, "SECRET", qx, &tpm_x, bits)
+            key.decrypt_secret("SECRET", &encrypted_salt).ok_or(rc::param(rc::VALUE, 2))?
         };
         let (bind_auth, bind_name) = if bind == RH_NULL {
             (Vec::new(), None)
@@ -1302,11 +1626,14 @@ impl Tpm {
             crypto::kdfa(auth_hash, &key_material, "ATH", &nonce_tpm, &nonce_caller, ds as u32 * 8)
         };
 
-        let base = if policy { HT_POLICY_SESSION } else { HT_HMAC_SESSION };
-        let handle = (0..MAX_SESSIONS as u32 * 2)
-            .map(|i| base | i)
-            .find(|h| !self.sessions.contains_key(h) && !self.sessions.contains_key(&(h ^ (HT_HMAC_SESSION ^ HT_POLICY_SESSION))))
-            .ok_or(rc::SESSION_MEMORY)?;
+        let base = if policy.is_some() { HT_POLICY_SESSION } else { HT_HMAC_SESSION };
+        let in_use = |low: u32| {
+            [HT_HMAC_SESSION, HT_POLICY_SESSION]
+                .iter()
+                .any(|t| self.sessions.contains_key(&(t | low)) || self.saved_sessions.contains_key(&(t | low)))
+        };
+        let low = (0..MAX_SESSIONS as u32 * 2).find(|&l| !in_use(l)).ok_or(rc::SESSION_MEMORY)?;
+        let handle = base | low;
         out.tpm2b(&nonce_tpm);
         self.sessions.insert(handle, Session { auth_hash, session_key, nonce_tpm, cipher, bind: bind_name, policy });
         Ok(handle)
@@ -1316,34 +1643,10 @@ impl Tpm {
 
     fn test_parms(&mut self, p: &mut Reader) -> Result<(), Rc> {
         let kind = p.u16()?;
-        let sym_def = |p: &mut Reader| -> Result<(), Rc> {
-            match p.u16()? {
-                ALG_NULL => Ok(()),
-                ALG_AES => {
-                    let bits = p.u16()?;
-                    let _mode = p.u16()?;
-                    if bits == 128 || bits == 256 {
-                        Ok(())
-                    } else {
-                        Err(rc::param(rc::VALUE, 1))
-                    }
-                }
-                _ => Err(rc::param(rc::VALUE, 1)),
-            }
-        };
-        let scheme = |p: &mut Reader| -> Result<(), Rc> {
-            if p.u16()? != ALG_NULL {
-                let hash = p.u16()?;
-                if digest_size(hash).is_none() {
-                    return Err(rc::param(rc::HASH, 1));
-                }
-            }
-            Ok(())
-        };
         match kind {
             ALG_RSA => {
-                sym_def(p)?;
-                scheme(p)?;
+                object::read_sym(p)?;
+                object::Scheme::read(p)?;
                 let bits = p.u16()?;
                 p.u32()?; // exponent
                 if ![1024, 2048, 3072].contains(&bits) {
@@ -1351,10 +1654,10 @@ impl Tpm {
                 }
             }
             ALG_ECC => {
-                sym_def(p)?;
-                scheme(p)?;
+                object::read_sym(p)?;
+                object::Scheme::read(p)?;
                 let curve = p.u16()?;
-                scheme(p)?; // KDF
+                object::Scheme::read(p)?; // KDF
                 if curve != ECC_NIST_P256 {
                     return Err(rc::param(rc::CURVE, 1));
                 }
@@ -1370,7 +1673,9 @@ impl Tpm {
                 }
                 _ => return Err(rc::param(rc::VALUE, 1)),
             },
-            ALG_SYMCIPHER => sym_def(p)?,
+            ALG_SYMCIPHER => {
+                object::read_sym(p)?;
+            }
             _ => return Err(rc::param(rc::VALUE, 1)),
         }
         Ok(())

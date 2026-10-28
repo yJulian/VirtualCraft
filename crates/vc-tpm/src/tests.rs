@@ -179,3 +179,471 @@ fn test_parms_accepts_common_keys() {
     p.u16(ALG_RSA).u16(ALG_NULL).u16(ALG_NULL).u16(512).u32(0);
     assert_ne!(rc_of(&t.execute(&cmd(0x18A, &[], false, &p.buf), 0)), 0);
 }
+
+// ------------------------------------------------- objects, policies, NV
+
+use object::{ATTR_FIXED_PARENT, ATTR_FIXED_TPM, ATTR_RESTRICTED, ATTR_SENSITIVE_DATA_ORIGIN, ATTR_SIGN};
+
+const FIXED: u32 = ATTR_FIXED_TPM | ATTR_FIXED_PARENT;
+const SIGN_KEY: u32 = FIXED | ATTR_SIGN | ATTR_USER_WITH_AUTH | ATTR_SENSITIVE_DATA_ORIGIN;
+/// TCG EK template "L-1" (RSA 2048): attributes and PolicySecret(TPM_RH_ENDORSEMENT).
+const EK_ATTRIBUTES: u32 = 0x0003_00B2;
+const EK_POLICY: &str = "837197674484b3f81a90cc8d46a5d724fd52d76e06520b64f2a1da1b331469aa";
+const SRK_ATTRIBUTES: u32 = 0x0003_0072;
+const ALG_RSASSA: u16 = 0x0014;
+const ALG_OAEP: u16 = 0x0017;
+const ALG_ECDSA: u16 = 0x0018;
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+enum Auth<'a> {
+    Pw(&'a [u8]),
+    /// A policy or HMAC session; the slice is the authValue in its HMAC key.
+    Session(u32, &'a [u8]),
+}
+
+/// Sends a command and returns the response handle and parameters, or the
+/// response code.
+fn call(t: &mut Tpm, code: u32, handles: &[u32], auths: &[Auth], params: &[u8]) -> Result<(Option<u32>, Vec<u8>), u32> {
+    let mut w = Writer::default();
+    w.u16(if auths.is_empty() { ST_NO_SESSIONS } else { ST_SESSIONS }).u32(0).u32(code);
+    for h in handles {
+        w.u32(*h);
+    }
+    if !auths.is_empty() {
+        let mut a = Writer::default();
+        for auth in auths {
+            match auth {
+                Auth::Pw(pw) => {
+                    a.u32(RS_PW).u16(0).u8(SA_CONTINUE).tpm2b(pw);
+                }
+                Auth::Session(h, value) => {
+                    let s = &t.sessions[h];
+                    let nonce = [0x5A; 16];
+                    let mut cp = vec![code.to_be_bytes().to_vec()];
+                    cp.extend(handles.iter().map(|&h| t.entity_name(h)));
+                    cp.push(params.to_vec());
+                    let parts: Vec<&[u8]> = cp.iter().map(Vec::as_slice).collect();
+                    let cp_hash = crypto::hash(s.auth_hash, &parts).unwrap();
+                    let mut key = s.session_key.clone();
+                    key.extend_from_slice(value);
+                    let hmac = crypto::hmac(s.auth_hash, &key, &[&cp_hash, &nonce, &s.nonce_tpm, &[SA_CONTINUE]]).unwrap();
+                    a.u32(*h).tpm2b(&nonce).u8(SA_CONTINUE).tpm2b(&hmac);
+                }
+            }
+        }
+        w.u32(a.buf.len() as u32).bytes(&a.buf);
+    }
+    w.bytes(params);
+    let len = w.buf.len() as u32;
+    w.buf[2..6].copy_from_slice(&len.to_be_bytes());
+    let resp = t.execute(&w.buf, 0);
+    let rc = rc_of(&resp);
+    if rc != 0 {
+        return Err(rc);
+    }
+    let mut r = Reader::new(&resp[10..]);
+    let handle = COMMANDS.iter().find(|c| c.0 == code).unwrap().3.then(|| r.u32().unwrap());
+    let size = if auths.is_empty() { r.remaining() } else { r.u32().unwrap() as usize };
+    Ok((handle, r.bytes(size).unwrap().to_vec()))
+}
+
+fn rsa_template(attributes: u32, policy: &[u8], sym: bool, scheme: &[u16], unique: usize) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u16(ALG_RSA).u16(ALG_SHA256).u32(attributes).tpm2b(policy);
+    if sym {
+        w.u16(ALG_AES).u16(128).u16(ALG_CFB);
+    } else {
+        w.u16(ALG_NULL);
+    }
+    for s in scheme {
+        w.u16(*s);
+    }
+    w.u16(2048).u32(0).tpm2b(&vec![0; unique]);
+    w.buf
+}
+
+fn ecc_template(attributes: u32, scheme: &[u16]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u16(ALG_ECC).u16(ALG_SHA256).u32(attributes).u16(0).u16(ALG_NULL);
+    for s in scheme {
+        w.u16(*s);
+    }
+    w.u16(ECC_NIST_P256).u16(ALG_NULL).u16(0).u16(0);
+    w.buf
+}
+
+fn sealed_template(attributes: u32, policy: &[u8]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u16(ALG_KEYEDHASH).u16(ALG_SHA256).u32(attributes).tpm2b(policy).u16(ALG_NULL).u16(0);
+    w.buf
+}
+
+fn sensitive_create(auth: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut inner = Writer::default();
+    inner.tpm2b(auth).tpm2b(data);
+    let mut w = Writer::default();
+    w.tpm2b(&inner.buf);
+    w.buf
+}
+
+/// CreatePrimary; returns the handle and the name.
+fn create_primary(t: &mut Tpm, hierarchy: u32, template: &[u8]) -> (u32, Vec<u8>) {
+    let mut p = Writer::default();
+    p.bytes(&sensitive_create(b"", b"")).tpm2b(template).u16(0).u32(0);
+    let (h, out) = call(t, 0x131, &[hierarchy], &[Auth::Pw(b"")], &p.buf).unwrap();
+    let mut r = Reader::new(&out);
+    r.tpm2b(4096).unwrap(); // outPublic
+    r.tpm2b(4096).unwrap(); // creationData
+    r.tpm2b(64).unwrap(); // creationHash
+    r.bytes(6).unwrap();
+    r.tpm2b(64).unwrap(); // creationTicket
+    (h.unwrap(), r.tpm2b(66).unwrap().to_vec())
+}
+
+fn srk(t: &mut Tpm) -> u32 {
+    create_primary(t, RH_OWNER, &rsa_template(SRK_ATTRIBUTES, &[], true, &[ALG_NULL], 0)).0
+}
+
+/// Create below `parent`; returns (outPrivate, outPublic).
+fn create(t: &mut Tpm, parent: u32, template: &[u8], auth: &[u8], data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), u32> {
+    let mut p = Writer::default();
+    p.bytes(&sensitive_create(auth, data)).tpm2b(template).u16(0).u32(0);
+    let (_, out) = call(t, 0x153, &[parent], &[Auth::Pw(b"")], &p.buf)?;
+    let mut r = Reader::new(&out);
+    Ok((r.tpm2b(4096).unwrap().to_vec(), r.tpm2b(4096).unwrap().to_vec()))
+}
+
+fn load(t: &mut Tpm, parent: u32, private: &[u8], public: &[u8]) -> u32 {
+    let mut p = Writer::default();
+    p.tpm2b(private).tpm2b(public);
+    call(t, 0x157, &[parent], &[Auth::Pw(b"")], &p.buf).unwrap().0.unwrap()
+}
+
+/// StartAuthSession, unsalted and unbound (0: HMAC, 1: policy, 3: trial).
+fn start_session(t: &mut Tpm, kind: u8) -> u32 {
+    let mut p = Writer::default();
+    p.tpm2b(&[0x11; 16]).u16(0).u8(kind).u16(ALG_NULL).u16(ALG_SHA256);
+    call(t, 0x176, &[RH_NULL, RH_NULL], &[], &p.buf).unwrap().0.unwrap()
+}
+
+fn policy_pcr(t: &mut Tpm, session: u32, pcr: usize) -> Result<(), u32> {
+    let mut sel = [0u8; 3];
+    sel[pcr / 8] = 1 << (pcr % 8);
+    let mut p = Writer::default();
+    p.u16(0).u32(1).u16(ALG_SHA256).u8(3).bytes(&sel);
+    call(t, 0x17F, &[session], &[], &p.buf).map(|_| ())
+}
+
+fn policy_digest(t: &mut Tpm, session: u32) -> Vec<u8> {
+    let (_, out) = call(t, 0x189, &[session], &[], &[]).unwrap();
+    Reader::new(&out).tpm2b(64).unwrap().to_vec()
+}
+
+fn unseal(t: &mut Tpm, item: u32, auth: Auth) -> Result<Vec<u8>, u32> {
+    let (_, out) = call(t, 0x15E, &[item], &[auth], &[])?;
+    Ok(Reader::new(&out).tpm2b(1024).unwrap().to_vec())
+}
+
+#[test]
+fn rsa_primaries_are_deterministic_and_persist() {
+    let dir = std::env::temp_dir().join(format!("vc-tpm-ek-{}", std::process::id()));
+    let path = dir.join("tpm2.json");
+    let _ = std::fs::remove_dir_all(&dir);
+    let ek_template = rsa_template(EK_ATTRIBUTES, &unhex(EK_POLICY), true, &[ALG_NULL], 256);
+    let name = {
+        let mut t = Tpm::open(Some(&path)).unwrap();
+        t.execute(&cmd(0x144, &[], false, &[0, 0]), 0);
+        let (ek, name) = create_primary(&mut t, RH_ENDORSEMENT, &ek_template);
+        let (ek2, name2) = create_primary(&mut t, RH_ENDORSEMENT, &ek_template);
+        assert_eq!(name, name2, "same seed and template, same key");
+        call(&mut t, 0x165, &[], &[], &ek2.to_be_bytes()).unwrap();
+        // Persist the EK where Windows keeps it.
+        call(&mut t, 0x120, &[RH_OWNER, ek], &[Auth::Pw(b"")], &0x8101_0001u32.to_be_bytes()).unwrap();
+        name
+    };
+    let mut t = Tpm::open(Some(&path)).unwrap();
+    t.execute(&cmd(0x144, &[], false, &[0, 0]), 0);
+    let (_, out) = call(&mut t, 0x173, &[0x8101_0001], &[], &[]).unwrap();
+    let mut r = Reader::new(&out);
+    r.tpm2b(4096).unwrap();
+    assert_eq!(r.tpm2b(66).unwrap(), name.as_slice(), "persistent EK survives a power cycle");
+    // TPM2_Clear evicts it.
+    call(&mut t, 0x126, &[RH_PLATFORM], &[Auth::Pw(b"")], &[]).unwrap();
+    assert_eq!(call(&mut t, 0x173, &[0x8101_0001], &[], &[]).unwrap_err(), rc::handle(rc::HANDLE, 1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn seal_and_unseal_with_password() {
+    let mut t = started();
+    let srk = srk(&mut t);
+    let template = sealed_template(FIXED | ATTR_USER_WITH_AUTH, &[]);
+    let (private, public) = create(&mut t, srk, &template, b"pw", b"disk key").unwrap();
+    let item = load(&mut t, srk, &private, &public);
+    assert_eq!(unseal(&mut t, item, Auth::Pw(b"pw")).unwrap(), b"disk key");
+    assert_eq!(unseal(&mut t, item, Auth::Pw(b"wrong")).unwrap_err(), rc::session(rc::AUTH_FAIL, 1));
+    // A tampered private blob does not load.
+    let mut bad = private.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let mut p = Writer::default();
+    p.tpm2b(&bad).tpm2b(&public);
+    assert_eq!(call(&mut t, 0x157, &[srk], &[Auth::Pw(b"")], &p.buf).unwrap_err(), rc::param(rc::INTEGRITY, 1));
+    // ObjectChangeAuth gives a new private blob with the new password.
+    let mut p = Writer::default();
+    p.tpm2b(b"new");
+    let (_, out) = call(&mut t, 0x150, &[item, srk], &[Auth::Pw(b"pw")], &p.buf).unwrap();
+    call(&mut t, 0x165, &[], &[], &item.to_be_bytes()).unwrap();
+    let item = load(&mut t, srk, Reader::new(&out).tpm2b(4096).unwrap(), &public);
+    assert_eq!(unseal(&mut t, item, Auth::Pw(b"new")).unwrap(), b"disk key");
+}
+
+#[test]
+fn seal_to_pcr_policy() {
+    let mut t = started();
+    let srk = srk(&mut t);
+    let trial = start_session(&mut t, 3);
+    policy_pcr(&mut t, trial, 7).unwrap();
+    let policy = policy_digest(&mut t, trial);
+
+    let (private, public) = create(&mut t, srk, &sealed_template(FIXED, &policy), b"", b"secret").unwrap();
+    let item = load(&mut t, srk, &private, &public);
+    assert_eq!(unseal(&mut t, item, Auth::Pw(b"")).unwrap_err(), rc::AUTH_UNAVAILABLE, "no userWithAuth");
+    assert_eq!(unseal(&mut t, item, Auth::Session(trial, b"")).unwrap_err(), rc::AUTH_TYPE);
+
+    let session = start_session(&mut t, 1);
+    policy_pcr(&mut t, session, 7).unwrap();
+    assert_eq!(unseal(&mut t, item, Auth::Session(session, b"")).unwrap(), b"secret");
+
+    // A PCR change after the assertion invalidates it ...
+    policy_pcr(&mut t, session, 7).unwrap();
+    let mut p = Writer::default();
+    p.u32(1).u16(ALG_SHA256).bytes(&[1; 32]);
+    assert_eq!(rc_of(&t.execute(&cmd(0x182, &[7], true, &p.buf), 0)), 0);
+    assert_eq!(unseal(&mut t, item, Auth::Session(session, b"")).unwrap_err(), rc::PCR_CHANGED);
+    // ... and the new PCR value gives a different policy.
+    t.sessions.get_mut(&session).unwrap().policy.as_mut().unwrap().reset();
+    policy_pcr(&mut t, session, 7).unwrap();
+    assert_eq!(unseal(&mut t, item, Auth::Session(session, b"")).unwrap_err(), rc::session(rc::POLICY_FAIL, 1));
+}
+
+#[test]
+fn policy_or_with_auth_value() {
+    let mut t = started();
+    let srk = srk(&mut t);
+    // Policy: PCR 0 unchanged OR the password (in the HMAC key).
+    let trial = start_session(&mut t, 3);
+    policy_pcr(&mut t, trial, 0).unwrap();
+    let by_pcr = policy_digest(&mut t, trial);
+    call(&mut t, 0x180, &[trial], &[], &[]).unwrap();
+    call(&mut t, 0x16B, &[trial], &[], &[]).unwrap();
+    let by_auth = policy_digest(&mut t, trial);
+    let mut or = Writer::default();
+    or.u32(2).tpm2b(&by_pcr).tpm2b(&by_auth);
+    call(&mut t, 0x171, &[trial], &[], &or.buf).unwrap();
+    let policy = policy_digest(&mut t, trial);
+
+    let (private, public) = create(&mut t, srk, &sealed_template(FIXED, &policy), b"pin", b"data").unwrap();
+    let item = load(&mut t, srk, &private, &public);
+    let session = start_session(&mut t, 1);
+    call(&mut t, 0x16B, &[session], &[], &[]).unwrap();
+    call(&mut t, 0x171, &[session], &[], &or.buf).unwrap();
+    assert_eq!(unseal(&mut t, item, Auth::Session(session, b"wrong")).unwrap_err(), rc::session(rc::AUTH_FAIL, 1));
+    // The failed attempt left the session as it was.
+    assert_eq!(unseal(&mut t, item, Auth::Session(session, b"pin")).unwrap(), b"data");
+    // An OR over digests that do not include the current one fails.
+    let mut other = Writer::default();
+    other.u32(2).tpm2b(&[1; 32]).tpm2b(&[2; 32]);
+    assert_eq!(call(&mut t, 0x171, &[session], &[], &other.buf).unwrap_err(), rc::param(rc::VALUE, 1));
+}
+
+#[test]
+fn ek_policy_secret_and_credentials() {
+    let mut t = started();
+    // PolicySecret(TPM_RH_ENDORSEMENT) gives the policy of the TCG EK template.
+    let trial = start_session(&mut t, 3);
+    let mut secret = Writer::default();
+    secret.u16(0).u16(0).u16(0).u32(0);
+    call(&mut t, 0x151, &[RH_ENDORSEMENT, trial], &[Auth::Pw(b"")], &secret.buf).unwrap();
+    assert_eq!(policy_digest(&mut t, trial), unhex(EK_POLICY));
+    call(&mut t, 0x165, &[], &[], &trial.to_be_bytes()).unwrap();
+
+    let ek_template = rsa_template(EK_ATTRIBUTES, &unhex(EK_POLICY), true, &[ALG_NULL], 256);
+    let (ek, _) = create_primary(&mut t, RH_ENDORSEMENT, &ek_template);
+    let ak_template = rsa_template(SIGN_KEY | ATTR_RESTRICTED, &[], false, &[ALG_RSASSA, ALG_SHA256], 0);
+    let (ak, ak_name) = create_primary(&mut t, RH_OWNER, &ak_template);
+
+    let mut p = Writer::default();
+    p.tpm2b(b"credential").tpm2b(&ak_name);
+    let (_, out) = call(&mut t, 0x168, &[ek], &[], &p.buf).unwrap();
+    let mut r = Reader::new(&out);
+    let blob = r.tpm2b(1024).unwrap().to_vec();
+    let enc_secret = r.tpm2b(1024).unwrap().to_vec();
+    let mut p = Writer::default();
+    p.tpm2b(&blob).tpm2b(&enc_secret);
+
+    // The EK has no userWithAuth: a password does not do, PolicySecret does.
+    assert_eq!(call(&mut t, 0x147, &[ak, ek], &[Auth::Pw(b""), Auth::Pw(b"")], &p.buf).unwrap_err(), rc::AUTH_UNAVAILABLE);
+    let session = start_session(&mut t, 1);
+    call(&mut t, 0x151, &[RH_ENDORSEMENT, session], &[Auth::Pw(b"")], &secret.buf).unwrap();
+    let (_, out) = call(&mut t, 0x147, &[ak, ek], &[Auth::Pw(b""), Auth::Session(session, b"")], &p.buf).unwrap();
+    assert_eq!(Reader::new(&out).tpm2b(64).unwrap(), b"credential");
+}
+
+#[test]
+fn salted_session_with_rsa_key() {
+    let mut t = started();
+    let srk = srk(&mut t);
+    let (salt, encrypted) = t.object(srk).unwrap().encrypt_secret("SECRET").unwrap();
+    let mut p = Writer::default();
+    p.tpm2b(&[0x22; 16]).tpm2b(&encrypted).u8(0).u16(ALG_AES).u16(128).u16(ALG_CFB).u16(ALG_SHA256);
+    let (h, out) = call(&mut t, 0x176, &[srk, RH_NULL], &[], &p.buf).unwrap();
+    let nonce_tpm = Reader::new(&out).tpm2b(64).unwrap().to_vec();
+    let s = &t.sessions[&h.unwrap()];
+    assert_eq!(s.session_key, crypto::kdfa(ALG_SHA256, &salt, "ATH", &nonce_tpm, &[0x22; 16], 256));
+
+    // The salted HMAC session authorizes an unseal.
+    let (private, public) = create(&mut t, srk, &sealed_template(FIXED | ATTR_USER_WITH_AUTH, &[]), b"pw", b"x").unwrap();
+    let item = load(&mut t, srk, &private, &public);
+    assert_eq!(unseal(&mut t, item, Auth::Session(h.unwrap(), b"pw")).unwrap(), b"x");
+}
+
+#[test]
+fn sign_and_verify() {
+    let mut t = started();
+    let srk = srk(&mut t);
+    let digest = Sha256::digest(b"message").to_vec();
+    for template in
+        [rsa_template(SIGN_KEY, &[], false, &[ALG_RSASSA, ALG_SHA256], 0), ecc_template(SIGN_KEY, &[ALG_ECDSA, ALG_SHA256])]
+    {
+        let (private, public) = create(&mut t, srk, &template, b"", b"").unwrap();
+        let key = load(&mut t, srk, &private, &public);
+        let mut p = Writer::default();
+        p.tpm2b(&digest).u16(ALG_NULL).u16(ST_HASHCHECK).u32(RH_NULL).u16(0);
+        let (_, signature) = call(&mut t, 0x15D, &[key], &[Auth::Pw(b"")], &p.buf).unwrap();
+        let mut v = Writer::default();
+        v.tpm2b(&digest).bytes(&signature);
+        let (_, ticket) = call(&mut t, 0x177, &[key], &[], &v.buf).unwrap();
+        assert_eq!(&ticket[..2], &ST_VERIFIED.to_be_bytes());
+        let mut v = Writer::default();
+        v.tpm2b(&Sha256::digest(b"other")).bytes(&signature);
+        assert_eq!(call(&mut t, 0x177, &[key], &[], &v.buf).unwrap_err(), rc::param(rc::SIGNATURE, 2));
+        call(&mut t, 0x165, &[], &[], &key.to_be_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn restricted_key_signs_only_with_ticket_and_quotes() {
+    let mut t = started();
+    let template = rsa_template(SIGN_KEY | ATTR_RESTRICTED, &[], false, &[ALG_RSASSA, ALG_SHA256], 0);
+    let (ak, _) = create_primary(&mut t, RH_OWNER, &template);
+    let digest = Sha256::digest(b"data").to_vec();
+    let mut p = Writer::default();
+    p.tpm2b(&digest).u16(ALG_NULL).u16(ST_HASHCHECK).u32(RH_NULL).u16(0);
+    assert_eq!(call(&mut t, 0x15D, &[ak], &[Auth::Pw(b"")], &p.buf).unwrap_err(), rc::param(rc::TICKET, 3));
+    // TPM2_Hash vouches for the digest.
+    let mut h = Writer::default();
+    h.tpm2b(b"data").u16(ALG_SHA256).u32(RH_OWNER);
+    let (_, out) = call(&mut t, 0x17D, &[], &[], &h.buf).unwrap();
+    let mut p = Writer::default();
+    p.tpm2b(&digest).u16(ALG_NULL).bytes(&out[2 + 32..]);
+    call(&mut t, 0x15D, &[ak], &[Auth::Pw(b"")], &p.buf).unwrap();
+
+    // Quote PCR 0 and check the signature over the attestation structure.
+    let mut q = Writer::default();
+    q.tpm2b(b"nonce").u16(ALG_NULL).u32(1).u16(ALG_SHA256).u8(3).bytes(&[1, 0, 0]);
+    let (_, out) = call(&mut t, 0x158, &[ak], &[Auth::Pw(b"")], &q.buf).unwrap();
+    let mut r = Reader::new(&out);
+    let attest = r.tpm2b(1024).unwrap().to_vec();
+    assert_eq!(&attest[..6], &[0xFF, 0x54, 0x43, 0x47, 0x80, 0x18]);
+    let mut v = Writer::default();
+    v.tpm2b(&Sha256::digest(&attest)).bytes(&out[2 + attest.len()..]);
+    call(&mut t, 0x177, &[ak], &[], &v.buf).unwrap();
+}
+
+#[test]
+fn rsa_oaep_roundtrip() {
+    let mut t = started();
+    let srk = srk(&mut t);
+    let template =
+        rsa_template(FIXED | ATTR_DECRYPT | ATTR_USER_WITH_AUTH | ATTR_SENSITIVE_DATA_ORIGIN, &[], false, &[ALG_NULL], 0);
+    let (private, public) = create(&mut t, srk, &template, b"", b"").unwrap();
+    let key = load(&mut t, srk, &private, &public);
+    let mut p = Writer::default();
+    p.tpm2b(b"plaintext").u16(ALG_OAEP).u16(ALG_SHA256).tpm2b(b"label\0");
+    let (_, out) = call(&mut t, 0x174, &[key], &[], &p.buf).unwrap();
+    let ct = Reader::new(&out).tpm2b(512).unwrap().to_vec();
+    assert_eq!(ct.len(), 256);
+    let mut p = Writer::default();
+    p.tpm2b(&ct).u16(ALG_OAEP).u16(ALG_SHA256).tpm2b(b"label\0");
+    let (_, out) = call(&mut t, 0x159, &[key], &[Auth::Pw(b"")], &p.buf).unwrap();
+    assert_eq!(Reader::new(&out).tpm2b(512).unwrap(), b"plaintext");
+    // The SRK is restricted: no RSA_Decrypt with it.
+    assert_eq!(call(&mut t, 0x159, &[srk], &[Auth::Pw(b"")], &p.buf).unwrap_err(), rc::handle(rc::ATTRIBUTES, 1));
+}
+
+#[test]
+fn nv_indices() {
+    let dir = std::env::temp_dir().join(format!("vc-tpm-nv-{}", std::process::id()));
+    let path = dir.join("tpm2.json");
+    let _ = std::fs::remove_dir_all(&dir);
+    const INDEX: u32 = 0x0150_0000;
+    const COUNTER: u32 = 0x0150_0001;
+    let define = |t: &mut Tpm, index: u32, attributes: u32, size: u16| {
+        let mut public = Writer::default();
+        public.u32(index).u16(ALG_SHA256).u32(attributes).u16(0).u16(size);
+        let mut p = Writer::default();
+        p.tpm2b(b"pw").tpm2b(&public.buf);
+        call(t, 0x12A, &[RH_OWNER], &[Auth::Pw(b"")], &p.buf)
+    };
+    let read = |t: &mut Tpm, auth: u32, index: u32, size: u16, pw: &[u8]| {
+        call(t, 0x14E, &[auth, index], &[Auth::Pw(pw)], &[(size >> 8) as u8, size as u8, 0, 0])
+            .map(|(_, out)| Reader::new(&out).tpm2b(1024).unwrap().to_vec())
+    };
+    {
+        let mut t = Tpm::open(Some(&path)).unwrap();
+        t.execute(&cmd(0x144, &[], false, &[0, 0]), 0);
+        // OWNERWRITE | AUTHWRITE | WRITEDEFINE | OWNERREAD | AUTHREAD
+        define(&mut t, INDEX, 0x0006_2006, 32).unwrap();
+        assert_eq!(define(&mut t, INDEX, 0x0006_2006, 32).unwrap_err(), rc::NV_DEFINED);
+        assert_eq!(read(&mut t, RH_OWNER, INDEX, 5, b"").unwrap_err(), rc::NV_UNINITIALIZED);
+        let mut p = Writer::default();
+        p.tpm2b(b"hello").u16(0);
+        assert_eq!(call(&mut t, 0x137, &[INDEX, INDEX], &[Auth::Pw(b"bad")], &p.buf).unwrap_err(), rc::session(rc::AUTH_FAIL, 1));
+        call(&mut t, 0x137, &[INDEX, INDEX], &[Auth::Pw(b"pw")], &p.buf).unwrap();
+        assert_eq!(read(&mut t, RH_OWNER, INDEX, 5, b"").unwrap(), b"hello");
+        assert_eq!(read(&mut t, RH_OWNER, INDEX, 33, b"").unwrap_err(), rc::NV_RANGE);
+        // Counter: OWNERWRITE | OWNERREAD, type counter
+        define(&mut t, COUNTER, 0x0002_0012, 8).unwrap();
+        for _ in 0..2 {
+            call(&mut t, 0x134, &[RH_OWNER, COUNTER], &[Auth::Pw(b"")], &[]).unwrap();
+        }
+        assert_eq!(read(&mut t, RH_OWNER, COUNTER, 8, b"").unwrap(), 2u64.to_be_bytes());
+        // A write lock on a WRITEDEFINE index survives the power cycle.
+        call(&mut t, 0x138, &[RH_OWNER, INDEX], &[Auth::Pw(b"")], &[]).unwrap();
+    }
+    let mut t = Tpm::open(Some(&path)).unwrap();
+    t.execute(&cmd(0x144, &[], false, &[0, 0]), 0);
+    assert_eq!(read(&mut t, INDEX, INDEX, 5, b"pw").unwrap(), b"hello");
+    let mut p = Writer::default();
+    p.tpm2b(b"x").u16(0);
+    assert_eq!(call(&mut t, 0x137, &[INDEX, INDEX], &[Auth::Pw(b"pw")], &p.buf).unwrap_err(), rc::NV_LOCKED);
+    call(&mut t, 0x122, &[RH_OWNER, INDEX], &[Auth::Pw(b"")], &[]).unwrap();
+    assert_eq!(call(&mut t, 0x169, &[INDEX], &[], &[]).unwrap_err(), rc::handle(rc::HANDLE, 1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn session_context_save_and_load() {
+    let mut t = started();
+    let s = start_session(&mut t, 1);
+    call(&mut t, 0x16B, &[s], &[], &[]).unwrap();
+    let digest = policy_digest(&mut t, s);
+    let (_, blob) = call(&mut t, 0x162, &[s], &[], &[]).unwrap();
+    assert_eq!(call(&mut t, 0x189, &[s], &[], &[]).unwrap_err(), rc::handle(rc::HANDLE, 1), "saved, not loaded");
+    assert_eq!(call(&mut t, 0x161, &[], &[], &blob).unwrap().0, Some(s));
+    assert_eq!(policy_digest(&mut t, s), digest);
+    assert_ne!(call(&mut t, 0x161, &[], &[], &blob).unwrap_err(), 0, "a session context loads only once");
+}
