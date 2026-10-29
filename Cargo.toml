@@ -11,6 +11,7 @@ members = [
     "apps/virtualcraft",
     "apps/virtualcraft-vmm",
     "apps/virtualcraft-cli",
+    "apps/vc-agent",
 ]
 
 [workspace.package]

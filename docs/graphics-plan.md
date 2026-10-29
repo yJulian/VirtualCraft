@@ -105,7 +105,11 @@ Windows guest, stage 2:
   (resolutionKMS → `DRM_VMW_UPDATE_LAYOUT`) without any guest install. User-mode backdoor access needs #GP exits
   (like KVM's `enable_vmware_backdoor`). GNOME keeps its configuration while the current mode is still listed, so
   sizes matching a 60 Hz VESA mode are requested two lines shorter. GUI: "Resize guest with window".
-- [ ] Windows agent (virtio-console or similar) – still needed for Windows guests
-- [ ] Windows KMDOD
+- [x] Windows KMDOD + agent (`guest/windows/`, `apps/vc-agent`): display-only driver `vcdisp` for the SVGA
+  adapter (custom modes via private escape) and an agent that speaks the same GuestRPC as open-vm-tools, so
+  the host side is shared with Linux. Tested on Windows Server 2022 (UEFI): the desktop follows the window,
+  also after reboots. Test-signed (test mode); release needs attestation signing.
+- [x] Firmware display for the SVGA adapter under OVMF: QEMU-style `ramfb` through `fw_cfg` (OVMF has no
+  driver for 15AD:0405), shown until the guest enables SVGA mode.
 - [ ] SVGA3D DX host
 - [ ] Windows WDDM + UMD

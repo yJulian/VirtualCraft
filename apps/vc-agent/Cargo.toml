@@ -1,0 +1,8 @@
+[package]
+name = "vc-agent"
+description = "VirtualCraft guest agent for Windows: adapts the display resolution to the host window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

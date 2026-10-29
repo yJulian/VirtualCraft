@@ -73,9 +73,16 @@ pub struct GuestRpc {
     topology: bool,
     /// The last requested resolution, sent once a tools application can take it.
     wanted: Option<(u32, u32)>,
+    /// Work around GNOME keeping standard modes (see `avoid_standard_mode`).
+    avoid_standard_modes: bool,
 }
 
 impl GuestRpc {
+    /// `avoid_standard_modes`: for Linux desktops (GNOME), not needed for Windows.
+    pub fn new(avoid_standard_modes: bool) -> Self {
+        GuestRpc { avoid_standard_modes, ..Default::default() }
+    }
+
     /// Handles `BDOOR_CMD_MESSAGE`; returns the output registers.
     pub fn message(&mut self, regs: Regs) -> Regs {
         let kind = regs.ecx >> 16;
@@ -241,7 +248,7 @@ impl GuestRpc {
     /// Asks the guest to switch to `width`×`height` (sent as soon as a tools
     /// application with resolution support is running).
     pub fn request_resolution(&mut self, width: u32, height: u32) {
-        self.wanted = Some(avoid_standard_mode(width, height));
+        self.wanted = Some(if self.avoid_standard_modes { avoid_standard_mode(width, height) } else { (width, height) });
         self.flush_resolution();
     }
 
@@ -367,7 +374,7 @@ mod tests {
 
     #[test]
     fn tools_loop_gets_the_resolution() {
-        let mut rpc = GuestRpc::default();
+        let mut rpc = GuestRpc::new(true);
         rpc.request_resolution(1920, 1080);
 
         let (tclo_id, tclo_cookie) = {

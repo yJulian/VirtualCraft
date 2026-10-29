@@ -1,0 +1,56 @@
+;
+; vcdisp.inf – VirtualCraft display driver (WDDM display-only) for the
+; VMware SVGA II adapter of the VirtualCraft native VMM.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %VirtualCraft%
+CatalogFile = vcdisp.cat
+DriverVer   = 10/29/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+vcdisp.sys = 1
+
+[Manufacturer]
+%VirtualCraft% = VirtualCraft, NTamd64
+
+[VirtualCraft.NTamd64]
+%VcDisp.DeviceDesc% = VcDisp_Inst, PCI\VEN_15AD&DEV_0405
+
+[VcDisp_Inst]
+; Below the Microsoft Basic Display Adapter (FC), so this driver wins.
+FeatureScore = F8
+CopyFiles    = VcDisp.Files
+
+[VcDisp.Files]
+vcdisp.sys
+
+[VcDisp_Inst.Services]
+AddService = vcdisp, 0x00000002, VcDisp_Service
+
+[VcDisp_Service]
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 0 ; SERVICE_ERROR_IGNORE
+ServiceBinary = %13%\vcdisp.sys
+
+[VcDisp_Inst.SoftwareSettings]
+AddReg = VcDisp_SoftwareSettings
+
+[VcDisp_SoftwareSettings]
+HKR,, VideoDebugLevel, 0x00010001, 0
+
+[Strings]
+VirtualCraft       = "VirtualCraft"
+DiskName           = "VirtualCraft Guest Additions"
+VcDisp.DeviceDesc  = "VirtualCraft SVGA Display Adapter"

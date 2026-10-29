@@ -31,12 +31,17 @@ const KEY_MAX_CPUS: u16 = 0x0F;
 const KEY_FILE_DIR: u16 = 0x19;
 const FIRST_FILE: u16 = 0x20;
 
+/// Called with the whole item after the guest wrote to it.
+pub type WriteHook = Box<dyn Fn(&[u8]) + Send>;
+
 #[derive(Default)]
 pub struct FwCfg {
     selector: u16,
     offset: usize,
     items: Vec<(u16, Vec<u8>)>,
     files: Vec<(String, u16, usize)>,
+    /// Items the guest may write (DMA only), e.g. `etc/ramfb`.
+    writable: Vec<(u16, WriteHook)>,
     /// Guest memory for the DMA interface (`None`: traditional only).
     dma: Option<Arc<GuestMemory>>,
     dma_address: u64,
@@ -88,8 +93,18 @@ impl FwCfg {
                     status = DMA_ERROR;
                 }
             } else if control & DMA_WRITE != 0 {
-                // Items are read-only here.
-                status = DMA_ERROR;
+                let key = self.selector & 0x3FFF;
+                let mut buf = vec![0u8; available];
+                let offset = self.offset;
+                match self.writable.iter().position(|(k, _)| *k == key) {
+                    Some(w) if mem.read(target, &mut buf).is_ok() => {
+                        if let Some(item) = self.items.iter_mut().find(|(k, _)| *k == key) {
+                            item.1[offset..offset + available].copy_from_slice(&buf);
+                            (self.writable[w].1)(&item.1);
+                        }
+                    }
+                    _ => status = DMA_ERROR,
+                }
             }
             self.offset += available;
         }
@@ -117,6 +132,13 @@ impl FwCfg {
             dir.extend_from_slice(&n);
         }
         self.set(KEY_FILE_DIR, dir);
+    }
+
+    /// A file the guest may overwrite through DMA; `hook` sees each update.
+    pub fn add_writable_file(&mut self, name: &str, data: Vec<u8>, hook: WriteHook) {
+        let key = FIRST_FILE + self.files.len() as u16;
+        self.add_file(name, data);
+        self.writable.push((key, hook));
     }
 
     fn current(&self) -> &[u8] {

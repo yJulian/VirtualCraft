@@ -47,7 +47,7 @@ use crate::pci::{self, PciBus, PciConfigPorts, PciDevice, PciSlot};
 use crate::sys::{self, exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
 use crate::screen::Screen;
 use crate::guest_rpc::{self, GuestRpc};
-use crate::svga::VmwareSvga;
+use crate::svga::{RamFb, SharedRamFb, VmwareSvga};
 use crate::vga::{self, DispiPorts, LegacyVga, StdVga, VgaPorts, VgaWindow};
 use vc_core::Rect;
 use crate::vmstate::DiskSlot;
@@ -125,6 +125,8 @@ pub struct VmSpec {
     pub shutdown_ctrl_alt_del: bool,
     /// USB tablet (absolute pointer) on a UHCI controller.
     pub usb_tablet: bool,
+    /// The guest is Windows (resolution requests need no Linux desktop workarounds).
+    pub windows_guest: bool,
     /// TPM 2.0 on the CRB interface.
     pub tpm: Option<TpmSpec>,
 }
@@ -359,7 +361,6 @@ impl Vm {
                 bus.add_pio(MASTER_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Master))));
                 bus.add_pio(SLAVE_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Slave))));
                 bus.add_pio(ELCR_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Elcr))));
-                bus.add_pio(DEBUGCON_PORT, 1, Arc::new(Mutex::new(DebugCon::new())));
                 bus.add_pio(APM_PORT, 2, Arc::new(Mutex::new(ApmPorts::default())));
             }
             None => {
@@ -367,6 +368,8 @@ impl Vm {
                 bus.add_pio(SLAVE_PORT, 2, Arc::new(Mutex::new(Pic::default())));
             }
         }
+        // Firmware and driver debug output (printed with VC_BIOS_LOG set).
+        bus.add_pio(DEBUGCON_PORT, 1, Arc::new(Mutex::new(DebugCon::new())));
         let pm_base = acpi::pm_io_base(bios);
         bus.add_pio(pm_base, acpi::PM_PORT_COUNT, pm.clone());
         let mut pm_function = pci::pm_function(pm_base);
@@ -389,6 +392,8 @@ impl Vm {
             uhci
         });
         let mut display = linear_fb.map_or(Display::None, Display::Linear);
+        // Firmware framebuffer of the VMware adapter under OVMF (see svga.rs).
+        let ramfb: SharedRamFb = Arc::new(Mutex::new(None));
         if (uefi || bios) && spec.graphics {
             let legacy: Arc<Mutex<dyn LegacyVga>> = match spec.video {
                 VideoModel::Std => {
@@ -399,7 +404,7 @@ impl Vm {
                 }
                 VideoModel::Svga => {
                     let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_VGA, 0));
-                    let svga = Arc::new(Mutex::new(VmwareSvga::new(partition.clone(), mem.clone(), bios, irq)?));
+                    let svga = Arc::new(Mutex::new(VmwareSvga::new(partition.clone(), mem.clone(), bios, irq, ramfb.clone())?));
                     slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: svga.clone() });
                     display = Display::Svga(svga.clone());
                     svga
@@ -595,8 +600,21 @@ impl Vm {
                 let f = Arc::new(Mutex::new(f));
                 bus.add_mmio(base, len, f.clone());
                 flash = Some(f);
-                let fw = firmware_config(boot_order);
-                bus.add_pio(FW_CFG_PORT, 2, Arc::new(Mutex::new(fw)));
+                let mut fw = firmware_config(boot_order);
+                if spec.graphics && spec.video == VideoModel::Svga {
+                    // OVMF has no driver for the VMware adapter: QemuRamfbDxe
+                    // provides the GOP in RAM and reports it here (needs DMA).
+                    let ramfb = ramfb.clone();
+                    fw.add_writable_file(
+                        "etc/ramfb",
+                        vec![0; 28],
+                        Box::new(move |cfg| *ramfb.lock().unwrap() = RamFb::parse(cfg)),
+                    );
+                    fw.enable_dma(mem.clone());
+                    bus.add_pio(FW_CFG_PORT, FW_CFG_PORT_COUNT, Arc::new(Mutex::new(fw)));
+                } else {
+                    bus.add_pio(FW_CFG_PORT, 2, Arc::new(Mutex::new(fw)));
+                }
                 reset_vector(&partition)?;
             }
             BootSpec::Bios { bios: image, vga_rom } => {
@@ -648,7 +666,7 @@ impl Vm {
             tsc_hz,
             apic_hz,
             shutdown_requested: AtomicBool::new(false),
-            guest_rpc: Mutex::new(GuestRpc::default()),
+            guest_rpc: Mutex::new(GuestRpc::new(!spec.windows_guest)),
             mem,
         });
         *shared_slot.lock().unwrap() = Some(Arc::downgrade(&shared));

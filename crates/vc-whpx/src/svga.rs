@@ -9,7 +9,7 @@
 //!
 //! Register and command layouts follow `svga_reg.h` (MIT, VMware).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -208,6 +208,34 @@ impl Default for Regs {
     }
 }
 
+/// A firmware framebuffer in guest RAM (32-bit XRGB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamFb {
+    pub addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+}
+
+pub type SharedRamFb = Arc<Mutex<Option<RamFb>>>;
+
+impl RamFb {
+    /// Parses QEMU's `RAMFBCfg` (big-endian: address, fourcc, flags, width, height, stride).
+    pub fn parse(cfg: &[u8]) -> Option<RamFb> {
+        const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+        const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+        let word = |o: usize| -> Option<u32> { Some(u32::from_be_bytes(cfg.get(o..o + 4)?.try_into().ok()?)) };
+        let addr = u64::from_be_bytes(cfg.get(0..8)?.try_into().ok()?);
+        let (fourcc, width, height, stride) = (word(8)?, word(16)?, word(20)?, word(24)?);
+        let ok = addr != 0
+            && (fourcc == XRGB8888 || fourcc == ARGB8888)
+            && (1..=4096).contains(&width)
+            && (1..=4096).contains(&height)
+            && stride >= width * 4;
+        ok.then_some(RamFb { addr, width, height, stride })
+    }
+}
+
 /// The hardware cursor as premultiplied RGBA.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Cursor {
@@ -223,6 +251,9 @@ pub struct VmwareSvga {
     partition: Arc<Partition>,
     mem: Arc<GuestMemory>,
     gb: GbObjects,
+    /// OVMF has no driver for this adapter; its GOP is a RAM framebuffer
+    /// (QEMU "ramfb", configured through fw_cfg) shown until SVGA mode.
+    ramfb: SharedRamFb,
     /// The screen target last shown and its pending update.
     shown_target: Option<TargetKey>,
     target_damage: Option<Rect>,
@@ -244,7 +275,7 @@ fn word(args: &[u32], i: usize) -> u32 {
 }
 
 impl VmwareSvga {
-    pub fn new(partition: Arc<Partition>, mem: Arc<GuestMemory>, legacy: bool, irq: IrqLine) -> Result<Self> {
+    pub fn new(partition: Arc<Partition>, mem: Arc<GuestMemory>, legacy: bool, irq: IrqLine, ramfb: SharedRamFb) -> Result<Self> {
         let mut cfg = PciConfig::new(0x15AD, 0x0405, 0x03_00_00, 0x00);
         cfg.set_subsystem(0x15AD, 0x0405);
         cfg.set_interrupt_pin(1);
@@ -257,6 +288,7 @@ impl VmwareSvga {
             partition,
             mem,
             gb: GbObjects::default(),
+            ramfb,
             shown_target: None,
             target_damage: None,
             fifo: HostBuffer::new(FIFO_SIZE)?,
@@ -592,6 +624,9 @@ impl VmwareSvga {
         } else {
             self.shown_target = None;
             self.cursor_drawn = None;
+            if let Some((w, h, rgba)) = self.ramfb_picture() {
+                return screen.replace(w, h, &rgba);
+            }
             return self.vga.update_screen(screen);
         };
         let (w, h) = (self.base.width, self.base.height);
@@ -682,8 +717,26 @@ impl VmwareSvga {
         } else if self.svga_enabled() {
             Some((self.regs.width, self.regs.height))
         } else {
-            self.vga.resolution()
+            self.vga.resolution().or_else(|| self.ramfb.lock().unwrap().map(|f| (f.width, f.height)))
         }
+    }
+
+    /// The firmware framebuffer in guest RAM, while nothing else is shown.
+    fn ramfb_picture(&self) -> Option<(u32, u32, Vec<u8>)> {
+        if self.vga.resolution().is_some() {
+            return None;
+        }
+        let fb = (*self.ramfb.lock().unwrap())?;
+        let (w, h, stride) = (fb.width as usize, fb.height as usize, fb.stride as usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for (y, row) in rgba.chunks_exact_mut(w * 4).enumerate() {
+            self.mem.read(fb.addr + (y * stride) as u64, row).ok()?;
+            for px in row.chunks_exact_mut(4) {
+                px.swap(0, 2); // BGRX -> RGBX
+                px[3] = 0xFF;
+            }
+        }
+        Some((fb.width, fb.height, rgba))
     }
 
     /// Current picture as RGBA (independent of the incremental updates).
@@ -698,7 +751,7 @@ impl VmwareSvga {
             let g = self.vga.linear_geometry(self.regs.width as usize, self.regs.height as usize, self.pitch() as usize)?;
             self.vga.snapshot_linear(&g)
         } else {
-            return self.vga.snapshot();
+            return self.ramfb_picture().or_else(|| self.vga.snapshot());
         };
         let mut screen = Screen { width, height, rgba };
         if let Some(c) = self.cursor_rect(width, height) {
@@ -857,6 +910,7 @@ impl PciDevice for VmwareSvga {
     fn save_state(&self) -> Value {
         let mut state = self.vga.save_state();
         state["svga"] = save_fields!(self; regs, cursor, gb);
+        state["svga"]["ramfb"] = serde_json::to_value(*self.ramfb.lock().unwrap()).expect("ramfb state");
         state
     }
 
@@ -864,6 +918,7 @@ impl PciDevice for VmwareSvga {
         self.vga.restore_state(state)?;
         let svga = &state["svga"];
         load_fields!(self, svga; regs, cursor, gb);
+        *self.ramfb.lock().unwrap() = svga.get("ramfb").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
         self.cursor_changed = true;
         self.shown_target = None;
         self.config_changed();
