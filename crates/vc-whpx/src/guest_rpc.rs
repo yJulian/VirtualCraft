@@ -1,0 +1,400 @@
+//! VMware "GuestRPC" over the backdoor port: the message channels that
+//! open-vm-tools (`vmtoolsd`) uses. Guests on VMware-compatible platforms
+//! (Fedora, Ubuntu, ...) ship it, so with this the host can set the display
+//! resolution without any guest install: `vmtoolsd`'s resolutionKMS plugin
+//! passes a "DisplayTopology_Set" to `vmwgfx`, and the desktop follows.
+//!
+//! Two kinds of channels exist (see open-vm-tools `lib/message`, `lib/rpcIn`):
+//! * RPCI: the guest sends a request, the host answers "1 <result>" or
+//!   "0 <error>".
+//! * TCLO: the guest sends the result of the previous host command and then
+//!   polls for the next one (an empty message means "nothing to do").
+//!
+//! Only the low-bandwidth transfer (4 bytes per backdoor call) is offered.
+
+use std::collections::HashMap;
+
+/// `BDOOR_CMD_MESSAGE`
+pub const CMD_MESSAGE: u32 = 30;
+
+const RPCI_PROTOCOL: u32 = 0x4943_5052;
+const TCLO_PROTOCOL: u32 = 0x4F4C_4354;
+const FLAG_COOKIE: u32 = 0x8000_0000;
+const MAX_CHANNELS: usize = 8;
+const MAX_MESSAGE: usize = 64 * 1024;
+
+mod msg {
+    pub const OPEN: u32 = 0;
+    pub const SENDSIZE: u32 = 1;
+    pub const SENDPAYLOAD: u32 = 2;
+    pub const RECVSIZE: u32 = 3;
+    pub const RECVPAYLOAD: u32 = 4;
+    pub const RECVSTATUS: u32 = 5;
+    pub const CLOSE: u32 = 6;
+}
+
+mod status {
+    pub const SUCCESS: u32 = 0x0001;
+    pub const DORECV: u32 = 0x0002;
+}
+
+/// Backdoor registers (lower 32 bits) around one call.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Regs {
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub esi: u32,
+    pub edi: u32,
+}
+
+struct Channel {
+    tclo: bool,
+    cookie: (u32, u32),
+    /// Message being received from the guest.
+    incoming: Vec<u8>,
+    incoming_size: usize,
+    /// Message for the guest and how much of it was read.
+    outgoing: Option<Vec<u8>>,
+    read: usize,
+    /// TCLO: the guest application ("toolbox", "toolbox-dnd") and the
+    /// commands waiting for its next poll.
+    app: Option<String>,
+    queue: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct GuestRpc {
+    channels: HashMap<u16, Channel>,
+    next_cookie: u32,
+    /// The application that sets the resolution (from
+    /// "tools.capability.resolution_server") and whether it takes topologies.
+    resolution_app: Option<String>,
+    topology: bool,
+    /// The last requested resolution, sent once a tools application can take it.
+    wanted: Option<(u32, u32)>,
+}
+
+impl GuestRpc {
+    /// Handles `BDOOR_CMD_MESSAGE`; returns the output registers.
+    pub fn message(&mut self, regs: Regs) -> Regs {
+        let kind = regs.ecx >> 16;
+        let id = (regs.edx >> 16) as u16;
+        let mut out = Regs { ebx: regs.ebx, ecx: 0, edx: regs.edx & 0xFFFF, esi: regs.esi, edi: regs.edi };
+        let ok = |out: &mut Regs, extra: u32| out.ecx = (status::SUCCESS | extra) << 16;
+        if kind == msg::OPEN {
+            if let Some((id, cookie)) = self.open(regs.ebx) {
+                ok(&mut out, 0);
+                out.edx = (id as u32) << 16;
+                (out.esi, out.edi) = cookie;
+            }
+            return out;
+        }
+        let Some(ch) = self.channels.get_mut(&id) else { return out };
+        if ch.cookie != (regs.esi, regs.edi) && ch.cookie != (0, 0) {
+            return out;
+        }
+        match kind {
+            msg::SENDSIZE => {
+                let size = regs.ebx as usize;
+                if size <= MAX_MESSAGE {
+                    ch.incoming.clear();
+                    ch.incoming_size = size;
+                    ok(&mut out, 0);
+                    if size == 0 {
+                        self.received(id);
+                    }
+                }
+            }
+            msg::SENDPAYLOAD => {
+                let left = ch.incoming_size - ch.incoming.len();
+                if left > 0 {
+                    ch.incoming.extend_from_slice(&regs.ebx.to_le_bytes()[..left.min(4)]);
+                    ok(&mut out, 0);
+                    if ch.incoming.len() == ch.incoming_size {
+                        self.received(id);
+                    }
+                }
+            }
+            msg::RECVSIZE => {
+                if ch.outgoing.is_none() && ch.tclo {
+                    if let Some(next) = (!ch.queue.is_empty()).then(|| ch.queue.remove(0)) {
+                        if next.contains("_Set") {
+                            eprintln!("guest-rpc: delivering “{next}”");
+                        }
+                        ch.outgoing = Some(next.into_bytes());
+                    }
+                }
+                match &ch.outgoing {
+                    Some(m) => {
+                        ch.read = 0;
+                        ok(&mut out, status::DORECV);
+                        out.edx = msg::SENDSIZE << 16;
+                        out.ebx = m.len() as u32;
+                    }
+                    None => ok(&mut out, 0),
+                }
+            }
+            msg::RECVPAYLOAD => {
+                if let Some(m) = &ch.outgoing {
+                    let mut word = [0u8; 4];
+                    let end = (ch.read + 4).min(m.len());
+                    word[..end - ch.read].copy_from_slice(&m[ch.read..end]);
+                    ch.read = end;
+                    out.ebx = u32::from_le_bytes(word);
+                    out.edx = msg::SENDPAYLOAD << 16;
+                    ok(&mut out, 0);
+                }
+            }
+            msg::RECVSTATUS => {
+                ch.outgoing = None;
+                ok(&mut out, 0);
+            }
+            msg::CLOSE => {
+                self.channels.remove(&id);
+                ok(&mut out, 0);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn open(&mut self, ebx: u32) -> Option<(u16, (u32, u32))> {
+        let proto = ebx & !FLAG_COOKIE;
+        if proto != RPCI_PROTOCOL && proto != TCLO_PROTOCOL || self.channels.len() >= MAX_CHANNELS {
+            return None;
+        }
+        let id = (0..MAX_CHANNELS as u16).find(|i| !self.channels.contains_key(i))?;
+        let cookie = if ebx & FLAG_COOKIE != 0 {
+            self.next_cookie = self.next_cookie.wrapping_mul(1_103_515_245).wrapping_add(12_345 + id as u32);
+            (self.next_cookie | 1, self.next_cookie.rotate_left(16) | 1)
+        } else {
+            (0, 0)
+        };
+        let tclo = proto == TCLO_PROTOCOL;
+        self.channels.insert(
+            id,
+            Channel {
+                tclo,
+                cookie,
+                incoming: Vec::new(),
+                incoming_size: 0,
+                outgoing: None,
+                read: 0,
+                app: None,
+                // A new tools loop starts with a reset (answered "OK ATR <app>").
+                queue: if tclo { vec!["reset".into()] } else { Vec::new() },
+            },
+        );
+        Some((id, cookie))
+    }
+
+    /// A complete message arrived from the guest on channel `id`.
+    fn received(&mut self, id: u16) {
+        let Some(ch) = self.channels.get_mut(&id) else { return };
+        let text = String::from_utf8_lossy(&ch.incoming).trim_end_matches('\0').to_string();
+        if ch.tclo {
+            // The result of our previous command.
+            if let Some(app) = text.strip_prefix("OK ATR ") {
+                let app = app.trim().to_string();
+                ch.app = Some(app.clone());
+                ch.queue.push("Capabilities_Register".into());
+                // A tools loop that restarts opens a new channel without
+                // closing the old one.
+                self.channels.retain(|&other, c| other == id || !c.tclo || c.app.as_deref() != Some(app.as_str()));
+                eprintln!("guest-rpc: tools application “{app}” attached");
+            } else if !text.is_empty() && text != "OK " {
+                eprintln!("guest-rpc: {text}");
+            }
+            return;
+        }
+        let reply = self.rpci(&text);
+        if let Some(ch) = self.channels.get_mut(&id) {
+            ch.outgoing = Some(reply.into_bytes());
+        }
+    }
+
+    /// Answers a guest request.
+    fn rpci(&mut self, request: &str) -> String {
+        let mut words = request.split_whitespace();
+        match words.next().unwrap_or("") {
+            "info-get" => "0 No value found".into(),
+            "tools.capability.resolution_server" => {
+                if let (Some(app), Some(on)) = (words.next(), words.next()) {
+                    if on == "1" {
+                        self.resolution_app = Some(app.to_string());
+                        self.flush_resolution();
+                    } else if self.resolution_app.as_deref() == Some(app) {
+                        self.resolution_app = None;
+                    }
+                }
+                "1 ".into()
+            }
+            "tools.capability.display_topology_set" => {
+                self.topology = words.next().is_some_and(|v| v != "0");
+                "1 ".into()
+            }
+            _ => "1 ".into(),
+        }
+    }
+
+    /// Asks the guest to switch to `width`×`height` (sent as soon as a tools
+    /// application with resolution support is running).
+    pub fn request_resolution(&mut self, width: u32, height: u32) {
+        self.wanted = Some(avoid_standard_mode(width, height));
+        self.flush_resolution();
+    }
+
+    /// Whether a guest application takes resolution requests.
+    pub fn resolution_supported(&self) -> bool {
+        self.resolution_app.is_some()
+    }
+
+    fn flush_resolution(&mut self) {
+        let (Some((w, h)), Some(app)) = (self.wanted, self.resolution_app.clone()) else { return };
+        let command = if self.topology {
+            format!("DisplayTopology_Set 1 , 0 0 {w} {h}")
+        } else {
+            format!("Resolution_Set {w} {h}")
+        };
+        if let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(app.as_str())) {
+            // Only the newest request matters.
+            ch.queue.retain(|c| !c.starts_with("DisplayTopology_Set") && !c.starts_with("Resolution_Set"));
+            ch.queue.push(command);
+            eprintln!("guest-rpc: asking “{app}” for {w}×{h}");
+        }
+    }
+}
+
+/// VESA DMT modes near 60 Hz (width, height, refresh) that Linux lists on
+/// every `vmwgfx` connector (`drm_add_modes_noedid`).
+const DMT_60HZ: [(u32, u32, f64); 14] = [
+    (848, 480, 60.0004),
+    (1024, 768, 60.0038),
+    (1280, 720, 60.0),
+    (1280, 768, 59.9947),
+    (1280, 960, 60.0),
+    (1366, 768, 60.0),
+    (1600, 900, 60.0),
+    (1600, 1200, 60.0),
+    (1792, 1344, 59.9998),
+    (1856, 1392, 59.9952),
+    (1920, 1080, 60.0),
+    (1920, 1440, 60.0),
+    (2048, 1152, 60.0),
+    (4096, 2160, 60.0),
+];
+
+/// Refresh rate of the timing `vmwgfx` invents for its preferred mode
+/// (`vmw_guess_mode_timing`).
+fn guessed_refresh(width: u32, height: u32) -> f64 {
+    let total = (width as u64 + 150) * (height as u64 + 150);
+    let clock_khz = total / 100 * 6;
+    clock_khz as f64 * 1000.0 / total as f64
+}
+
+/// GNOME (mutter) keeps its current monitor configuration on a hotplug as
+/// long as the current mode is still offered. If the preferred mode we ask
+/// for matches a standard mode of the same size within mutter's 0.001 Hz
+/// tolerance, that mode stays in the list after the next change and the
+/// guest never follows again. Such sizes are requested two lines shorter.
+fn avoid_standard_mode(width: u32, mut height: u32) -> (u32, u32) {
+    let collides = |w: u32, h: u32| {
+        let r = guessed_refresh(w, h);
+        DMT_60HZ.iter().any(|&(dw, dh, dr)| dw == w && dh == h && (dr - r).abs() < 0.001)
+    };
+    while height > 2 && collides(width, height) {
+        height -= 2;
+    }
+    (width, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_modes_are_avoided() {
+        assert_eq!(avoid_standard_mode(1600, 900), (1600, 898));
+        assert_eq!(avoid_standard_mode(1920, 1080), (1920, 1078));
+        assert_eq!(avoid_standard_mode(1500, 844), (1500, 844));
+        // 59.9962 Hz guessed vs. 60.0 Hz: different modes for mutter.
+        assert_eq!(avoid_standard_mode(1366, 768), (1366, 768));
+    }
+
+    /// Guest side of a channel, as in open-vm-tools' `lib/message`.
+    struct Guest<'a> {
+        rpc: &'a mut GuestRpc,
+        id: u32,
+        cookie: (u32, u32),
+    }
+
+    impl<'a> Guest<'a> {
+        fn open(rpc: &'a mut GuestRpc, proto: u32) -> Self {
+            let out = rpc.message(Regs { ebx: proto | FLAG_COOKIE, ecx: msg::OPEN << 16, ..Default::default() });
+            assert_eq!(out.ecx >> 16 & status::SUCCESS, status::SUCCESS);
+            Guest { rpc, id: out.edx >> 16, cookie: (out.esi, out.edi) }
+        }
+
+        fn call(&mut self, kind: u32, ebx: u32) -> Regs {
+            self.rpc.message(Regs { ebx, ecx: kind << 16, edx: self.id << 16, esi: self.cookie.0, edi: self.cookie.1 })
+        }
+
+        fn send(&mut self, text: &str) {
+            assert_ne!(self.call(msg::SENDSIZE, text.len() as u32).ecx, 0);
+            for chunk in text.as_bytes().chunks(4) {
+                let mut w = [0u8; 4];
+                w[..chunk.len()].copy_from_slice(chunk);
+                assert_ne!(self.call(msg::SENDPAYLOAD, u32::from_le_bytes(w)).ecx, 0);
+            }
+        }
+
+        fn receive(&mut self) -> String {
+            let out = self.call(msg::RECVSIZE, 0);
+            if (out.ecx >> 16) & status::DORECV == 0 {
+                return String::new();
+            }
+            let size = out.ebx as usize;
+            let mut buf = Vec::new();
+            while buf.len() < size {
+                buf.extend_from_slice(&self.call(msg::RECVPAYLOAD, status::SUCCESS).ebx.to_le_bytes());
+            }
+            buf.truncate(size);
+            self.call(msg::RECVSTATUS, status::SUCCESS);
+            String::from_utf8(buf).unwrap()
+        }
+    }
+
+    #[test]
+    fn tools_loop_gets_the_resolution() {
+        let mut rpc = GuestRpc::default();
+        rpc.request_resolution(1920, 1080);
+
+        let (tclo_id, tclo_cookie) = {
+            let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
+            tclo.send("");
+            assert_eq!(tclo.receive(), "reset");
+            tclo.send("OK ATR toolbox");
+            assert_eq!(tclo.receive(), "Capabilities_Register");
+            (tclo.id, tclo.cookie)
+        };
+        {
+            let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+            rpci.send("info-get guestinfo.vmwgfx.vkms_enable");
+            assert_eq!(rpci.receive(), "0 No value found");
+            rpci.send("tools.capability.display_topology_set 2");
+            assert_eq!(rpci.receive(), "1 ");
+            rpci.send("tools.capability.resolution_server toolbox 1");
+            assert_eq!(rpci.receive(), "1 ");
+        }
+        let mut tclo = Guest { rpc: &mut rpc, id: tclo_id, cookie: tclo_cookie };
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "DisplayTopology_Set 1 , 0 0 1920 1078");
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "");
+
+        // A wrong cookie is refused.
+        tclo.cookie.0 ^= 1;
+        assert_eq!(tclo.call(msg::RECVSIZE, 0).ecx, 0);
+    }
+}

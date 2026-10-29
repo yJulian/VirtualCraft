@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use vc_core::config::{BootOrder, DiskInterface, DisplayMode, Firmware, NetworkMode, OsType, Protocol};
+use vc_core::config::{BootOrder, DiskInterface, DisplayMode, Firmware, NetworkMode, OsType, Protocol, VideoAdapter};
 use vc_core::framebuffer::FramebufferWriter;
 use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
-use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, StopReason, TpmSpec, Vm, VmSpec};
+use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png};
 
 pub struct VmmArgs {
@@ -201,6 +201,11 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         memory_mib: cfg.hardware.memory_mib,
         boot,
         graphics: cfg.display.mode == DisplayMode::Graphical,
+        // Other adapters are not emulated natively; stdvga works everywhere.
+        video: match cfg.display.adapter {
+            VideoAdapter::Vmware => VideoModel::Svga,
+            _ => VideoModel::Std,
+        },
         serial_sink: sink,
         disks,
         network,
@@ -452,6 +457,12 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             }
             let name = DISPLAY.get_or_init(|| start_display(current.clone())).clone().map_err(anyhow::Error::msg)?;
             Ok(json!({ "section": name }))
+        }
+        "vc-resize" => {
+            let vm = need_vm()?;
+            let size = |k: &str| args.get(k).and_then(Value::as_u64).filter(|v| (64..=8192).contains(v));
+            let (Some(w), Some(h)) = (size("width"), size("height")) else { bail!("width/height missing or out of range") };
+            Ok(json!({ "supported": vm.request_resolution(w as u32, h as u32) }))
         }
         "input-send-event" => {
             let vm = need_vm()?;

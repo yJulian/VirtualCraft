@@ -13,7 +13,7 @@ use vc_core::package::{self, PackOptions};
 use vc_core::snapshot;
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
-    runtime, Accelerator, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, Library,
+    runtime, Accelerator, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, Library, VideoAdapter,
     NetworkMode, OsType, StartOptions, VmBundle, VmConfig, VmState,
 };
 
@@ -174,6 +174,9 @@ struct CreateArgs {
     /// GPU acceleration: none or partition (GPU-P, runs on Hyper-V)
     #[arg(long)]
     gpu: Option<GpuMode>,
+    /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx); QEMU also virtio and cirrus
+    #[arg(long)]
+    video: Option<VideoAdapter>,
     /// TPM 2.0 for the guest (default: on for Windows guests)
     #[arg(long, conflicts_with = "no_tpm")]
     tpm: bool,
@@ -231,6 +234,9 @@ struct SetArgs {
     /// GPU acceleration: none or partition (GPU-P, Hyper-V)
     #[arg(long)]
     gpu: Option<GpuMode>,
+    /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx); QEMU also virtio and cirrus
+    #[arg(long)]
+    video: Option<VideoAdapter>,
     #[arg(long)]
     accelerator: Option<Accelerator>,
     /// TPM 2.0 on or off
@@ -424,6 +430,9 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(g) = a.gpu {
                 cfg.hardware.gpu = g;
             }
+            if let Some(v) = a.video {
+                cfg.display.adapter = v;
+            }
             if a.tpm || a.no_tpm {
                 cfg.hardware.tpm = a.tpm;
             }
@@ -492,7 +501,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("OS:          {}", c.os.label());
             println!("CPUs/RAM:    {} / {}", c.hardware.cpus, format_size(c.hardware.memory_mib << 20));
             println!("Firmware:    {}", c.hardware.firmware.label());
-            println!("Display:     {}", c.display.mode.label());
+            println!("Display:     {} ({})", c.display.mode.label(), c.display.adapter.label());
             println!("Backend:     {}", c.backend.kind.label());
             if c.hardware.gpu != GpuMode::None {
                 println!("GPU:         {}", c.hardware.gpu.label());
@@ -563,6 +572,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(g) = a.gpu {
                 c.hardware.gpu = g;
+            }
+            if let Some(v) = a.video {
+                c.display.adapter = v;
             }
             if let Some(t) = a.tpm {
                 c.hardware.tpm = t;

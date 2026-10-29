@@ -778,6 +778,7 @@ mod tests {
             local_apic: true,
             extended_exits: 0,
             cpuid_exit_leaves: vec![],
+            exception_bitmap: 0,
         }).ok()?);
         let ioapic = Arc::new(Mutex::new(IoApic::new(partition, 1)));
         let mut c = Channel::new(IrqLine::isa(ioapic, None, PRIMARY_IRQ));

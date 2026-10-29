@@ -116,6 +116,11 @@ pub trait DisplaySession: Send {
     /// Waits up to `timeout` for the picture to change and returns the
     /// changed region (the whole picture on the first call).
     fn update(&mut self, timeout: std::time::Duration) -> Result<Option<crate::framebuffer::FrameUpdate>>;
+    /// Asks the guest to adopt this display resolution (best effort: needs
+    /// a guest component such as open-vm-tools on a VMware SVGA adapter).
+    fn request_resolution(&mut self, _width: u32, _height: u32) -> Result<()> {
+        Ok(())
+    }
     fn send_input(&mut self, events: &[InputEvent]) -> Result<()>;
 }
 

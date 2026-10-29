@@ -25,6 +25,7 @@ fn main() -> anyhow::Result<()> {
         memory_mib: env("VC_MEM").and_then(|v| v.parse().ok()).unwrap_or(512),
         boot: BootSpec::Linux { kernel, initrd, cmdline },
         graphics: env("VC_FB").is_some(),
+        video: Default::default(),
         serial_sink: Arc::new(|b: &[u8]| {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b);

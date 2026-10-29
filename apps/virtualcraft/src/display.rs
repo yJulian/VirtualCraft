@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Event, Modifiers, PointerButton, Rect, RichText, Sense, Vec2};
 use vc_core::{runtime, FrameUpdate, InputEvent, MouseButton, Rect as Area, VmBundle};
@@ -66,15 +66,29 @@ impl Shared {
     }
 }
 
+/// Requests from the view to the worker.
+enum Msg {
+    Input(Vec<InputEvent>),
+    Resize(u32, u32),
+}
+
+/// How long the window size must stay unchanged before the guest is asked to follow.
+const RESIZE_DELAY: Duration = Duration::from_millis(300);
+
 pub struct DisplayView {
     pub root: PathBuf,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
-    input: Sender<Vec<InputEvent>>,
+    input: Sender<Msg>,
     texture: Option<egui::TextureHandle>,
     capture: bool,
     mods: Modifiers,
     scale_to_fit: bool,
+    /// Ask the guest to adopt the size of the display area.
+    auto_resize: bool,
+    /// Display area size (pixels) and since when it is unchanged; the size last requested.
+    area: Option<((u32, u32), Instant)>,
+    requested: Option<(u32, u32)>,
 }
 
 impl DisplayView {
@@ -99,12 +113,36 @@ impl DisplayView {
             capture: false,
             mods: Modifiers::default(),
             scale_to_fit: true,
+            auto_resize: true,
+            area: None,
+            requested: None,
         }
     }
 
     fn send(&self, events: Vec<InputEvent>) {
         if !events.is_empty() {
-            let _ = self.input.send(events);
+            let _ = self.input.send(Msg::Input(events));
+        }
+    }
+
+    /// Asks the guest to follow the display area once its size settles.
+    fn follow_area(&mut self, ctx: &egui::Context, avail: Vec2, guest: Option<(u32, u32)>) {
+        let px = avail * ctx.pixels_per_point();
+        let size = ((px.x as u32) & !1, (px.y as u32) & !1);
+        if size.0 < 640 || size.1 < 480 {
+            return;
+        }
+        match self.area {
+            Some((s, _)) if s == size => {}
+            _ => self.area = Some((size, Instant::now())),
+        }
+        let Some((size, since)) = self.area else { return };
+        let settled = since.elapsed() >= RESIZE_DELAY;
+        if !settled {
+            ctx.request_repaint_after(RESIZE_DELAY);
+        } else if self.requested != Some(size) && guest != Some(size) {
+            let _ = self.input.send(Msg::Resize(size.0, size.1));
+            self.requested = Some(size);
         }
     }
 
@@ -166,6 +204,9 @@ impl DisplayView {
                 self.send_ctrl_alt_del();
             }
             ui.checkbox(&mut self.scale_to_fit, "Fit to window");
+            ui.checkbox(&mut self.auto_resize, "Resize guest with window").on_hover_text(
+                "Asks the guest to use the window size as its resolution (Linux with open-vm-tools on the VMware SVGA adapter)",
+            );
             if let Some((w, h)) = size {
                 ui.label(RichText::new(format!("{w}×{h}")).weak());
             }
@@ -195,6 +236,11 @@ impl DisplayView {
 
         let tex_size = tex.size_vec2();
         let avail = ui.available_size();
+        if self.auto_resize {
+            let ctx = ui.ctx().clone();
+            self.follow_area(&ctx, avail, size);
+        }
+        let Some(tex) = &self.texture else { return };
         let size = if self.scale_to_fit {
             let s = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1);
             tex_size * s
@@ -308,7 +354,7 @@ struct Worker {
     vm: VmBundle,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
-    input: Receiver<Vec<InputEvent>>,
+    input: Receiver<Msg>,
     ctx: egui::Context,
 }
 
@@ -326,8 +372,16 @@ impl Worker {
             };
             while !self.stop.load(Ordering::SeqCst) {
                 let mut batch = Vec::new();
-                while let Ok(mut ev) = self.input.try_recv() {
-                    batch.append(&mut ev);
+                let mut resize = None;
+                while let Ok(msg) = self.input.try_recv() {
+                    match msg {
+                        Msg::Input(mut ev) => batch.append(&mut ev),
+                        Msg::Resize(w, h) => resize = Some((w, h)),
+                    }
+                }
+                if let Some((w, h)) = resize {
+                    // Best effort: backends without guest support just ignore it.
+                    let _ = session.request_resolution(w, h);
                 }
                 if !batch.is_empty() && session.send_input(&batch).is_err() {
                     break;

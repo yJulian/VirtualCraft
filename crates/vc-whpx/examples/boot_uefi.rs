@@ -176,6 +176,7 @@ fn main() -> anyhow::Result<()> {
                 BootSpec::Uefi { code: code.clone(), vars: std::fs::read(&vars_path)?, vars_path: vars_path.clone() }
             },
             graphics: true,
+            video: Default::default(),
             serial_sink: {
                 let (keys_start, trigger, serial_text) = (keys_start.clone(), trigger.clone(), serial_text.clone());
                 Arc::new(move |b: &[u8]| {

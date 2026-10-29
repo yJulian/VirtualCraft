@@ -36,7 +36,9 @@ impl Qmp {
 
     /// Sets the timeout for subsequent responses.
     pub fn set_timeout(&mut self, timeout: Duration) -> Result<()> {
-        self.writer.set_read_timeout(Some(timeout))?;
+        // On Windows a cloned socket handle keeps its own timeout: set it on
+        // the handle that reads.
+        self.reader.get_ref().set_read_timeout(Some(timeout))?;
         Ok(())
     }
 

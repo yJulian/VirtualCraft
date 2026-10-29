@@ -46,7 +46,9 @@ use crate::partition::{Partition, PartitionOptions};
 use crate::pci::{self, PciBus, PciConfigPorts, PciDevice, PciSlot};
 use crate::sys::{self, exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
 use crate::screen::Screen;
-use crate::vga::{self, DispiPorts, StdVga, VgaPorts, VgaWindow};
+use crate::guest_rpc::{self, GuestRpc};
+use crate::svga::VmwareSvga;
+use crate::vga::{self, DispiPorts, LegacyVga, StdVga, VgaPorts, VgaWindow};
 use vc_core::Rect;
 use crate::vmstate::DiskSlot;
 use crate::virtio::blk::Block;
@@ -92,13 +94,25 @@ pub enum BootSpec {
     },
 }
 
+/// Emulated display adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoModel {
+    /// Bochs/QEMU stdvga (VBE).
+    #[default]
+    Std,
+    /// VMware SVGA II (Linux `vmwgfx`).
+    Svga,
+}
+
 pub struct VmSpec {
     pub uuid: [u8; 16],
     pub cpus: u32,
     pub memory_mib: u64,
     pub boot: BootSpec,
-    /// Graphical output: simple framebuffer (Linux) or Bochs VGA (UEFI).
+    /// Graphical output: simple framebuffer (Linux) or a display adapter (firmware boots).
     pub graphics: bool,
+    /// Display adapter for firmware boots.
+    pub video: VideoModel,
     pub serial_sink: SerialSink,
     /// Disks and CD/DVD drives in boot order.
     pub disks: Vec<DiskSpec>,
@@ -219,6 +233,8 @@ pub(crate) struct Shared {
     /// Set once the host asked for a graceful shutdown: the guest's
     /// Ctrl+Alt+Del reboot then counts as power off.
     shutdown_requested: AtomicBool,
+    /// open-vm-tools message channels (backdoor port).
+    guest_rpc: Mutex<GuestRpc>,
     pub(crate) mem: Arc<GuestMemory>,
 }
 
@@ -226,6 +242,7 @@ enum Display {
     None,
     Linear(FramebufferInfo),
     Vga(Arc<Mutex<StdVga>>),
+    Svga(Arc<Mutex<VmwareSvga>>),
 }
 
 pub struct Vm {
@@ -269,7 +286,10 @@ impl Vm {
         let partition = Arc::new(Partition::new(&PartitionOptions {
             cpus: spec.cpus,
             local_apic: true,
-            extended_exits: sys::extended_exits::X64_CPUID | sys::extended_exits::X64_MSR,
+            // #GP exits let user-mode tools reach the VMware backdoor port
+            // (an IN from ring 3 faults before the hypervisor sees it).
+            extended_exits: sys::extended_exits::X64_CPUID | sys::extended_exits::X64_MSR | sys::extended_exits::EXCEPTION,
+            exception_bitmap: 1 << sys::VECTOR_GP,
             cpuid_exit_leaves: cpuid_leaves,
         })?);
 
@@ -370,14 +390,26 @@ impl Vm {
         });
         let mut display = linear_fb.map_or(Display::None, Display::Linear);
         if (uefi || bios) && spec.graphics {
-            let vga = Arc::new(Mutex::new(StdVga::new(partition.clone(), bios)?));
-            slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: vga.clone() });
+            let legacy: Arc<Mutex<dyn LegacyVga>> = match spec.video {
+                VideoModel::Std => {
+                    let vga = Arc::new(Mutex::new(StdVga::new(partition.clone(), bios)?));
+                    slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: vga.clone() });
+                    display = Display::Vga(vga.clone());
+                    vga
+                }
+                VideoModel::Svga => {
+                    let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_VGA, 0));
+                    let svga = Arc::new(Mutex::new(VmwareSvga::new(partition.clone(), mem.clone(), bios, irq)?));
+                    slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: svga.clone() });
+                    display = Display::Svga(svga.clone());
+                    svga
+                }
+            };
             if bios {
-                bus.add_pio(vga::VGA_PORTS, vga::VGA_PORT_COUNT, Arc::new(Mutex::new(VgaPorts(vga.clone()))));
-                bus.add_pio(vga::DISPI_PORTS, vga::DISPI_PORT_COUNT, Arc::new(Mutex::new(DispiPorts(vga.clone()))));
-                bus.add_mmio(vga::VGA_WINDOW, vga::VGA_WINDOW_SIZE, Arc::new(Mutex::new(VgaWindow(vga.clone()))));
+                bus.add_pio(vga::VGA_PORTS, vga::VGA_PORT_COUNT, Arc::new(Mutex::new(VgaPorts(legacy.clone()))));
+                bus.add_pio(vga::DISPI_PORTS, vga::DISPI_PORT_COUNT, Arc::new(Mutex::new(DispiPorts(legacy.clone()))));
+                bus.add_mmio(vga::VGA_WINDOW, vga::VGA_WINDOW_SIZE, Arc::new(Mutex::new(VgaWindow(legacy))));
             }
-            display = Display::Vga(vga);
         }
         let mut net_parts = None;
         if let Some(n) = &spec.network {
@@ -587,7 +619,11 @@ impl Vm {
                 let mut fw = firmware_config(boot_order);
                 if spec.graphics {
                     // SeaBIOS runs "pciVVVV,DDDD.rom" as the device's option ROM.
-                    fw.add_file("pci1234,1111.rom", vga_rom.clone());
+                    let name = match spec.video {
+                        VideoModel::Std => "pci1234,1111.rom",
+                        VideoModel::Svga => "pci15ad,0405.rom",
+                    };
+                    fw.add_file(name, vga_rom.clone());
                 } else {
                     // No display: SeaBIOS mirrors its text screen to COM1.
                     fw.add_file("etc/sercon-port", (COM1_BASE as u64).to_le_bytes().to_vec());
@@ -612,6 +648,7 @@ impl Vm {
             tsc_hz,
             apic_hz,
             shutdown_requested: AtomicBool::new(false),
+            guest_rpc: Mutex::new(GuestRpc::default()),
             mem,
         });
         *shared_slot.lock().unwrap() = Some(Arc::downgrade(&shared));
@@ -776,6 +813,7 @@ impl Vm {
         match &self.display {
             Display::None => None,
             Display::Vga(vga) => vga.lock().unwrap().resolution(),
+            Display::Svga(svga) => svga.lock().unwrap().resolution(),
             Display::Linear(fb) => Some((fb.width, fb.height)),
         }
     }
@@ -789,6 +827,7 @@ impl Vm {
         match &self.display {
             Display::None => None,
             Display::Vga(vga) => vga.lock().unwrap().snapshot(),
+            Display::Svga(svga) => svga.lock().unwrap().snapshot(),
             Display::Linear(fb) => {
                 let mut data = vec![0u8; fb.size() as usize];
                 self.shared.mem.read(fb.base, &mut data).ok()?;
@@ -807,6 +846,7 @@ impl Vm {
         match &self.display {
             Display::None => None,
             Display::Vga(vga) => vga.lock().unwrap().update_screen(screen),
+            Display::Svga(svga) => svga.lock().unwrap().update_screen(screen),
             Display::Linear(_) => {
                 let (w, h, rgba) = self.framebuffer_rgba()?;
                 screen.replace(w, h, &rgba)
@@ -816,6 +856,14 @@ impl Vm {
 
     pub fn cpus(&self) -> u32 {
         self.shared.cpus
+    }
+
+    /// Asks the guest (open-vm-tools on a VMware SVGA adapter) to use this
+    /// display resolution; returns whether a guest component takes such requests.
+    pub fn request_resolution(&self, width: u32, height: u32) -> bool {
+        let mut rpc = self.shared.guest_rpc.lock().unwrap();
+        rpc.request_resolution(width, height);
+        rpc.resolution_supported()
     }
 }
 
@@ -976,6 +1024,7 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
             }
             exit_reason::MEMORY_ACCESS => emulate(&emulator, &mut ctx, &exit, false)?,
             exit_reason::X64_CPUID => handle_cpuid(shared, vp, &exit)?,
+            exit_reason::EXCEPTION => handle_exception(shared, vp, &exit)?,
             exit_reason::X64_MSR_ACCESS => {
                 let msr = *exit.msr();
                 if msr.access_info & 1 == 0 {
@@ -1097,7 +1146,7 @@ fn handle_simple_io(
     let port = io.port_number;
 
     if port == VMWARE_BACKDOOR_PORT && !is_write && io.rax & 0xFFFF_FFFF == VMWARE_MAGIC {
-        return vmware_backdoor(shared, vp, exit);
+        return vmware_backdoor(shared, vp, exit.vp_context.rip + exit.vp_context.instruction_length());
     }
 
     if is_write {
@@ -1123,8 +1172,53 @@ fn handle_simple_io(
 
 /// VMware "backdoor" I/O port. Linux uses it (as VMware guest) to learn the
 /// TSC and local APIC timer frequencies, so it never needs a PIT.
-fn vmware_backdoor(shared: &Shared, vp: u32, exit: &RunVpExitContext) -> Result<()> {
+/// A #GP exit: an `IN` from user mode to the backdoor port is executed as
+/// VMware does; everything else goes back to the guest.
+fn handle_exception(shared: &Shared, vp: u32, exit: &RunVpExitContext) -> Result<()> {
+    let e = exit.exception();
+    if e.exception_type == sys::VECTOR_GP {
+        let bytes = &e.instruction_bytes[..(e.instruction_byte_count as usize).min(16)];
+        // Operand/address size and REX prefixes, then IN EAX, DX.
+        let prefixes = bytes.iter().take_while(|&&b| b == 0x66 || b == 0x67 || b & 0xF0 == 0x40).count();
+        if bytes.get(prefixes) == Some(&0xED) {
+            let mut v = [RegisterValue::default(); 2];
+            shared.partition.get_registers(vp, &[reg::RAX, reg::RDX], &mut v)?;
+            if v[0].low & 0xFFFF_FFFF == VMWARE_MAGIC && v[1].low as u16 == VMWARE_BACKDOOR_PORT {
+                return vmware_backdoor(shared, vp, exit.vp_context.rip + prefixes as u64 + 1);
+            }
+        }
+    }
+    let error_code = (e.exception_info & 1 != 0).then_some(e.error_code);
+    shared.partition.set_register(vp, reg::PENDING_INTERRUPTION, sys::pending_exception(e.exception_type, error_code))
+}
+
+fn vmware_backdoor(shared: &Shared, vp: u32, rip: u64) -> Result<()> {
     let rcx = shared.partition.get_register(vp, reg::RCX)?.low;
+    if rcx as u32 & 0xFFFF == guest_rpc::CMD_MESSAGE {
+        let names = [reg::RBX, reg::RCX, reg::RDX, reg::RSI, reg::RDI];
+        let mut v = [RegisterValue::default(); 5];
+        shared.partition.get_registers(vp, &names, &mut v)?;
+        let regs = guest_rpc::Regs {
+            ebx: v[0].low as u32,
+            ecx: v[1].low as u32,
+            edx: v[2].low as u32,
+            esi: v[3].low as u32,
+            edi: v[4].low as u32,
+        };
+        let out = shared.guest_rpc.lock().unwrap().message(regs);
+        return shared.partition.set_registers(
+            vp,
+            &[reg::RBX, reg::RCX, reg::RDX, reg::RSI, reg::RDI, reg::RIP],
+            &[
+                RegisterValue::u64(out.ebx as u64),
+                RegisterValue::u64(out.ecx as u64),
+                RegisterValue::u64(out.edx as u64),
+                RegisterValue::u64(out.esi as u64),
+                RegisterValue::u64(out.edi as u64),
+                RegisterValue::u64(rip),
+            ],
+        );
+    }
     const UNSUPPORTED: u64 = 0xFFFF_FFFF;
     let (rax, rbx, rcx_out, rdx) = match rcx & 0xFFFF {
         // GETVERSION
@@ -1138,7 +1232,6 @@ fn vmware_backdoor(shared: &Shared, vp: u32, exit: &RunVpExitContext) -> Result<
         ),
         _ => (UNSUPPORTED, UNSUPPORTED, UNSUPPORTED, 0),
     };
-    let rip = exit.vp_context.rip + exit.vp_context.instruction_length();
     shared.partition.set_registers(
         vp,
         &[reg::RAX, reg::RBX, reg::RCX, reg::RDX, reg::RIP],

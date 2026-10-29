@@ -24,6 +24,8 @@ pub struct PartitionOptions {
     pub extended_exits: u64,
     /// CPUID leaves that cause a `X64Cpuid` exit (requires the CPUID exit bit).
     pub cpuid_exit_leaves: Vec<u32>,
+    /// Exception vectors that cause an `Exception` exit (requires the exception exit bit).
+    pub exception_bitmap: u64,
 }
 
 impl Partition {
@@ -42,6 +44,9 @@ impl Partition {
         }
         if opts.extended_exits != 0 {
             p.set_property(sys::property::EXTENDED_VM_EXITS, &opts.extended_exits)?;
+        }
+        if opts.exception_bitmap != 0 {
+            p.set_property(sys::property::EXCEPTION_EXIT_BITMAP, &opts.exception_bitmap)?;
         }
         if !opts.cpuid_exit_leaves.is_empty() {
             // SAFETY: slice of u32 leaves as documented for CpuidExitList.

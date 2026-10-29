@@ -1,0 +1,914 @@
+//! VMware SVGA II display adapter (PCI 15AD:0405), 2D part.
+//!
+//! BAR0 holds the index/value register ports, BAR1 the video memory, BAR2
+//! the command FIFO (both RAM-backed and mapped into the guest). Linux'
+//! `vmwgfx` drives it as "legacy display unit": the framebuffer lies at the
+//! start of the video memory, the FIFO carries update, fence and cursor
+//! commands. Until a driver enables SVGA mode the adapter is a VGA with the
+//! Bochs VBE interface (the [`StdVga`] core), which SeaVGABIOS and OVMF use.
+//!
+//! Register and command layouts follow `svga_reg.h` (MIT, VMware).
+
+use std::sync::Arc;
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use vc_core::Rect;
+
+use crate::bus::{read_le, write_le, IrqLine};
+use crate::memory::{GuestMemory, HostBuffer};
+use crate::partition::Partition;
+use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
+use crate::screen::Screen;
+use crate::state::{load_fields, save_fields};
+use crate::svga_gb::{self, GbObjects, TargetKey};
+use crate::sys::map_flags;
+use crate::vga::{LegacyVga, StdVga};
+
+pub const VRAM_SIZE: usize = 64 << 20;
+const FIFO_SIZE: usize = 2 << 20;
+const MAX_WIDTH: u32 = 4096;
+const MAX_HEIGHT: u32 = 2400;
+const MAX_CURSOR: u32 = 256;
+
+const SVGA_ID_0: u32 = 0x9000_0000;
+const SVGA_ID_2: u32 = 0x9000_0002;
+
+mod reg {
+    pub const ID: u32 = 0;
+    pub const ENABLE: u32 = 1;
+    pub const WIDTH: u32 = 2;
+    pub const HEIGHT: u32 = 3;
+    pub const MAX_WIDTH: u32 = 4;
+    pub const MAX_HEIGHT: u32 = 5;
+    pub const DEPTH: u32 = 6;
+    pub const BITS_PER_PIXEL: u32 = 7;
+    pub const PSEUDOCOLOR: u32 = 8;
+    pub const RED_MASK: u32 = 9;
+    pub const GREEN_MASK: u32 = 10;
+    pub const BLUE_MASK: u32 = 11;
+    pub const BYTES_PER_LINE: u32 = 12;
+    pub const FB_START: u32 = 13;
+    pub const FB_OFFSET: u32 = 14;
+    pub const VRAM_SIZE: u32 = 15;
+    pub const FB_SIZE: u32 = 16;
+    pub const CAPABILITIES: u32 = 17;
+    pub const MEM_START: u32 = 18;
+    pub const MEM_SIZE: u32 = 19;
+    pub const CONFIG_DONE: u32 = 20;
+    pub const SYNC: u32 = 21;
+    pub const BUSY: u32 = 22;
+    pub const GUEST_ID: u32 = 23;
+    pub const CURSOR_X: u32 = 25;
+    pub const CURSOR_Y: u32 = 26;
+    pub const CURSOR_ON: u32 = 27;
+    pub const HOST_BITS_PER_PIXEL: u32 = 28;
+    pub const MEM_REGS: u32 = 30;
+    pub const NUM_DISPLAYS: u32 = 31;
+    pub const PITCHLOCK: u32 = 32;
+    pub const IRQMASK: u32 = 33;
+    pub const TRACES: u32 = 45;
+    pub const MAX_PRIMARY_MEM: u32 = 50;
+    pub const SUGGESTED_GBOBJECT_MEM_SIZE_KB: u32 = 51;
+    pub const DEV_CAP: u32 = 52;
+    pub const SCREENTARGET_MAX_WIDTH: u32 = 55;
+    pub const SCREENTARGET_MAX_HEIGHT: u32 = 56;
+    pub const MOB_MAX_SIZE: u32 = 57;
+    pub const PALETTE_BASE: u32 = 1024;
+}
+
+mod cap {
+    pub const CURSOR: u32 = 0x20;
+    pub const CURSOR_BYPASS: u32 = 0x40;
+    pub const CURSOR_BYPASS_2: u32 = 0x80;
+    pub const EIGHT_BIT_EMULATION: u32 = 0x100;
+    pub const ALPHA_CURSOR: u32 = 0x200;
+    pub const EXTENDED_FIFO: u32 = 0x8000;
+    pub const PITCHLOCK: u32 = 0x2_0000;
+    pub const IRQMASK: u32 = 0x4_0000;
+    pub const TRACES: u32 = 0x20_0000;
+    pub const GBOBJECTS: u32 = 0x800_0000;
+}
+
+const CAPABILITIES: u32 = cap::CURSOR
+    | cap::CURSOR_BYPASS
+    | cap::CURSOR_BYPASS_2
+    | cap::EIGHT_BIT_EMULATION
+    | cap::ALPHA_CURSOR
+    | cap::EXTENDED_FIFO
+    | cap::PITCHLOCK
+    | cap::IRQMASK
+    | cap::TRACES
+    | cap::GBOBJECTS;
+
+/// Guest memory the guest may put into MOBs (`SUGGESTED_GBOBJECT_MEM_SIZE_KB`).
+const GBOBJECT_MEM_KB: u32 = 1 << 20;
+
+/// `SVGA3D_DEVCAP_*` values: only the texture size limits (used as mode
+/// limits); no 3D.
+fn devcap(index: u32) -> u32 {
+    match index {
+        19 | 20 => 8192,
+        _ => 0,
+    }
+}
+
+/// FIFO registers (32-bit words at the start of BAR2).
+mod fifo {
+    pub const MIN: usize = 0;
+    pub const MAX: usize = 1;
+    pub const NEXT_CMD: usize = 2;
+    pub const STOP: usize = 3;
+    pub const CAPABILITIES: usize = 4;
+    pub const FLAGS: usize = 5;
+    pub const FENCE: usize = 6;
+    pub const HW_VERSION_3D: usize = 7;
+    pub const PITCHLOCK: usize = 8;
+    pub const CURSOR_ON: usize = 9;
+    pub const CURSOR_X: usize = 10;
+    pub const CURSOR_Y: usize = 11;
+    pub const CURSOR_COUNT: usize = 12;
+    pub const FENCE_GOAL: usize = 289;
+    pub const BUSY: usize = 290;
+    pub const NUM_REGS: usize = 291;
+
+    pub const CAP_FENCE: u32 = 1 << 0;
+    pub const CAP_PITCHLOCK: u32 = 1 << 2;
+    pub const CAP_CURSOR_BYPASS_3: u32 = 1 << 4;
+    pub const CAP_RESERVE: u32 = 1 << 6;
+    pub const CAPS: u32 = CAP_FENCE | CAP_PITCHLOCK | CAP_CURSOR_BYPASS_3 | CAP_RESERVE;
+}
+
+mod irq {
+    pub const ANY_FENCE: u32 = 1 << 0;
+    pub const FIFO_PROGRESS: u32 = 1 << 1;
+    pub const FENCE_GOAL: u32 = 1 << 2;
+}
+
+mod cmd {
+    pub const UPDATE: u32 = 1;
+    pub const RECT_COPY: u32 = 3;
+    pub const RECT_ROP_COPY: u32 = 14;
+    pub const DEFINE_CURSOR: u32 = 19;
+    pub const DEFINE_ALPHA_CURSOR: u32 = 22;
+    pub const UPDATE_VERBOSE: u32 = 25;
+    pub const FRONT_ROP_FILL: u32 = 29;
+    pub const FENCE: u32 = 30;
+    pub const ESCAPE: u32 = 33;
+    pub const NOP: u32 = 45;
+    /// 3D commands carry an explicit size (`id`, `size`, body).
+    pub const FIRST_3D: u32 = 1000;
+    pub const LAST_3D: u32 = 1999;
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Regs {
+    index: u32,
+    id: u32,
+    enable: u32,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    pitchlock: u32,
+    config_done: u32,
+    guest_id: u32,
+    cursor_x: u32,
+    cursor_y: u32,
+    cursor_on: u32,
+    irq_mask: u32,
+    irq_status: u32,
+    traces: u32,
+    #[serde(default)]
+    dev_cap: u32,
+    palette: Vec<u32>,
+}
+
+impl Default for Regs {
+    fn default() -> Self {
+        Regs {
+            index: 0,
+            id: SVGA_ID_2,
+            enable: 0,
+            width: 1024,
+            height: 768,
+            bpp: 32,
+            pitchlock: 0,
+            config_done: 0,
+            guest_id: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_on: 0,
+            irq_mask: 0,
+            irq_status: 0,
+            traces: 0,
+            dev_cap: 0,
+            palette: vec![0; 768],
+        }
+    }
+}
+
+/// The hardware cursor as premultiplied RGBA.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Cursor {
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    rgba: Vec<u8>,
+}
+
+pub struct VmwareSvga {
+    vga: StdVga,
+    partition: Arc<Partition>,
+    mem: Arc<GuestMemory>,
+    gb: GbObjects,
+    /// The screen target last shown and its pending update.
+    shown_target: Option<TargetKey>,
+    target_damage: Option<Rect>,
+    fifo: HostBuffer,
+    fifo_at: Option<u64>,
+    irq: IrqLine,
+    regs: Regs,
+    cursor: Cursor,
+    /// Picture without the cursor, and where the cursor was last drawn.
+    base: Screen,
+    cursor_drawn: Option<Rect>,
+    cursor_changed: bool,
+    fifo_error_logged: bool,
+}
+
+/// Reads a little-endian word of a FIFO command.
+fn word(args: &[u32], i: usize) -> u32 {
+    args.get(i).copied().unwrap_or(0)
+}
+
+impl VmwareSvga {
+    pub fn new(partition: Arc<Partition>, mem: Arc<GuestMemory>, legacy: bool, irq: IrqLine) -> Result<Self> {
+        let mut cfg = PciConfig::new(0x15AD, 0x0405, 0x03_00_00, 0x00);
+        cfg.set_subsystem(0x15AD, 0x0405);
+        cfg.set_interrupt_pin(1);
+        cfg.add_bar(0, BarSpec { kind: BarKind::Io, size: 0x10, prefetchable: false });
+        cfg.add_bar(1, BarSpec { kind: BarKind::Mem32, size: VRAM_SIZE as u64, prefetchable: true });
+        cfg.add_bar(2, BarSpec { kind: BarKind::Mem32, size: FIFO_SIZE as u64, prefetchable: false });
+        let vga = StdVga::with_config(partition.clone(), legacy, cfg, 1, VRAM_SIZE)?;
+        let svga = VmwareSvga {
+            vga,
+            partition,
+            mem,
+            gb: GbObjects::default(),
+            shown_target: None,
+            target_damage: None,
+            fifo: HostBuffer::new(FIFO_SIZE)?,
+            fifo_at: None,
+            irq,
+            regs: Regs::default(),
+            cursor: Cursor::default(),
+            base: Screen::default(),
+            cursor_drawn: None,
+            cursor_changed: false,
+            fifo_error_logged: false,
+        };
+        svga.init_fifo_caps();
+        Ok(svga)
+    }
+
+    fn fifo_read(&self, index: usize) -> u32 {
+        let mut b = [0u8; 4];
+        self.fifo.read(index * 4, &mut b);
+        u32::from_le_bytes(b)
+    }
+
+    fn fifo_write(&self, index: usize, v: u32) {
+        self.fifo.write(index * 4, &v.to_le_bytes());
+    }
+
+    /// FIFO registers the host owns.
+    fn init_fifo_caps(&self) {
+        self.fifo_write(fifo::CAPABILITIES, fifo::CAPS);
+        self.fifo_write(fifo::FLAGS, 0);
+        self.fifo_write(fifo::HW_VERSION_3D, 0);
+    }
+
+    /// Whether the FIFO's register area includes `index`.
+    fn fifo_has(&self, index: usize) -> bool {
+        self.regs.config_done != 0 && self.fifo_read(fifo::MIN) as usize > index * 4
+    }
+
+    fn svga_enabled(&self) -> bool {
+        self.regs.enable & 1 != 0
+    }
+
+    fn pitch(&self) -> u32 {
+        if self.regs.pitchlock != 0 {
+            return self.regs.pitchlock;
+        }
+        if self.fifo_has(fifo::PITCHLOCK) {
+            let p = self.fifo_read(fifo::PITCHLOCK);
+            if p != 0 {
+                return p;
+            }
+        }
+        self.regs.width * 4
+    }
+
+    fn update_irq(&self) {
+        let disabled = self.vga.config().command() & (1 << 10) != 0;
+        self.irq.set_level(self.regs.irq_status & self.regs.irq_mask != 0 && !disabled);
+    }
+
+    fn raise(&mut self, flags: u32) {
+        self.regs.irq_status |= flags;
+        self.update_irq();
+    }
+
+    fn reg_read(&mut self, index: u32) -> u32 {
+        let r = &self.regs;
+        match index {
+            reg::ID => r.id,
+            reg::ENABLE => r.enable,
+            reg::WIDTH => r.width,
+            reg::HEIGHT => r.height,
+            reg::MAX_WIDTH => MAX_WIDTH,
+            reg::MAX_HEIGHT => MAX_HEIGHT,
+            reg::DEPTH => 24,
+            reg::BITS_PER_PIXEL | reg::HOST_BITS_PER_PIXEL => 32,
+            reg::PSEUDOCOLOR => 0,
+            reg::RED_MASK => 0xFF_0000,
+            reg::GREEN_MASK => 0xFF00,
+            reg::BLUE_MASK => 0xFF,
+            reg::BYTES_PER_LINE => self.pitch(),
+            reg::FB_START => self.vga.config().bar_address(1).unwrap_or(0) as u32,
+            reg::FB_OFFSET => 0,
+            reg::VRAM_SIZE => VRAM_SIZE as u32,
+            reg::FB_SIZE => self.pitch() * r.height,
+            reg::CAPABILITIES => CAPABILITIES,
+            reg::MEM_START => self.vga.config().bar_address(2).unwrap_or(0) as u32,
+            reg::MEM_SIZE => FIFO_SIZE as u32,
+            reg::CONFIG_DONE => r.config_done,
+            reg::SYNC => 0,
+            reg::BUSY => {
+                self.process_fifo();
+                0
+            }
+            reg::GUEST_ID => r.guest_id,
+            reg::CURSOR_X => r.cursor_x,
+            reg::CURSOR_Y => r.cursor_y,
+            reg::CURSOR_ON => r.cursor_on,
+            reg::MEM_REGS => fifo::NUM_REGS as u32,
+            reg::NUM_DISPLAYS => 1,
+            reg::PITCHLOCK => r.pitchlock,
+            reg::IRQMASK => r.irq_mask,
+            reg::TRACES => r.traces,
+            reg::MAX_PRIMARY_MEM => 128 << 20,
+            reg::SUGGESTED_GBOBJECT_MEM_SIZE_KB => GBOBJECT_MEM_KB,
+            reg::DEV_CAP => devcap(r.dev_cap),
+            reg::SCREENTARGET_MAX_WIDTH => MAX_WIDTH,
+            reg::SCREENTARGET_MAX_HEIGHT => MAX_HEIGHT,
+            reg::MOB_MAX_SIZE => svga_gb::MOB_MAX_SIZE as u32,
+            i if (reg::PALETTE_BASE..reg::PALETTE_BASE + 768).contains(&i) => r.palette[(i - reg::PALETTE_BASE) as usize],
+            _ => 0,
+        }
+    }
+
+    fn reg_write(&mut self, index: u32, v: u32) {
+        match index {
+            reg::ID => {
+                if (SVGA_ID_0..=SVGA_ID_2).contains(&v) {
+                    self.regs.id = v;
+                }
+            }
+            reg::ENABLE => {
+                self.regs.enable = v;
+                self.vga.request_redraw();
+            }
+            reg::WIDTH => {
+                self.regs.width = v.clamp(1, MAX_WIDTH);
+                self.vga.request_redraw();
+            }
+            reg::HEIGHT => {
+                self.regs.height = v.clamp(1, MAX_HEIGHT);
+                self.vga.request_redraw();
+            }
+            // Only 32 bits per pixel (depth 24) are supported.
+            reg::BITS_PER_PIXEL => {}
+            reg::CONFIG_DONE => {
+                self.regs.config_done = v;
+                self.init_fifo_caps();
+            }
+            reg::SYNC => self.process_fifo(),
+            reg::GUEST_ID => self.regs.guest_id = v,
+            reg::CURSOR_X => self.regs.cursor_x = v,
+            reg::CURSOR_Y => self.regs.cursor_y = v,
+            reg::CURSOR_ON => self.regs.cursor_on = v,
+            reg::PITCHLOCK => {
+                self.regs.pitchlock = v;
+                self.vga.request_redraw();
+            }
+            reg::IRQMASK => {
+                self.regs.irq_mask = v;
+                self.update_irq();
+            }
+            reg::TRACES => self.regs.traces = v,
+            reg::DEV_CAP => self.regs.dev_cap = v,
+            i if (reg::PALETTE_BASE..reg::PALETTE_BASE + 768).contains(&i) => {
+                self.regs.palette[(i - reg::PALETTE_BASE) as usize] = v;
+            }
+            _ => {}
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Command FIFO
+    // -----------------------------------------------------------------
+
+    /// Executes all complete commands between STOP and NEXT_CMD.
+    pub fn process_fifo(&mut self) {
+        if self.regs.config_done == 0 {
+            return;
+        }
+        let (min, max) = (self.fifo_read(fifo::MIN) as usize, self.fifo_read(fifo::MAX) as usize);
+        let next = self.fifo_read(fifo::NEXT_CMD) as usize;
+        let mut stop = self.fifo_read(fifo::STOP) as usize;
+        let valid = min >= 16
+            && max <= FIFO_SIZE
+            && min < max
+            && (min | max | next | stop) % 4 == 0
+            && (min..max).contains(&next)
+            && (min..max).contains(&stop);
+        if !valid {
+            return;
+        }
+        let ring = (max - min) / 4;
+        let progressed = stop != next;
+        while stop != next {
+            let avail = if next >= stop { next - stop } else { max - stop + next - min } / 4;
+            let at = |i: usize| -> u32 {
+                let off = (stop - min) / 4 + i;
+                self.fifo_read(min / 4 + off % ring)
+            };
+            let len = match command_length(at(0), avail, &at) {
+                Length::Words(n) if n <= avail => n,
+                Length::Words(_) | Length::Incomplete => break,
+                Length::Invalid => {
+                    if !self.fifo_error_logged {
+                        eprintln!("svga: unknown FIFO command {} – dropping the queue", at(0));
+                        self.fifo_error_logged = true;
+                    }
+                    stop = next;
+                    break;
+                }
+            };
+            let args: Vec<u32> = (0..len).map(at).collect();
+            self.execute(&args);
+            stop = min + ((stop - min) + len * 4) % (max - min);
+        }
+        self.fifo_write(fifo::STOP, stop as u32);
+        self.fifo_write(fifo::BUSY, 0);
+        if progressed {
+            self.raise(irq::FIFO_PROGRESS);
+        }
+    }
+
+    fn execute(&mut self, args: &[u32]) {
+        match args[0] {
+            cmd::FENCE => {
+                let fence = word(args, 1);
+                self.fifo_write(fifo::FENCE, fence);
+                let mut flags = irq::ANY_FENCE;
+                if self.fifo_has(fifo::FENCE_GOAL) {
+                    let goal = self.fifo_read(fifo::FENCE_GOAL);
+                    if fence.wrapping_sub(goal) as i32 >= 0 {
+                        flags |= irq::FENCE_GOAL;
+                    }
+                }
+                self.raise(flags);
+            }
+            cmd::DEFINE_ALPHA_CURSOR => {
+                let (w, h) = (word(args, 4), word(args, 5));
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for &p in &args[6..] {
+                    // BGRA, premultiplied
+                    rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]);
+                }
+                self.set_cursor(word(args, 2), word(args, 3), w, h, rgba);
+            }
+            cmd::DEFINE_CURSOR => self.define_mask_cursor(args),
+            // Guest writes to the mapped video memory are tracked anyway.
+            cmd::UPDATE | cmd::UPDATE_VERBOSE => {}
+            cmd::FIRST_3D..=cmd::LAST_3D => {
+                if let Some((stid, rect)) = self.gb.execute(args[0], &args[2..], &self.mem) {
+                    if self.gb.primary().is_some_and(|t| t.stid == stid) {
+                        self.target_damage = Some(self.target_damage.map_or(rect, |d| d.union(&rect)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_cursor(&mut self, hot_x: u32, hot_y: u32, width: u32, height: u32, rgba: Vec<u8>) {
+        self.cursor = Cursor { width, height, hot_x: hot_x.min(width), hot_y: hot_y.min(height), rgba };
+        self.cursor_changed = true;
+    }
+
+    /// AND/XOR mask cursor: 1-bit AND mask, 1- or 32-bit XOR mask.
+    fn define_mask_cursor(&mut self, args: &[u32]) {
+        let (w, h, and_depth, xor_depth) = (word(args, 4), word(args, 5), word(args, 6), word(args, 7));
+        if and_depth != 1 || !matches!(xor_depth, 1 | 32) {
+            return;
+        }
+        let and_len = pixmap_words(w, h, and_depth);
+        let and = &args[8..8 + and_len];
+        let xor = &args[8 + and_len..];
+        let bit = |mask: &[u32], depth: u32, x: u32, y: u32| -> u32 {
+            let row = pixmap_words(w, 1, depth);
+            let bitpos = x * depth;
+            let wd = mask[y as usize * row + (bitpos / 32) as usize];
+            // Bytes are in memory order, bits MSB first within each byte.
+            let byte = (wd >> ((bitpos / 8 % 4) * 8)) as u8;
+            if depth == 1 {
+                ((byte >> (7 - bitpos % 8)) & 1) as u32
+            } else {
+                wd
+            }
+        };
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let transparent = bit(and, 1, x, y) == 1;
+                let px = if xor_depth == 1 {
+                    if bit(xor, 1, x, y) == 1 { 0xFF_FFFF } else { 0 }
+                } else {
+                    bit(xor, 32, x, y)
+                };
+                let p = match (transparent, px) {
+                    (true, 0) => [0, 0, 0, 0],
+                    // Inverting pixels are approximated as black.
+                    (true, _) => [0, 0, 0, 0xFF],
+                    (false, p) => [(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF],
+                };
+                rgba.extend_from_slice(&p);
+            }
+        }
+        self.set_cursor(word(args, 2), word(args, 3), w, h, rgba);
+    }
+
+    // -----------------------------------------------------------------
+    // Display
+    // -----------------------------------------------------------------
+
+    /// Cursor position, visibility and rectangle on a `width`×`height` screen.
+    fn cursor_rect(&self, width: u32, height: u32) -> Option<Rect> {
+        let c = &self.cursor;
+        if c.width == 0 || c.height == 0 {
+            return None;
+        }
+        let (on, x, y) = if self.fifo_has(fifo::CURSOR_COUNT) && self.fifo_read(fifo::CURSOR_COUNT) != 0 {
+            (self.fifo_read(fifo::CURSOR_ON), self.fifo_read(fifo::CURSOR_X), self.fifo_read(fifo::CURSOR_Y))
+        } else {
+            (self.regs.cursor_on, self.regs.cursor_x, self.regs.cursor_y)
+        };
+        if on != 1 {
+            return None;
+        }
+        let x0 = (x as i32).saturating_sub(c.hot_x as i32);
+        let y0 = (y as i32).saturating_sub(c.hot_y as i32);
+        let (x1, y1) = ((x0 + c.width as i32).min(width as i32), (y0 + c.height as i32).min(height as i32));
+        let (x0, y0) = (x0.max(0), y0.max(0));
+        (x1 > x0 && y1 > y0).then(|| Rect { x: x0 as u32, y: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
+    }
+
+    /// Brings `screen` up to date (with the cursor drawn in); returns the
+    /// changed rectangle.
+    pub fn update_screen(&mut self, screen: &mut Screen) -> Option<Rect> {
+        self.process_fifo();
+        let base_damage = if let Some(target) = self.gb.primary() {
+            self.update_target(&target)
+        } else if self.svga_enabled() {
+            self.shown_target = None;
+            let g = self.vga.linear_geometry(self.regs.width as usize, self.regs.height as usize, self.pitch() as usize)?;
+            self.vga.update_linear(&mut self.base, &g)
+        } else {
+            self.shown_target = None;
+            self.cursor_drawn = None;
+            return self.vga.update_screen(screen);
+        };
+        let (w, h) = (self.base.width, self.base.height);
+        let resized = screen.resize(w, h);
+        let mut damage = if resized { Some(Rect::full(w, h)) } else { base_damage };
+        let cursor = self.cursor_rect(w, h);
+        if std::mem::take(&mut self.cursor_changed) || cursor != self.cursor_drawn {
+            for r in [cursor, self.cursor_drawn].into_iter().flatten() {
+                damage = Some(damage.map_or(r, |d| d.union(&r)));
+            }
+        } else if let (Some(c), Some(d)) = (cursor, damage) {
+            if intersects(&c, &d) {
+                damage = Some(d.union(&c));
+            }
+        }
+        let damage = damage?.clamp(w, h);
+        // Restore the damaged area from the cursor-free picture, then draw the cursor.
+        let stride = w as usize * 4;
+        for y in damage.y..damage.y + damage.h {
+            let off = y as usize * stride + damage.x as usize * 4;
+            let len = damage.w as usize * 4;
+            screen.rgba[off..off + len].copy_from_slice(&self.base.rgba[off..off + len]);
+        }
+        if let Some(c) = cursor {
+            self.draw_cursor(screen, c);
+        }
+        self.cursor_drawn = cursor;
+        Some(damage)
+    }
+
+    /// Copies the updated part of a screen target into the cursor-free picture.
+    fn update_target(&mut self, target: &TargetKey) -> Option<Rect> {
+        let resized = self.base.resize(target.width, target.height);
+        let rect = if resized || self.shown_target != Some(*target) {
+            self.target_damage = None;
+            Rect::full(target.width, target.height)
+        } else {
+            self.target_damage.take()?.clamp(target.width, target.height)
+        };
+        self.shown_target = Some(*target);
+        if rect.is_empty() {
+            return None;
+        }
+        let stride = self.base.width as usize * 4;
+        for y in rect.y..rect.y + rect.h {
+            let off = y as usize * stride + rect.x as usize * 4;
+            let row = &mut self.base.rgba[off..off + rect.w as usize * 4];
+            self.gb.read_row(target, &self.mem, rect.x, y, row);
+        }
+        Some(rect)
+    }
+
+    fn draw_cursor(&self, screen: &mut Screen, at: Rect) {
+        let c = &self.cursor;
+        let (x0, y0) = self.cursor_origin();
+        let stride = screen.width as usize * 4;
+        for y in at.y..at.y + at.h {
+            let cy = (y as i32 - y0) as u32;
+            for x in at.x..at.x + at.w {
+                let cx = (x as i32 - x0) as u32;
+                let src = &c.rgba[((cy * c.width + cx) * 4) as usize..][..4];
+                let a = src[3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let dst = &mut screen.rgba[y as usize * stride + x as usize * 4..][..3];
+                for i in 0..3 {
+                    // premultiplied "over"
+                    dst[i] = (src[i] as u32 + dst[i] as u32 * (255 - a) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
+    /// Top-left corner of the cursor image in screen coordinates.
+    fn cursor_origin(&self) -> (i32, i32) {
+        let (x, y) = if self.fifo_has(fifo::CURSOR_COUNT) && self.fifo_read(fifo::CURSOR_COUNT) != 0 {
+            (self.fifo_read(fifo::CURSOR_X), self.fifo_read(fifo::CURSOR_Y))
+        } else {
+            (self.regs.cursor_x, self.regs.cursor_y)
+        };
+        (x as i32 - self.cursor.hot_x as i32, y as i32 - self.cursor.hot_y as i32)
+    }
+
+    pub fn resolution(&self) -> Option<(u32, u32)> {
+        if let Some(t) = self.gb.primary() {
+            Some((t.width, t.height))
+        } else if self.svga_enabled() {
+            Some((self.regs.width, self.regs.height))
+        } else {
+            self.vga.resolution()
+        }
+    }
+
+    /// Current picture as RGBA (independent of the incremental updates).
+    pub fn snapshot(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let (width, height, rgba) = if let Some(t) = self.gb.primary() {
+            let mut rgba = vec![0u8; t.width as usize * t.height as usize * 4];
+            for (y, row) in rgba.chunks_exact_mut(t.width as usize * 4).enumerate() {
+                self.gb.read_row(&t, &self.mem, 0, y as u32, row);
+            }
+            (t.width, t.height, rgba)
+        } else if self.svga_enabled() {
+            let g = self.vga.linear_geometry(self.regs.width as usize, self.regs.height as usize, self.pitch() as usize)?;
+            self.vga.snapshot_linear(&g)
+        } else {
+            return self.vga.snapshot();
+        };
+        let mut screen = Screen { width, height, rgba };
+        if let Some(c) = self.cursor_rect(width, height) {
+            self.draw_cursor(&mut screen, c);
+        }
+        Some((screen.width, screen.height, screen.rgba))
+    }
+}
+
+fn intersects(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// 32-bit words of a `w`×`h` pixmap with `depth` bits per pixel (rows padded to 32 bits).
+fn pixmap_words(w: u32, h: u32, depth: u32) -> usize {
+    ((w as usize * depth as usize).div_ceil(32)) * h as usize
+}
+
+enum Length {
+    Words(usize),
+    Incomplete,
+    Invalid,
+}
+
+/// Length in 32-bit words of the command starting with `id`; `at(i)` reads
+/// word `i` of it, `avail` words are in the FIFO.
+fn command_length(id: u32, avail: usize, at: &dyn Fn(usize) -> u32) -> Length {
+    let need = |n: usize| if n > avail { Length::Incomplete } else { Length::Words(n) };
+    let fixed = match id {
+        cmd::UPDATE => 5,
+        cmd::RECT_COPY => 7,
+        cmd::RECT_ROP_COPY => 8,
+        cmd::UPDATE_VERBOSE => 6,
+        cmd::FRONT_ROP_FILL => 7,
+        cmd::FENCE => 2,
+        cmd::NOP => 1,
+        cmd::DEFINE_CURSOR | cmd::DEFINE_ALPHA_CURSOR => {
+            let header = if id == cmd::DEFINE_CURSOR { 8 } else { 6 };
+            if avail < header {
+                return Length::Incomplete;
+            }
+            let (w, h) = (at(4), at(5));
+            if w > MAX_CURSOR || h > MAX_CURSOR {
+                return Length::Invalid;
+            }
+            if id == cmd::DEFINE_ALPHA_CURSOR {
+                return need(header + (w * h) as usize);
+            }
+            let (and_depth, xor_depth) = (at(6), at(7));
+            if and_depth > 32 || xor_depth > 32 {
+                return Length::Invalid;
+            }
+            return need(header + pixmap_words(w, h, and_depth) + pixmap_words(w, h, xor_depth));
+        }
+        cmd::ESCAPE => {
+            if avail < 3 {
+                return Length::Incomplete;
+            }
+            let size = at(2) as usize;
+            if size > FIFO_SIZE {
+                return Length::Invalid;
+            }
+            return need(3 + size.div_ceil(4));
+        }
+        cmd::FIRST_3D..=cmd::LAST_3D => {
+            if avail < 2 {
+                return Length::Incomplete;
+            }
+            let size = at(1) as usize;
+            if size > FIFO_SIZE || size % 4 != 0 {
+                return Length::Invalid;
+            }
+            return need(2 + size / 4);
+        }
+        _ => return Length::Invalid,
+    };
+    need(fixed)
+}
+
+impl LegacyVga for VmwareSvga {
+    fn vga(&mut self) -> &mut StdVga {
+        &mut self.vga
+    }
+}
+
+impl PciDevice for VmwareSvga {
+    fn config(&self) -> &PciConfig {
+        self.vga.config()
+    }
+
+    fn config_mut(&mut self) -> &mut PciConfig {
+        self.vga.cfg_mut()
+    }
+
+    fn config_changed(&mut self) {
+        self.vga.config_changed();
+        let want = self.vga.config().bar_address(2);
+        if want != self.fifo_at {
+            if let Some(old) = self.fifo_at.take() {
+                let _ = self.partition.unmap_range(old, FIFO_SIZE as u64);
+            }
+            if let Some(addr) = want {
+                // SAFETY: the FIFO buffer lives as long as this device; unmapped in Drop.
+                let ok = unsafe { self.partition.map_range(self.fifo.as_ptr(), addr, FIFO_SIZE as u64, map_flags::RWX).is_ok() };
+                if ok {
+                    self.fifo_at = Some(addr);
+                }
+            }
+        }
+        self.update_irq();
+    }
+
+    fn bar_read(&mut self, bar: usize, offset: u64, data: &mut [u8]) {
+        match bar {
+            0 => {
+                let v = match offset {
+                    0 => self.regs.index,
+                    1 => {
+                        let index = self.regs.index;
+                        self.reg_read(index)
+                    }
+                    8 => self.regs.irq_status,
+                    _ => 0,
+                };
+                write_le(data, v as u64);
+            }
+            1 => self.vga.bar_read(1, offset, data),
+            2 => self.fifo.read(offset as usize, data),
+            _ => data.fill(0xFF),
+        }
+    }
+
+    fn bar_write(&mut self, bar: usize, offset: u64, data: &[u8]) {
+        match bar {
+            0 => {
+                let v = read_le(data) as u32;
+                match offset {
+                    0 => self.regs.index = v,
+                    1 => {
+                        let index = self.regs.index;
+                        self.reg_write(index, v);
+                    }
+                    8 => {
+                        self.regs.irq_status &= !v;
+                        self.update_irq();
+                    }
+                    _ => {}
+                }
+            }
+            1 => self.vga.bar_write(1, offset, data),
+            2 => self.fifo.write(offset as usize, data),
+            _ => {}
+        }
+    }
+
+    fn save_state(&self) -> Value {
+        let mut state = self.vga.save_state();
+        state["svga"] = save_fields!(self; regs, cursor, gb);
+        state
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        self.vga.restore_state(state)?;
+        let svga = &state["svga"];
+        load_fields!(self, svga; regs, cursor, gb);
+        self.cursor_changed = true;
+        self.shown_target = None;
+        self.config_changed();
+        Ok(())
+    }
+
+    fn save_blob(&self) -> Option<Vec<u8>> {
+        let mut blob = self.vga.save_blob()?;
+        blob.extend_from_slice(&self.fifo.to_vec());
+        Some(blob)
+    }
+
+    fn restore_blob(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() != VRAM_SIZE + FIFO_SIZE {
+            bail!("invalid SVGA memory in VM state");
+        }
+        self.vga.restore_blob(&data[..VRAM_SIZE])?;
+        self.fifo.write(0, &data[VRAM_SIZE..]);
+        Ok(())
+    }
+}
+
+impl Drop for VmwareSvga {
+    fn drop(&mut self) {
+        if let Some(addr) = self.fifo_at.take() {
+            let _ = self.partition.unmap_range(addr, FIFO_SIZE as u64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_lengths() {
+        let words = [cmd::DEFINE_ALPHA_CURSOR, 0, 1, 1, 2, 3];
+        let at = |i: usize| words[i];
+        assert!(matches!(command_length(cmd::DEFINE_ALPHA_CURSOR, 6, &at), Length::Incomplete));
+        assert!(matches!(command_length(cmd::DEFINE_ALPHA_CURSOR, 12, &at), Length::Words(12)));
+        let mono = [cmd::DEFINE_CURSOR, 0, 0, 0, 32, 32, 1, 1];
+        let at = |i: usize| mono[i];
+        assert!(matches!(command_length(cmd::DEFINE_CURSOR, 100, &at), Length::Words(72)));
+        assert!(matches!(command_length(cmd::FENCE, 1, &|_| 0), Length::Incomplete));
+        assert!(matches!(command_length(77, 10, &|_| 0), Length::Invalid));
+        assert_eq!(pixmap_words(33, 2, 1), 4);
+    }
+}

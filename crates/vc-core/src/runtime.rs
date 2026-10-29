@@ -448,6 +448,13 @@ impl DisplaySession for SharedDisplay {
         self.inner.frame()
     }
 
+    fn request_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+        self.inner
+            .qmp
+            .execute("vc-resize", Some(json!({ "width": width, "height": height })))
+            .map(drop)
+    }
+
     fn send_input(&mut self, events: &[InputEvent]) -> Result<()> {
         self.inner.send_input(events)
     }

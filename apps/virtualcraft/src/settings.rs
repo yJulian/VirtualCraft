@@ -126,7 +126,9 @@ impl SettingsEditor {
                     ui.label("Display");
                     combo!(ui, "set-display", c.display.mode, DisplayMode);
                     ui.end_row();
-                    ui.label("Graphics adapter (QEMU)");
+                    ui.label("Graphics adapter").on_hover_text(
+                        "Native backend: Standard VGA or VMware SVGA (Linux vmwgfx driver); other adapters fall back to Standard VGA",
+                    );
                     combo!(ui, "set-vga", c.display.adapter, VideoAdapter);
                     ui.end_row();
                     ui.label("Acceleration (QEMU)");

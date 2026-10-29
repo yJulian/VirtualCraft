@@ -97,8 +97,15 @@ Windows guest, stage 2:
 - [x] Phase 0 – shared-memory display (`vc-core/src/framebuffer.rs`, `vc-whpx/src/screen.rs`, `vc-display`
   command, WHPX dirty tracking for the stdvga VRAM, partial texture uploads in the GUI). Still open: shared
   D3D11 texture (needed with 3D) and the resize back channel (needed with the SVGA device).
-- [ ] SVGA II 2D device
-- [ ] virtio-console + `vc-agent`
+- [x] SVGA II 2D device (`vc-whpx/src/svga.rs`; `--video vmware`): VGA/VBE core for firmware, FIFO, fences, IRQ,
+  hardware cursor composited on the host, guest-backed objects (`svga_gb.rs`: MOBs, surfaces, screen targets –
+  without them current `vmwgfx` never shows the cursor plane), snapshots. Tested with Fedora 44 (UEFI and BIOS).
+- [x] Linux resize, differently than planned: instead of virtio-console + an own agent, the host speaks VMware's
+  GuestRPC on the backdoor port (`guest_rpc.rs`), so the open-vm-tools that Fedora/Ubuntu ship set the resolution
+  (resolutionKMS → `DRM_VMW_UPDATE_LAYOUT`) without any guest install. User-mode backdoor access needs #GP exits
+  (like KVM's `enable_vmware_backdoor`). GNOME keeps its configuration while the current mode is still listed, so
+  sizes matching a 60 Hz VESA mode are requested two lines shorter. GUI: "Resize guest with window".
+- [ ] Windows agent (virtio-console or similar) – still needed for Windows guests
 - [ ] Windows KMDOD
 - [ ] SVGA3D DX host
 - [ ] Windows WDDM + UMD

@@ -102,6 +102,8 @@ pub struct StdVga {
     cfg: PciConfig,
     partition: Arc<Partition>,
     vram: HostBuffer,
+    /// The BAR the video memory is decoded through (0 for stdvga).
+    vram_bar: usize,
     mapped_at: Option<u64>,
     dispi: [u16; 16],
     vga_regs: [u8; 0x20],
@@ -121,14 +123,27 @@ impl StdVga {
         cfg.set_subsystem(0x1AF4, 0x1100);
         cfg.add_bar(0, BarSpec { kind: BarKind::Mem32, size: VRAM_SIZE as u64, prefetchable: true });
         cfg.add_bar(2, BarSpec { kind: BarKind::Mem32, size: 0x1000, prefetchable: false });
+        Self::with_config(partition, legacy, cfg, 0, VRAM_SIZE)
+    }
+
+    /// The VGA/VBE core of another adapter (VMware SVGA), whose video memory
+    /// of `vram_size` bytes is BAR `vram_bar` of `cfg`.
+    pub(crate) fn with_config(
+        partition: Arc<Partition>,
+        legacy: bool,
+        cfg: PciConfig,
+        vram_bar: usize,
+        vram_size: usize,
+    ) -> Result<Self> {
         let mut dispi = [0u16; 16];
         dispi[0] = DISPI_ID;
         dispi[3] = 32;
-        dispi[0xA] = (VRAM_SIZE >> 16) as u16;
+        dispi[0xA] = (vram_size >> 16).min(0xFFFF) as u16;
         Ok(StdVga {
             cfg,
             partition,
-            vram: HostBuffer::new(VRAM_SIZE)?,
+            vram: HostBuffer::new(vram_size)?,
+            vram_bar,
             mapped_at: None,
             dispi,
             vga_regs: [0; 0x20],
@@ -225,10 +240,26 @@ impl StdVga {
         let stride = self.dispi[6].max(self.dispi[1]) as usize * bytes;
         let base = self.dispi[9] as usize * stride + self.dispi[8] as usize * bytes;
         // The visible picture must lie inside the video memory.
-        if base + (height - 1) * stride + width * bytes > VRAM_SIZE {
+        if base + (height - 1) * stride + width * bytes > self.vram.len() {
             return None;
         }
         Some(DispiGeometry { width, height, bpp, bytes, stride, base })
+    }
+
+    /// A 32-bit BGRX picture at the start of the video memory (SVGA mode).
+    pub(crate) fn linear_geometry(&self, width: usize, height: usize, stride: usize) -> Option<DispiGeometry> {
+        if width == 0 || height == 0 || stride < width * 4 || (height - 1) * stride + width * 4 > self.vram.len() {
+            return None;
+        }
+        Some(DispiGeometry { width, height, bpp: 32, bytes: 4, stride, base: 0 })
+    }
+
+    pub(crate) fn cfg_mut(&mut self) -> &mut PciConfig {
+        &mut self.cfg
+    }
+
+    pub(crate) fn request_redraw(&mut self) {
+        self.redraw = true;
     }
 
     /// Converts one DISPI row to RGBA.
@@ -253,13 +284,16 @@ impl StdVga {
     }
 
     fn snapshot_dispi(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let g = self.dispi_geometry()?;
+        Some(self.snapshot_linear(&self.dispi_geometry()?))
+    }
+
+    pub(crate) fn snapshot_linear(&self, g: &DispiGeometry) -> (u32, u32, Vec<u8>) {
         let mut rgba = vec![0u8; g.width * g.height * 4];
         let mut raw = vec![0u8; g.width * g.bytes];
         for (y, row) in rgba.chunks_exact_mut(g.width * 4).enumerate() {
-            self.dispi_row(&g, y, &mut raw, row);
+            self.dispi_row(g, y, &mut raw, row);
         }
-        Some((g.width as u32, g.height as u32, rgba))
+        (g.width as u32, g.height as u32, rgba)
     }
 
     /// Brings `screen` up to date; returns the changed rectangle. In DISPI
@@ -270,12 +304,17 @@ impl StdVga {
             return screen.replace(w, h, &rgba);
         }
         let g = self.dispi_geometry()?;
+        self.update_linear(screen, &g)
+    }
+
+    /// Updates `screen` from a linear picture in video memory.
+    pub(crate) fn update_linear(&mut self, screen: &mut Screen, g: &DispiGeometry) -> Option<Rect> {
         let resized = screen.resize(g.width as u32, g.height as u32);
         let mut full = std::mem::take(&mut self.redraw) || resized;
-        let mut bitmap = [0u64; VRAM_SIZE / 4096 / 64];
+        let mut bitmap = vec![0u64; self.vram.len().div_ceil(4096 * 64)];
         match self.mapped_at {
             Some(gpa) if self.tracking => {
-                if self.partition.query_dirty(gpa, VRAM_SIZE as u64, &mut bitmap).is_err() {
+                if self.partition.query_dirty(gpa, self.vram.len() as u64, &mut bitmap).is_err() {
                     full = true;
                 }
             }
@@ -291,7 +330,7 @@ impl StdVga {
             if !full && !(start / 4096..end.div_ceil(4096)).any(page_dirty) {
                 continue;
             }
-            self.dispi_row(&g, y, &mut raw, &mut row);
+            self.dispi_row(g, y, &mut raw, &mut row);
             screen.write_row(y as u32, &row, &mut damage);
         }
         if resized {
@@ -673,7 +712,7 @@ impl StdVga {
 }
 
 /// Layout of the visible DISPI picture in video memory.
-struct DispiGeometry {
+pub(crate) struct DispiGeometry {
     width: usize,
     height: usize,
     bpp: usize,
@@ -731,7 +770,7 @@ impl PciDevice for StdVga {
     }
 
     fn restore_blob(&mut self, data: &[u8]) -> Result<()> {
-        if data.len() != VRAM_SIZE {
+        if data.len() != self.vram.len() {
             bail!("invalid video memory in VM state");
         }
         self.vram.write(0, data);
@@ -740,19 +779,20 @@ impl PciDevice for StdVga {
     }
 
     fn config_changed(&mut self) {
-        let want = self.cfg.bar_address(0);
+        let want = self.cfg.bar_address(self.vram_bar);
         if want == self.mapped_at {
             return;
         }
+        let size = self.vram.len() as u64;
         if let Some(old) = self.mapped_at.take() {
-            let _ = self.partition.unmap_range(old, VRAM_SIZE as u64);
+            let _ = self.partition.unmap_range(old, size);
         }
         self.redraw = true;
         if let Some(addr) = want {
             // Prefer a mapping whose guest writes the hypervisor records.
             let map = |flags| {
                 // SAFETY: vram lives as long as this device; unmapped in Drop.
-                unsafe { self.partition.map_range(self.vram.as_ptr(), addr, VRAM_SIZE as u64, flags).is_ok() }
+                unsafe { self.partition.map_range(self.vram.as_ptr(), addr, size, flags).is_ok() }
             };
             let can_track = self.partition.api().query_gpa_range_dirty_bitmap.is_some();
             self.tracking = can_track && map(map_flags::RWX | map_flags::TRACK_DIRTY_PAGES);
@@ -764,7 +804,7 @@ impl PciDevice for StdVga {
 
     fn bar_read(&mut self, bar: usize, offset: u64, data: &mut [u8]) {
         match bar {
-            0 => self.vram.read(offset as usize, data),
+            b if b == self.vram_bar => self.vram.read(offset as usize, data),
             2 => {
                 let off = offset as usize;
                 let v: u64 = match off {
@@ -787,7 +827,7 @@ impl PciDevice for StdVga {
 
     fn bar_write(&mut self, bar: usize, offset: u64, data: &[u8]) {
         match bar {
-            0 => {
+            b if b == self.vram_bar => {
                 self.vram.write(offset as usize, data);
                 self.redraw = true;
             }
@@ -813,24 +853,37 @@ impl PciDevice for StdVga {
 impl Drop for StdVga {
     fn drop(&mut self) {
         if let Some(addr) = self.mapped_at.take() {
-            let _ = self.partition.unmap_range(addr, VRAM_SIZE as u64);
+            let _ = self.partition.unmap_range(addr, self.vram.len() as u64);
         }
     }
 }
 
+/// An adapter with the VGA/VBE core (stdvga, VMware SVGA).
+pub trait LegacyVga: Send {
+    fn vga(&mut self) -> &mut StdVga;
+}
+
+impl LegacyVga for StdVga {
+    fn vga(&mut self) -> &mut StdVga {
+        self
+    }
+}
+
 /// Legacy VGA I/O ports (0x3B0-0x3DF).
-pub struct VgaPorts(pub Arc<Mutex<StdVga>>);
+pub struct VgaPorts(pub Arc<Mutex<dyn LegacyVga>>);
 
 impl PioDevice for VgaPorts {
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
-        let mut vga = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap();
+        let vga = guard.vga();
         for (i, b) in data.iter_mut().enumerate() {
             *b = vga.port_read(VGA_PORTS + offset + i as u16);
         }
     }
 
     fn pio_write(&mut self, offset: u16, data: &[u8]) {
-        let mut vga = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap();
+        let vga = guard.vga();
         // 16-bit writes set index and data register in one go.
         for (i, &b) in data.iter().enumerate() {
             vga.port_write(VGA_PORTS + offset + i as u16, b);
@@ -839,17 +892,19 @@ impl PioDevice for VgaPorts {
 }
 
 /// Bochs VBE DISPI ports: index at 0x1CE, data at 0x1CF (and 0x1D0).
-pub struct DispiPorts(pub Arc<Mutex<StdVga>>);
+pub struct DispiPorts(pub Arc<Mutex<dyn LegacyVga>>);
 
 impl PioDevice for DispiPorts {
     fn pio_read(&mut self, offset: u16, data: &mut [u8]) {
-        let vga = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap();
+        let vga = guard.vga();
         let v = if offset == 0 { vga.regs.dispi_index } else { vga.dispi_read(vga.regs.dispi_index as usize) };
         crate::bus::write_le(data, v as u64);
     }
 
     fn pio_write(&mut self, offset: u16, data: &[u8]) {
-        let mut vga = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap();
+        let vga = guard.vga();
         let v = crate::bus::read_le(data) as u16;
         if offset == 0 {
             vga.regs.dispi_index = v;
@@ -861,18 +916,20 @@ impl PioDevice for DispiPorts {
 }
 
 /// The legacy video memory window at 0xA0000-0xBFFFF.
-pub struct VgaWindow(pub Arc<Mutex<StdVga>>);
+pub struct VgaWindow(pub Arc<Mutex<dyn LegacyVga>>);
 
 impl MmioDevice for VgaWindow {
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) {
-        let mut vga = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap();
+        let vga = guard.vga();
         for (i, b) in data.iter_mut().enumerate() {
             *b = vga.mem_read(offset + i as u64);
         }
     }
 
     fn mmio_write(&mut self, offset: u64, data: &[u8]) {
-        let mut vga = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap();
+        let vga = guard.vga();
         for (i, &b) in data.iter().enumerate() {
             vga.mem_write(offset + i as u64, b);
         }

@@ -49,6 +49,8 @@ pub mod capability {
 
 pub mod property {
     pub const EXTENDED_VM_EXITS: u32 = 0x0000_0001;
+    /// Bitmap of exception vectors that cause an `EXCEPTION` exit.
+    pub const EXCEPTION_EXIT_BITMAP: u32 = 0x0000_0002;
     pub const PROCESSOR_FEATURES: u32 = 0x0000_1001;
     pub const CPUID_EXIT_LIST: u32 = 0x0000_1003;
     pub const CPUID_RESULT_LIST: u32 = 0x0000_1004;
@@ -277,6 +279,36 @@ pub struct MsrAccessContext {
     pub rdx: u64,
 }
 
+/// `WHV_VP_EXCEPTION_CONTEXT`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ExceptionContext {
+    pub instruction_byte_count: u8,
+    pub reserved: [u8; 3],
+    pub instruction_bytes: [u8; 16],
+    /// Bit 0: error code valid, bit 1: software exception.
+    pub exception_info: u32,
+    pub exception_type: u8,
+    pub reserved2: [u8; 3],
+    pub error_code: u32,
+    pub exception_parameter: u64,
+}
+
+/// x86 exception vector of a general protection fault.
+pub const VECTOR_GP: u8 = 13;
+
+/// `WHV_X64_PENDING_INTERRUPTION_REGISTER` for a hardware exception.
+pub fn pending_exception(vector: u8, error_code: Option<u32>) -> RegisterValue {
+    const PENDING: u64 = 1;
+    const TYPE_EXCEPTION: u64 = 3;
+    const DELIVER_ERROR_CODE: u64 = 1 << 4;
+    let mut v = PENDING | TYPE_EXCEPTION << 1 | (vector as u64) << 16;
+    if let Some(code) = error_code {
+        v |= DELIVER_ERROR_CODE | (code as u64) << 32;
+    }
+    RegisterValue::u64(v)
+}
+
 /// `WHV_X64_CPUID_ACCESS_CONTEXT`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -330,6 +362,9 @@ impl RunVpExitContext {
         self.cast()
     }
     pub fn cpuid(&self) -> &CpuidAccessContext {
+        self.cast()
+    }
+    pub fn exception(&self) -> &ExceptionContext {
         self.cast()
     }
     /// `WHV_X64_APIC_INIT_SIPI_CONTEXT::ApicIcr`.

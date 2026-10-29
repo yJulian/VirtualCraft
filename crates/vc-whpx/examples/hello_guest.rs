@@ -14,6 +14,7 @@ fn main() -> anyhow::Result<()> {
         local_apic: false,
         extended_exits: 0,
         cpuid_exit_leaves: Vec::new(),
+        exception_bitmap: 0,
     })?;
     let mem = GuestMemory::new(&[(0, 0x10_0000)])?;
 
