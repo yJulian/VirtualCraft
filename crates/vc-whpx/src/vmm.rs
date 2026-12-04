@@ -207,6 +207,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             VideoAdapter::Vmware => VideoModel::Svga,
             _ => VideoModel::Std,
         },
+        accel3d: cfg.display.accel3d && cfg.display.adapter == VideoAdapter::Vmware,
         serial_sink: sink,
         disks,
         network,

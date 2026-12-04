@@ -131,6 +131,14 @@ impl SettingsEditor {
                     );
                     combo!(ui, "set-vga", c.display.adapter, VideoAdapter);
                     ui.end_row();
+                    ui.label("3D acceleration").on_hover_text(
+                        "Experimental: SVGA3D (DX10) rendered with Direct3D 11 on the host GPU. Native backend with the VMware SVGA adapter only.",
+                    );
+                    ui.add_enabled(
+                        c.display.adapter == VideoAdapter::Vmware,
+                        egui::Checkbox::new(&mut c.display.accel3d, "Host GPU (experimental)"),
+                    );
+                    ui.end_row();
                     ui.label("Acceleration (QEMU)");
                     combo!(ui, "set-accel", c.backend.accelerator, Accelerator);
                     ui.end_row();

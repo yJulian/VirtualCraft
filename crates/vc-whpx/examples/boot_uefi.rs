@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     // "bios" instead of the OVMF code: boot the bundled SeaBIOS (IDE for
@@ -176,7 +176,9 @@ fn main() -> anyhow::Result<()> {
                 BootSpec::Uefi { code: code.clone(), vars: std::fs::read(&vars_path)?, vars_path: vars_path.clone() }
             },
             graphics: true,
-            video: Default::default(),
+            // VC_VIDEO=vmware: VMware SVGA; VC_ACCEL3D=1: with SVGA3D on the host GPU
+            video: if env("VC_VIDEO").as_deref() == Some("vmware") { VideoModel::Svga } else { VideoModel::Std },
+            accel3d: env("VC_ACCEL3D").is_some(),
             serial_sink: {
                 let (keys_start, trigger, serial_text) = (keys_start.clone(), trigger.clone(), serial_text.clone());
                 Arc::new(move |b: &[u8]| {

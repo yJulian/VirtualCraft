@@ -8,6 +8,7 @@ members = [
     "crates/vc-hyperv",
     "crates/vc-backends",
     "crates/vc-tpm",
+    "crates/vc-svga3d",
     "apps/virtualcraft",
     "apps/virtualcraft-vmm",
     "apps/virtualcraft-cli",
@@ -28,6 +29,7 @@ vc-qemu = { path = "crates/vc-qemu" }
 vc-hyperv = { path = "crates/vc-hyperv" }
 vc-backends = { path = "crates/vc-backends" }
 vc-tpm = { path = "crates/vc-tpm" }
+vc-svga3d = { path = "crates/vc-svga3d" }
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

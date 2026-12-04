@@ -113,6 +113,8 @@ pub struct VmSpec {
     pub graphics: bool,
     /// Display adapter for firmware boots.
     pub video: VideoModel,
+    /// SVGA3D on the host GPU (VMware SVGA adapter only).
+    pub accel3d: bool,
     pub serial_sink: SerialSink,
     /// Disks and CD/DVD drives in boot order.
     pub disks: Vec<DiskSpec>,
@@ -404,7 +406,8 @@ impl Vm {
                 }
                 VideoModel::Svga => {
                     let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_VGA, 0));
-                    let svga = Arc::new(Mutex::new(VmwareSvga::new(partition.clone(), mem.clone(), bios, irq, ramfb.clone())?));
+                    let svga = VmwareSvga::new(partition.clone(), mem.clone(), bios, irq, ramfb.clone(), spec.accel3d)?;
+                    let svga = Arc::new(Mutex::new(svga));
                     slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: svga.clone() });
                     display = Display::Svga(svga.clone());
                     svga

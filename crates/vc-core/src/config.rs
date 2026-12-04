@@ -335,6 +335,10 @@ pub struct Display {
     pub mode: DisplayMode,
     #[serde(default)]
     pub adapter: VideoAdapter,
+    /// 3D acceleration on the host GPU (native backend, VMware SVGA adapter;
+    /// experimental).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accel3d: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

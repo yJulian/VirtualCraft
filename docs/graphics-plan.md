@@ -60,7 +60,9 @@ hardware cursor, dirty-rect present, no 3D (desktop composition via WARP).
 
 Host: **SVGA3D DX → D3D11** (cf. VirtualBox `DevVGA-SVGA3d-dx-dx11.cpp`):
 * Only the DX path (`SVGA_CAP_DX`, SM4/5); no legacy SVGA3D (SM2/3). Mesa/vmwgfx use DX when offered.
-* Shaders arrive as DXBC – validate and patch, no real translation.
+* Shaders arrive as SM4/5 token streams (VGPU10) followed by an `SVGA3dDXSignatureHeader` block; the host wraps
+  them into a DXBC container (ISGN/OSGN/SHDR, D3D's MD5-variant checksum) – no translation of instructions,
+  except VMware's own opcodes (e.g. `VGPU10_VMWARE_OPCODE_IDIV`), which still need a rewrite.
 * MOBs / guest-backed objects → D3D11 buffers/textures, staging ring for uploads, readback on demand.
 * Presents into the shared texture from phase 0.
 * **Security:** largest attack surface (VBox SVGA had many guest-to-host CVEs): strict bounds checks, fuzzing of
@@ -111,5 +113,20 @@ Windows guest, stage 2:
   also after reboots. Test-signed (test mode); release needs attestation signing.
 - [x] Firmware display for the SVGA adapter under OVMF: QEMU-style `ramfb` through `fw_cfg` (OVMF has no
   driver for 15AD:0405), shown until the guest enables SVGA mode.
-- [ ] SVGA3D DX host
+- [ ] SVGA3D DX host – first part done, not yet tried with a guest:
+  - Crate `vc-svga3d` (hypervisor independent): MOBs, surfaces and screen targets (moved from `svga_gb.rs`),
+    DX contexts with views, states, element layouts, shaders, queries and the bound pipeline state, every
+    command body read through bounds-checked accessors. Renderer trait with a Direct3D 11 backend (hardware,
+    WARP fallback): surfaces as resources (typeless families so views can reinterpret them), MOB↔host transfers
+    through cached staging copies, copies, clears, draws; constant buffers bound through per-slot copies.
+    Surfaces track where their newest contents are; screen targets read the host copy after rendering.
+  - Device: `SVGA_CAP_3D | COMMAND_BUFFERS | DX` and DX10 devcaps (format caps from `CheckFormatSupport`) only
+    with `display.accel3d` (`--accel3d`, GUI checkbox), else unchanged 2D. Command buffers run synchronously on
+    `SVGA_REG_COMMAND_LOW`, with status/error offset in the header and the command-buffer interrupt.
+  - Test: `crates/vc-svga3d/tests/d3d11_pipeline.rs` drives a guest-style command stream (fxc-built SM4 tokens
+    plus signatures) through MOBs, views, shaders, a constant buffer, clear, draw, screen target and readback and
+    checks the pixels in guest memory; the DXBC checksum is checked against fxc's.
+  - Open: try with a Linux guest (Fedora/Mesa `svga`), VMware opcodes in shaders, stream output, real query
+    results, `PRESENTBLT` scaling, snapshots of host-only surface contents (read back before saving), present
+    through a shared texture instead of a readback, renderer in a separate process, fuzzing.
 - [ ] Windows WDDM + UMD

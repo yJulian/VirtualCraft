@@ -26,6 +26,7 @@ fn main() -> anyhow::Result<()> {
         boot: BootSpec::Linux { kernel, initrd, cmdline },
         graphics: env("VC_FB").is_some(),
         video: Default::default(),
+        accel3d: false,
         serial_sink: Arc::new(|b: &[u8]| {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b);

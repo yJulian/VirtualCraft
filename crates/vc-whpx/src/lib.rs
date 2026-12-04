@@ -82,8 +82,6 @@ mod guest_rpc;
 #[cfg(windows)]
 mod svga;
 #[cfg(windows)]
-mod svga_gb;
-#[cfg(windows)]
 mod vga;
 #[cfg(windows)]
 pub mod virtio;

@@ -7,6 +7,12 @@
 //! commands. Until a driver enables SVGA mode the adapter is a VGA with the
 //! Bochs VBE interface (the [`StdVga`] core), which SeaVGABIOS and OVMF use.
 //!
+//! Guest-backed objects (MOBs, surfaces, screen targets) and, with 3D
+//! acceleration, DX contexts are handled by `vc_svga3d`. With 3D the device
+//! also offers command buffers (`SVGA_REG_COMMAND_LOW/HIGH`), which
+//! `vmwgfx` needs for DX contexts; they are executed synchronously when
+//! the guest submits them.
+//!
 //! Register and command layouts follow `svga_reg.h` (MIT, VMware).
 
 use std::sync::{Arc, Mutex};
@@ -15,14 +21,14 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vc_core::Rect;
+use vc_svga3d::{mob::MOB_MAX_SIZE, CmdError, Svga3d, TargetKey};
 
 use crate::bus::{read_le, write_le, IrqLine};
 use crate::memory::{GuestMemory, HostBuffer};
 use crate::partition::Partition;
 use crate::pci::{BarKind, BarSpec, PciConfig, PciDevice};
 use crate::screen::Screen;
-use crate::state::{load_fields, save_fields};
-use crate::svga_gb::{self, GbObjects, TargetKey};
+use crate::state::{field, load_fields, save_fields};
 use crate::sys::map_flags;
 use crate::vga::{LegacyVga, StdVga};
 
@@ -69,6 +75,8 @@ mod reg {
     pub const PITCHLOCK: u32 = 32;
     pub const IRQMASK: u32 = 33;
     pub const TRACES: u32 = 45;
+    pub const COMMAND_LOW: u32 = 48;
+    pub const COMMAND_HIGH: u32 = 49;
     pub const MAX_PRIMARY_MEM: u32 = 50;
     pub const SUGGESTED_GBOBJECT_MEM_SIZE_KB: u32 = 51;
     pub const DEV_CAP: u32 = 52;
@@ -84,12 +92,18 @@ mod cap {
     pub const CURSOR_BYPASS_2: u32 = 0x80;
     pub const EIGHT_BIT_EMULATION: u32 = 0x100;
     pub const ALPHA_CURSOR: u32 = 0x200;
+    pub const THREE_D: u32 = 0x4000;
     pub const EXTENDED_FIFO: u32 = 0x8000;
     pub const PITCHLOCK: u32 = 0x2_0000;
     pub const IRQMASK: u32 = 0x4_0000;
     pub const TRACES: u32 = 0x20_0000;
+    pub const COMMAND_BUFFERS: u32 = 0x100_0000;
     pub const GBOBJECTS: u32 = 0x800_0000;
+    pub const DX: u32 = 0x1000_0000;
 }
+
+/// Capabilities added with 3D acceleration.
+const CAPABILITIES_3D: u32 = cap::THREE_D | cap::COMMAND_BUFFERS | cap::DX;
 
 const CAPABILITIES: u32 = cap::CURSOR
     | cap::CURSOR_BYPASS
@@ -105,14 +119,37 @@ const CAPABILITIES: u32 = cap::CURSOR
 /// Guest memory the guest may put into MOBs (`SUGGESTED_GBOBJECT_MEM_SIZE_KB`).
 const GBOBJECT_MEM_KB: u32 = 1 << 20;
 
-/// `SVGA3D_DEVCAP_*` values: only the texture size limits (used as mode
-/// limits); no 3D.
-fn devcap(index: u32) -> u32 {
-    match index {
-        19 | 20 => 8192,
-        _ => 0,
+/// Command buffers (`SVGACBHeader`, `svga_reg.h`).
+mod cb {
+    pub const HEADER_SIZE: usize = 64;
+    /// `SVGA_CB_MAX_SIZE_4MB`
+    pub const MAX_SIZE: usize = 4 << 20;
+    pub const CONTEXT_MASK: u32 = 0x3F;
+    pub const CONTEXT_DEVICE: u32 = 0x3F;
+    /// Contexts 0 and 1 (`SVGA_CB_CONTEXT_MAX`).
+    pub const CONTEXT_MAX: u32 = 2;
+
+    pub const STATUS_COMPLETED: u32 = 1;
+    pub const STATUS_COMMAND_ERROR: u32 = 3;
+    pub const STATUS_CB_HEADER_ERROR: u32 = 4;
+
+    pub const FLAG_NO_IRQ: u32 = 1 << 0;
+    pub const FLAG_DX_CONTEXT: u32 = 1 << 1;
+    pub const FLAG_MOB: u32 = 1 << 2;
+
+    /// `SVGADeviceContextCmdId` and their body sizes.
+    pub fn device_command_size(id: u32) -> Option<usize> {
+        match id {
+            0 => Some(0),     // NOP
+            1 | 2 => Some(8), // START_STOP_CONTEXT, PREEMPT
+            3..=5 => Some(4), // START_QUEUE, ASYNC_STOP_QUEUE, EMPTY_CONTEXT_QUEUE
+            _ => None,
+        }
     }
 }
+
+/// Errors reported per command stream before the log goes quiet.
+const MAX_LOGGED_ERRORS: u32 = 20;
 
 /// FIFO registers (32-bit words at the start of BAR2).
 mod fifo {
@@ -144,6 +181,8 @@ mod irq {
     pub const ANY_FENCE: u32 = 1 << 0;
     pub const FIFO_PROGRESS: u32 = 1 << 1;
     pub const FENCE_GOAL: u32 = 1 << 2;
+    pub const COMMAND_BUFFER: u32 = 1 << 3;
+    pub const ERROR: u32 = 1 << 4;
 }
 
 mod cmd {
@@ -181,6 +220,8 @@ struct Regs {
     traces: u32,
     #[serde(default)]
     dev_cap: u32,
+    #[serde(default)]
+    cmd_high: u32,
     palette: Vec<u32>,
 }
 
@@ -203,6 +244,7 @@ impl Default for Regs {
             irq_status: 0,
             traces: 0,
             dev_cap: 0,
+            cmd_high: 0,
             palette: vec![0; 768],
         }
     }
@@ -250,7 +292,10 @@ pub struct VmwareSvga {
     vga: StdVga,
     partition: Arc<Partition>,
     mem: Arc<GuestMemory>,
-    gb: GbObjects,
+    /// Guest-backed objects and, with a renderer, 3D.
+    gb: Svga3d,
+    /// Command errors logged so far (the log stops after a few).
+    errors_logged: u32,
     /// OVMF has no driver for this adapter; its GOP is a RAM framebuffer
     /// (QEMU "ramfb", configured through fw_cfg) shown until SVGA mode.
     ramfb: SharedRamFb,
@@ -275,7 +320,30 @@ fn word(args: &[u32], i: usize) -> u32 {
 }
 
 impl VmwareSvga {
-    pub fn new(partition: Arc<Partition>, mem: Arc<GuestMemory>, legacy: bool, irq: IrqLine, ramfb: SharedRamFb) -> Result<Self> {
+    /// `accel3d`: offer SVGA3D (DX contexts) rendered on the host GPU; falls
+    /// back to 2D when the host has no usable Direct3D 11 device.
+    pub fn new(
+        partition: Arc<Partition>,
+        mem: Arc<GuestMemory>,
+        legacy: bool,
+        irq: IrqLine,
+        ramfb: SharedRamFb,
+        accel3d: bool,
+    ) -> Result<Self> {
+        let renderer = if accel3d {
+            match vc_svga3d::create_renderer() {
+                Ok(r) => {
+                    eprintln!("svga: 3D acceleration with {}", r.description());
+                    Some(r)
+                }
+                Err(e) => {
+                    eprintln!("svga: no 3D acceleration: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut cfg = PciConfig::new(0x15AD, 0x0405, 0x03_00_00, 0x00);
         cfg.set_subsystem(0x15AD, 0x0405);
         cfg.set_interrupt_pin(1);
@@ -287,7 +355,8 @@ impl VmwareSvga {
             vga,
             partition,
             mem,
-            gb: GbObjects::default(),
+            gb: Svga3d::new(renderer),
+            errors_logged: 0,
             ramfb,
             shown_target: None,
             target_damage: None,
@@ -329,6 +398,14 @@ impl VmwareSvga {
 
     fn svga_enabled(&self) -> bool {
         self.regs.enable & 1 != 0
+    }
+
+    fn capabilities(&self) -> u32 {
+        if self.gb.has_renderer() {
+            CAPABILITIES | CAPABILITIES_3D
+        } else {
+            CAPABILITIES
+        }
     }
 
     fn pitch(&self) -> u32 {
@@ -374,7 +451,7 @@ impl VmwareSvga {
             reg::FB_OFFSET => 0,
             reg::VRAM_SIZE => VRAM_SIZE as u32,
             reg::FB_SIZE => self.pitch() * r.height,
-            reg::CAPABILITIES => CAPABILITIES,
+            reg::CAPABILITIES => self.capabilities(),
             reg::MEM_START => self.vga.config().bar_address(2).unwrap_or(0) as u32,
             reg::MEM_SIZE => FIFO_SIZE as u32,
             reg::CONFIG_DONE => r.config_done,
@@ -394,10 +471,11 @@ impl VmwareSvga {
             reg::TRACES => r.traces,
             reg::MAX_PRIMARY_MEM => 128 << 20,
             reg::SUGGESTED_GBOBJECT_MEM_SIZE_KB => GBOBJECT_MEM_KB,
-            reg::DEV_CAP => devcap(r.dev_cap),
+            reg::DEV_CAP => self.gb.devcap(r.dev_cap),
+            reg::COMMAND_HIGH => r.cmd_high,
             reg::SCREENTARGET_MAX_WIDTH => MAX_WIDTH,
             reg::SCREENTARGET_MAX_HEIGHT => MAX_HEIGHT,
-            reg::MOB_MAX_SIZE => svga_gb::MOB_MAX_SIZE as u32,
+            reg::MOB_MAX_SIZE => MOB_MAX_SIZE as u32,
             i if (reg::PALETTE_BASE..reg::PALETTE_BASE + 768).contains(&i) => r.palette[(i - reg::PALETTE_BASE) as usize],
             _ => 0,
         }
@@ -443,6 +521,11 @@ impl VmwareSvga {
             }
             reg::TRACES => self.regs.traces = v,
             reg::DEV_CAP => self.regs.dev_cap = v,
+            reg::COMMAND_HIGH => self.regs.cmd_high = v,
+            reg::COMMAND_LOW if self.gb.has_renderer() => {
+                let pa = (self.regs.cmd_high as u64) << 32 | (v & !cb::CONTEXT_MASK) as u64;
+                self.submit_command_buffer(pa, v & cb::CONTEXT_MASK);
+            }
             i if (reg::PALETTE_BASE..reg::PALETTE_BASE + 768).contains(&i) => {
                 self.regs.palette[(i - reg::PALETTE_BASE) as usize] = v;
             }
@@ -529,14 +612,118 @@ impl VmwareSvga {
             // Guest writes to the mapped video memory are tracked anyway.
             cmd::UPDATE | cmd::UPDATE_VERBOSE => {}
             cmd::FIRST_3D..=cmd::LAST_3D => {
-                if let Some((stid, rect)) = self.gb.execute(args[0], &args[2..], &self.mem) {
-                    if self.gb.primary().is_some_and(|t| t.stid == stid) {
-                        self.target_damage = Some(self.target_damage.map_or(rect, |d| d.union(&rect)));
-                    }
+                let body = vc_svga3d::body::words_to_bytes(&args[2..]);
+                if let Err(e) = self.execute_3d(args[0], &body, None) {
+                    self.log_error(args[0], &e);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Executes a 3D command and records the screen update it reports.
+    fn execute_3d(&mut self, id: u32, body: &[u8], dx_context: Option<u32>) -> Result<(), CmdError> {
+        if let Some(d) = self.gb.execute(id, body, &*self.mem, dx_context)? {
+            if self.gb.primary().is_some_and(|t| t.stid == d.stid) {
+                let rect = Rect { x: d.x, y: d.y, w: d.w, h: d.h };
+                self.target_damage = Some(self.target_damage.map_or(rect, |r| r.union(&rect)));
+            }
+        }
+        Ok(())
+    }
+
+    fn log_error(&mut self, id: u32, e: &CmdError) {
+        if self.errors_logged < MAX_LOGGED_ERRORS {
+            self.errors_logged += 1;
+            eprintln!("svga: command {id} failed: {e}");
+            if self.errors_logged == MAX_LOGGED_ERRORS {
+                eprintln!("svga: further command errors are not logged");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Command buffers
+    // -----------------------------------------------------------------
+
+    /// Executes the command buffer whose `SVGACBHeader` is at `pa` and
+    /// reports its status in the header.
+    fn submit_command_buffer(&mut self, pa: u64, context: u32) {
+        // Commands the guest queued in the FIFO earlier come first.
+        self.process_fifo();
+        let mut hdr = [0u8; cb::HEADER_SIZE];
+        if self.mem.read(pa, &mut hdr).is_err() {
+            return;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
+        let (flags, length, offset, dx_context) = (u32_at(16), u32_at(20) as usize, u32_at(32) as usize, u32_at(36));
+        let ptr = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        let header_ok = hdr[40..].iter().all(|&b| b == 0)
+            && length <= cb::MAX_SIZE
+            && offset <= length
+            && (context < cb::CONTEXT_MAX || context == cb::CONTEXT_DEVICE);
+        let mut commands = vec![0u8; if header_ok { length } else { 0 }];
+        let readable = header_ok
+            && if flags & cb::FLAG_MOB != 0 {
+                // ptr.mob: MOB id, then the offset in it
+                self.gb.read_mob(ptr as u32, ptr >> 32, &mut commands, &*self.mem).is_ok()
+            } else {
+                self.mem.read(ptr, &mut commands).is_ok()
+            };
+        let (status, error_offset) = if !readable {
+            (cb::STATUS_CB_HEADER_ERROR, 0)
+        } else {
+            let result = if context == cb::CONTEXT_DEVICE {
+                device_commands(&commands[offset..])
+            } else {
+                let dx = (flags & cb::FLAG_DX_CONTEXT != 0).then_some(dx_context);
+                self.run_commands(&commands[offset..], dx)
+            };
+            match result {
+                Ok(()) => (cb::STATUS_COMPLETED, 0),
+                Err(at) => (cb::STATUS_COMMAND_ERROR, (offset + at) as u32),
+            }
+        };
+        let _ = self.mem.write_u32(pa + 4, error_offset);
+        let _ = self.mem.write_u32(pa, status);
+        if status != cb::STATUS_COMPLETED {
+            self.raise(irq::COMMAND_BUFFER | irq::ERROR);
+        } else if flags & cb::FLAG_NO_IRQ == 0 {
+            self.raise(irq::COMMAND_BUFFER);
+        }
+    }
+
+    /// Executes a stream of FIFO-format commands; on failure returns the
+    /// byte offset of the failing command (nothing after it runs).
+    fn run_commands(&mut self, bytes: &[u8], dx_context: Option<u32>) -> Result<(), usize> {
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut i = 0;
+        let result = loop {
+            if i >= words.len() {
+                break Ok(());
+            }
+            let at = |k: usize| words.get(i + k).copied().unwrap_or(0);
+            let avail = words.len() - i;
+            let id = at(0);
+            let len = match command_length(id, avail, &at) {
+                Length::Words(n) if n <= avail => n,
+                _ => {
+                    self.log_error(id, &CmdError::Invalid("command (unknown or truncated)"));
+                    break Err(i * 4);
+                }
+            };
+            if (cmd::FIRST_3D..=cmd::LAST_3D).contains(&id) {
+                if let Err(e) = self.execute_3d(id, &bytes[(i + 2) * 4..(i + len) * 4], dx_context) {
+                    self.log_error(id, &e);
+                    break Err(i * 4);
+                }
+            } else {
+                self.execute(&words[i..i + len]);
+            }
+            i += len;
+        };
+        self.gb.flush();
+        result
     }
 
     fn set_cursor(&mut self, hot_x: u32, hot_y: u32, width: u32, height: u32, rgba: Vec<u8>) {
@@ -670,11 +857,13 @@ impl VmwareSvga {
         if rect.is_empty() {
             return None;
         }
+        let row = rect.w as usize * 4;
+        let mut rgba = vec![0u8; row * rect.h as usize];
+        self.gb.read_rect(target, &*self.mem, (rect.x, rect.y, rect.w, rect.h), &mut rgba);
         let stride = self.base.width as usize * 4;
-        for y in rect.y..rect.y + rect.h {
-            let off = y as usize * stride + rect.x as usize * 4;
-            let row = &mut self.base.rgba[off..off + rect.w as usize * 4];
-            self.gb.read_row(target, &self.mem, rect.x, y, row);
+        for (i, src) in rgba.chunks_exact(row).enumerate() {
+            let off = (rect.y as usize + i) * stride + rect.x as usize * 4;
+            self.base.rgba[off..off + row].copy_from_slice(src);
         }
         Some(rect)
     }
@@ -740,12 +929,10 @@ impl VmwareSvga {
     }
 
     /// Current picture as RGBA (independent of the incremental updates).
-    pub fn snapshot(&self) -> Option<(u32, u32, Vec<u8>)> {
+    pub fn snapshot(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         let (width, height, rgba) = if let Some(t) = self.gb.primary() {
             let mut rgba = vec![0u8; t.width as usize * t.height as usize * 4];
-            for (y, row) in rgba.chunks_exact_mut(t.width as usize * 4).enumerate() {
-                self.gb.read_row(&t, &self.mem, 0, y as u32, row);
-            }
+            self.gb.read_rect(&t, &*self.mem, (0, 0, t.width, t.height), &mut rgba);
             (t.width, t.height, rgba)
         } else if self.svga_enabled() {
             let g = self.vga.linear_geometry(self.regs.width as usize, self.regs.height as usize, self.pitch() as usize)?;
@@ -759,6 +946,21 @@ impl VmwareSvga {
         }
         Some((screen.width, screen.height, screen.rgba))
     }
+}
+
+/// Device context commands (start/stop, preempt): nothing to do for a device
+/// that executes every buffer when it is submitted; only checks the stream.
+fn device_commands(bytes: &[u8]) -> Result<(), usize> {
+    let mut off = 0;
+    while off + 4 <= bytes.len() {
+        let id = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let size = cb::device_command_size(id).ok_or(off)?;
+        if off + 4 + size > bytes.len() {
+            return Err(off);
+        }
+        off += 4 + size;
+    }
+    Ok(())
 }
 
 fn intersects(a: &Rect, b: &Rect) -> bool {
@@ -917,7 +1119,9 @@ impl PciDevice for VmwareSvga {
     fn restore_state(&mut self, state: &Value) -> Result<()> {
         self.vga.restore_state(state)?;
         let svga = &state["svga"];
-        load_fields!(self, svga; regs, cursor, gb);
+        load_fields!(self, svga; regs, cursor);
+        let gb: Svga3d = field(svga, "gb")?;
+        self.gb.restore(gb, &*self.mem);
         *self.ramfb.lock().unwrap() = svga.get("ramfb").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
         self.cursor_changed = true;
         self.shown_target = None;
@@ -952,6 +1156,14 @@ impl Drop for VmwareSvga {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_context_commands() {
+        let stream: Vec<u8> = [1u32, 1, 0, 2, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(device_commands(&stream), Ok(()));
+        assert_eq!(device_commands(&stream[..20]), Err(12));
+        assert_eq!(device_commands(&9u32.to_le_bytes()), Err(0));
+    }
 
     #[test]
     fn command_lengths() {

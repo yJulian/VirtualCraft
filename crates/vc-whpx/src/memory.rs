@@ -114,6 +114,16 @@ impl GuestMemory {
     }
 }
 
+impl vc_svga3d::GuestMem for GuestMemory {
+    fn read(&self, gpa: u64, buf: &mut [u8]) -> bool {
+        GuestMemory::read(self, gpa, buf).is_ok()
+    }
+
+    fn write(&self, gpa: u64, data: &[u8]) -> bool {
+        GuestMemory::write(self, gpa, data).is_ok()
+    }
+}
+
 /// A page-aligned host buffer that can be mapped into the guest at a
 /// changing address (PCI BARs, firmware flash).
 pub struct HostBuffer {

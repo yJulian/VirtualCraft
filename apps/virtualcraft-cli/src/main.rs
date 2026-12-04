@@ -177,6 +177,9 @@ struct CreateArgs {
     /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx); QEMU also virtio and cirrus
     #[arg(long)]
     video: Option<VideoAdapter>,
+    /// 3D acceleration on the host GPU (native backend, --video vmware; experimental)
+    #[arg(long)]
+    accel3d: bool,
     /// TPM 2.0 for the guest (default: on for Windows guests)
     #[arg(long, conflicts_with = "no_tpm")]
     tpm: bool,
@@ -237,6 +240,9 @@ struct SetArgs {
     /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx); QEMU also virtio and cirrus
     #[arg(long)]
     video: Option<VideoAdapter>,
+    /// 3D acceleration on the host GPU on or off (native backend, VMware SVGA; experimental)
+    #[arg(long)]
+    accel3d: Option<bool>,
     #[arg(long)]
     accelerator: Option<Accelerator>,
     /// TPM 2.0 on or off
@@ -433,6 +439,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(v) = a.video {
                 cfg.display.adapter = v;
             }
+            cfg.display.accel3d = a.accel3d;
             if a.tpm || a.no_tpm {
                 cfg.hardware.tpm = a.tpm;
             }
@@ -501,7 +508,8 @@ fn run(cli: Cli) -> Result<()> {
             println!("OS:          {}", c.os.label());
             println!("CPUs/RAM:    {} / {}", c.hardware.cpus, format_size(c.hardware.memory_mib << 20));
             println!("Firmware:    {}", c.hardware.firmware.label());
-            println!("Display:     {} ({})", c.display.mode.label(), c.display.adapter.label());
+            let accel = if c.display.accel3d { ", 3D" } else { "" };
+            println!("Display:     {} ({}{accel})", c.display.mode.label(), c.display.adapter.label());
             println!("Backend:     {}", c.backend.kind.label());
             if c.hardware.gpu != GpuMode::None {
                 println!("GPU:         {}", c.hardware.gpu.label());
@@ -575,6 +583,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(v) = a.video {
                 c.display.adapter = v;
+            }
+            if let Some(on) = a.accel3d {
+                c.display.accel3d = on;
             }
             if let Some(t) = a.tpm {
                 c.hardware.tpm = t;
