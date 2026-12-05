@@ -10,3 +10,6 @@ anyhow.workspace = true
 clap.workspace = true
 vc-hyperv.workspace = true
 vc-whpx.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

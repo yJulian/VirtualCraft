@@ -47,6 +47,7 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 eframe = "0.31"
 rfd = "0.15"
+winresource = "0.1"
 
 # RSA key generation in the TPM is unbearably slow without optimization.
 [profile.dev.package.num-bigint-dig]

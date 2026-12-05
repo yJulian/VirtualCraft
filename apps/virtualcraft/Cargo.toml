@@ -24,3 +24,6 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_OpenGL",
 ] }
+
+[build-dependencies]
+winresource.workspace = true

@@ -14,3 +14,6 @@ serde_json.workspace = true
 vc-backends.workspace = true
 vc-core.workspace = true
 vc-tpm.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

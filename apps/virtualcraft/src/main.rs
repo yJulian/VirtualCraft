@@ -41,7 +41,12 @@ fn main() -> eframe::Result {
             .with_min_inner_size([900.0, 560.0])
             // The app draws its own title bar (see chrome.rs).
             .with_decorations(false)
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            // Taskbar and Alt+Tab: the cube from the title bar (assets\make-images.ps1).
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/virtualcraft.png"))
+                    .expect("embedded icon"),
+            ),
         centered: true,
         ..Default::default()
     };

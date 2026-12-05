@@ -1,0 +1,4 @@
+# Static C runtime: the programs run without the VC++ redistributable, whose
+# installer needs administrator rights (the setup installs per user only).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

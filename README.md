@@ -13,6 +13,22 @@ cargo build --release
 # Result: target\release\virtualcraft.exe, virtualcraft-cli.exe, virtualcraft-vmm.exe
 ```
 
+The programs link the C runtime statically (`.cargo\config.toml`), so they run without the VC++ redistributable.
+
+### Setup
+
+```powershell
+winget install JRSoftware.InnoSetup     # once
+.\installer\build.ps1                    # -SkipBuild, -GuestAdditions (ships the Guest Additions ISO)
+# Result: target\installer\VirtualCraft-Setup-<version>.exe
+```
+
+The setup (`installer\virtualcraft.iss`) installs for the current user only, without administrator rights,
+into `%LOCALAPPDATA%\Programs\VirtualCraft`: Start menu entry, optional desktop icon, `.vcraft` association and
+`virtualcraft-cli` on the user's `PATH`, uninstall entry under *Apps*. Updates and uninstallation wait until
+VirtualCraft is closed and no VM of this installation runs (VMs are never killed). VM data in `%APPDATA%` and
+`%USERPROFILE%\VirtualCraft` stays untouched. Silent: `VirtualCraft-Setup-<version>.exe /VERYSILENT`.
+
 Requirement for the native backend: the Windows feature **“Windows Hypervisor Platform”** (`optionalfeatures.exe` or `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`). The DLL is only loaded at runtime; without the feature VirtualCraft still starts and shows the reason (`virtualcraft-cli host`).
 
 The firmware (EDK2/OVMF, BSD-licensed, and SeaBIOS/SeaVGABIOS, LGPLv3, see `firmware/`) is embedded in the
