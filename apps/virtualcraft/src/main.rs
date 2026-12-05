@@ -135,6 +135,8 @@ struct App {
     consoles: HashMap<PathBuf, ConsoleView>,
     jobs: Vec<Job>,
     toasts: Vec<Toast>,
+    /// Only the VM display, on the whole screen.
+    fullscreen: bool,
     confirm: Option<Confirm>,
     show_host: bool,
     filter: String,
@@ -165,6 +167,7 @@ impl App {
             consoles: HashMap::new(),
             jobs: Vec::new(),
             toasts: Vec::new(),
+            fullscreen: false,
             confirm: None,
             show_host: false,
             filter: String::new(),
@@ -968,14 +971,62 @@ impl App {
     }
 }
 
+impl App {
+    /// Switches full screen (only the VM display) on or off.
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        if on {
+            self.toast(format!("Full screen – press {} to exit", display::FULLSCREEN_HOTKEY), false);
+        }
+    }
+
+    /// Full screen: the display alone, on black.
+    fn fullscreen_ui(&mut self, ctx: &egui::Context) {
+        let vm = self.selected_bundle();
+        let active = vm.as_ref().is_some_and(|vm| self.poller.state(&vm.root).is_active());
+        let (Some(vm), true) = (vm, active) else {
+            // The VM stopped: back to the normal window.
+            self.set_fullscreen(ctx, false);
+            return;
+        };
+        let frame = egui::Frame::new().fill(Color32::BLACK);
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            if self.display.as_ref().is_some_and(|d| d.root != vm.root) {
+                self.display = None;
+            }
+            let d = self.display.get_or_insert_with(|| DisplayView::new(ctx, &vm));
+            d.fullscreen = true;
+            d.ui(ui);
+        });
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs();
         self.handle_dropped_files(ctx);
+        if self.fullscreen && ctx.input(display::fullscreen_hotkey) {
+            self.set_fullscreen(ctx, false);
+        }
+        if self.fullscreen {
+            self.fullscreen_ui(ctx);
+            self.toasts_ui(ctx);
+            return;
+        }
         self.title_bar(ctx);
         self.status_bar(ctx);
         self.vm_list(ctx);
         self.central(ctx);
+        if let Some(d) = self.display.as_mut() {
+            d.fullscreen = false;
+            if d.take_fullscreen_request() {
+                self.set_fullscreen(ctx, true);
+            }
+        }
         self.dialogs(ctx);
         self.toasts_ui(ctx);
         chrome::frame_and_resize(ctx);

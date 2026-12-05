@@ -99,6 +99,23 @@ enum Msg {
     GpuCapable(bool),
 }
 
+/// Leaves full screen (shown when entering it). Ctrl+Alt+Enter as in VMware;
+/// it is not passed to the guest.
+pub const FULLSCREEN_HOTKEY: &str = "Ctrl+Alt+Enter";
+
+/// Whether the input of this frame holds the full-screen hotkey.
+pub fn fullscreen_hotkey(i: &egui::InputState) -> bool {
+    i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::Enter)
+}
+
+/// What one frame draws.
+struct Picture {
+    gpu_frame: Option<GpuFrame>,
+    cursor: Option<CursorState>,
+    tex_id: Option<egui::TextureId>,
+    scale: f32,
+}
+
 /// How long the window size must stay unchanged before the guest is asked to follow.
 const RESIZE_DELAY: Duration = Duration::from_millis(300);
 
@@ -120,6 +137,9 @@ pub struct DisplayView {
     gpu: GpuView,
     gpu_reported: Option<bool>,
     cursor_texture: Option<egui::TextureHandle>,
+    /// Set by the app while the window is full screen (no toolbar).
+    pub fullscreen: bool,
+    fullscreen_request: bool,
 }
 
 impl DisplayView {
@@ -151,6 +171,8 @@ impl DisplayView {
             gpu: GpuView::new(),
             gpu_reported: None,
             cursor_texture: None,
+            fullscreen: false,
+            fullscreen_request: false,
         }
     }
 
@@ -248,24 +270,10 @@ impl DisplayView {
             }
         }
 
-        ui.horizontal(|ui| {
-            if ui.button("Send Ctrl+Alt+Del").clicked() {
-                self.send_ctrl_alt_del();
-            }
-            ui.checkbox(&mut self.scale_to_fit, "Fit to window");
-            ui.checkbox(&mut self.auto_resize, "Resize guest with window").on_hover_text(
-                "Asks the guest to use the window size as its resolution (Linux with open-vm-tools on the VMware SVGA adapter)",
-            );
-            if let Some((w, h)) = size {
-                ui.label(RichText::new(format!("{w}×{h}")).weak());
-            }
-            ui.separator();
-            if self.capture {
-                ui.label(RichText::new("⌨ Input is sent to the VM – press Ctrl+Alt to release").color(Color32::from_rgb(230, 160, 40)));
-            } else {
-                ui.label(RichText::new("Click the display to send keyboard and mouse to the VM").weak());
-            }
-        });
+        // Full screen shows nothing but the picture (fitted to the screen).
+        if !self.fullscreen {
+            self.toolbar(ui, size);
+        }
 
         // Picture size: the GPU frame's, else the CPU texture's.
         let picture = match (&gpu_frame, &self.texture, size) {
@@ -294,46 +302,23 @@ impl DisplayView {
             let ctx = ui.ctx().clone();
             self.follow_area(&ctx, avail, size);
         }
-        let scale = if self.scale_to_fit { (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1) } else { 1.0 };
+        let fit = self.scale_to_fit || self.fullscreen;
+        let scale = if fit { (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1) } else { 1.0 };
         let size = tex_size * scale;
-        let tex_id = self.texture.as_ref().map(|t| t.id());
-        let probe = self.gpu.capable().is_none();
-        let inner = egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-            ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-            match (&gpu_frame, tex_id) {
-                (Some(frame), _) => {
-                    ui.painter().add(self.gpu.paint(rect, frame.clone()));
-                    // The VM leaves the cursor to the view with GPU frames.
-                    if let (Some(c), Some(t)) = (&cursor, &self.cursor_texture) {
-                        if c.visible {
-                            let min = rect.min + Vec2::new(c.x as f32, c.y as f32) * scale;
-                            let r = Rect::from_min_size(min, t.size_vec2() * scale);
-                            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                            ui.painter().with_clip_rect(rect).image(t.id(), r, uv, Color32::WHITE);
-                        }
-                    }
-                }
-                (None, Some(id)) => {
-                    ui.painter().image(id, rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                    if probe {
-                        ui.painter().add(self.gpu.probe(rect));
-                        ui.ctx().request_repaint();
-                    }
-                }
-                _ => {}
-            }
-            if self.capture {
-                ui.painter().rect_stroke(
-                    rect,
-                    0.0,
-                    egui::Stroke::new(2.0_f32, Color32::from_rgb(230, 160, 40)),
-                    egui::StrokeKind::Outside,
-                );
-            }
+        let picture = Picture { gpu_frame, cursor, tex_id: self.texture.as_ref().map(|t| t.id()), scale };
+        let (rect, response) = if self.fullscreen {
+            let rect = Rect::from_center_size(ui.max_rect().center(), size);
+            let response = ui.allocate_rect(rect, Sense::click_and_drag());
+            self.paint(ui, rect, &picture);
             (rect, response)
-        });
-        let (rect, response) = inner.inner;
+        } else {
+            let inner = egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                self.paint(ui, rect, &picture);
+                (rect, response)
+            });
+            inner.inner
+        };
 
         if response.clicked() && !self.capture {
             self.capture = true;
@@ -350,6 +335,66 @@ impl DisplayView {
         self.forward_input(ui, rect);
         if error.is_some() {
             self.release_capture();
+        }
+    }
+
+    /// Whether the user asked for full screen (cleared by reading it).
+    pub fn take_fullscreen_request(&mut self) -> bool {
+        std::mem::take(&mut self.fullscreen_request)
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, size: Option<(u32, u32)>) {
+        ui.horizontal(|ui| {
+            if ui.button("Full screen").on_hover_text(&format!("Show only the VM, on the whole screen ({FULLSCREEN_HOTKEY} to leave)")).clicked() {
+                self.fullscreen_request = true;
+            }
+            if ui.button("Send Ctrl+Alt+Del").clicked() {
+                self.send_ctrl_alt_del();
+            }
+            ui.checkbox(&mut self.scale_to_fit, "Fit to window");
+            ui.checkbox(&mut self.auto_resize, "Resize guest with window").on_hover_text(
+                "Asks the guest to use the window size as its resolution (Linux with open-vm-tools on the VMware SVGA adapter)",
+            );
+            if let Some((w, h)) = size {
+                ui.label(RichText::new(format!("{w}×{h}")).weak());
+            }
+            ui.separator();
+            if self.capture {
+                ui.label(RichText::new("⌨ Input is sent to the VM – press Ctrl+Alt to release").color(Color32::from_rgb(230, 160, 40)));
+            } else {
+                ui.label(RichText::new("Click the display to send keyboard and mouse to the VM").weak());
+            }
+        });
+    }
+
+    /// Draws the picture (GPU texture or CPU texture) and the cursor into `rect`.
+    fn paint(&self, ui: &egui::Ui, rect: Rect, p: &Picture) {
+        ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        match (&p.gpu_frame, p.tex_id) {
+            (Some(frame), _) => {
+                ui.painter().add(self.gpu.paint(rect, frame.clone()));
+                // The VM leaves the cursor to the view with GPU frames.
+                if let (Some(c), Some(t)) = (&p.cursor, &self.cursor_texture) {
+                    if c.visible {
+                        let min = rect.min + Vec2::new(c.x as f32, c.y as f32) * p.scale;
+                        let r = Rect::from_min_size(min, t.size_vec2() * p.scale);
+                        ui.painter().with_clip_rect(rect).image(t.id(), r, uv, Color32::WHITE);
+                    }
+                }
+            }
+            (None, Some(id)) => {
+                ui.painter().image(id, rect, uv, Color32::WHITE);
+                if self.gpu.capable().is_none() {
+                    ui.painter().add(self.gpu.probe(rect));
+                    ui.ctx().request_repaint();
+                }
+            }
+            _ => {}
+        }
+        // In full screen the capture frame would only cover the picture's edge.
+        if self.capture && !self.fullscreen {
+            ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(230, 160, 40)), egui::StrokeKind::Outside);
         }
     }
 
@@ -376,7 +421,11 @@ impl DisplayView {
         };
         for e in events {
             match e {
-                Event::Key { key, physical_key, pressed, .. } => {
+                Event::Key { key, physical_key, pressed, modifiers, .. } => {
+                    // The full-screen hotkey belongs to the app.
+                    if key == egui::Key::Enter && modifiers.ctrl && modifiers.alt {
+                        continue;
+                    }
                     if let Some(q) = keymap::qcode(physical_key.unwrap_or(key)) {
                         out.push(Self::key(q, pressed));
                     }
