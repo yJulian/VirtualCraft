@@ -133,7 +133,11 @@ Windows guest, stage 2:
   - Test: `crates/vc-svga3d/tests/d3d11_pipeline.rs` drives a guest-style command stream (fxc-built SM4 tokens
     plus signatures) through MOBs, views, shaders, a constant buffer, clear, draw, screen target and readback and
     checks the pixels in guest memory; the DXBC checksum is checked against fxc's.
-  - Open: GL/3D apps beyond the desktop (glxgears, Firefox WebRender), performance, VMware opcodes in shaders, stream output, real query
+  - Apps (Fedora 45, Iris Xe): `glxinfo` reports `SVGA3D`, OpenGL 3.3 core/compat, GLES 3.0; `glxgears` runs at
+    ~100 FPS; Firefox 158 renders, WebGL works (get.webgl.org), but Firefox uses software WebRender
+    (`FEATURE_FAILURE_SOFTWARE_GL`) because Mesa's svga driver reports "Accelerated: no" (guest side; to be
+    checked against Mesa, or forced with `gfx.webrender.all`).
+  - Open: performance (readback per frame), VMware opcodes in shaders, stream output, real query
     results, `PRESENTBLT` scaling, snapshots of host-only surface contents (read back before saving), present
     through a shared texture instead of a readback, renderer in a separate process, fuzzing.
 - [ ] Windows WDDM + UMD
