@@ -227,6 +227,71 @@ fn texture_sampling() {
     assert_eq!(px(56, 8), [255, 255, 255, 255], "top right: white");
 }
 
+/// Positions from a constant buffer indexed by the vertex id, without vertex
+/// buffers, and with the constant buffer declared immediately indexed although
+/// it is indexed by a register (as Mesa declares them; GTK's quads do this).
+#[test]
+fn constant_buffer_indexed_by_vertex_id() {
+    let renderer = match vc_svga3d::create_renderer() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+    };
+    let mut g = Guest { dev: Svga3d::new(Some(renderer)), mem: VecMem::new(1 << 20) };
+    let (rt, cb) = (10, 12);
+    g.mob(1, 16, 64 * 64 * 4);
+    g.mob(3, 33, 4096);
+    g.mob(4, 34, 2 * 4096);
+    let corners: [f32; 12] = [-1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0];
+    g.mem.write(33 * PAGE, &corners.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>());
+    g.surface(rt, sf::BIND_RENDER_TARGET, 141, (64, 64), 1);
+    g.surface(cb, sf::BIND_CONSTANT_BUFFER, 37, (48, 1), 3);
+
+    let mut vs = shdr(&compile(
+        "cbuffer c : register(b0) { float4 corners[3]; }; float4 main(uint id : SV_VertexID) : SV_Position { return corners[id]; }",
+        s!("vs_4_0"),
+    ));
+    // Declare the constant buffer immediately indexed and the vertex id as
+    // dcl_input_siv (fxc: dcl_input_sgv), as Mesa does.
+    let (mut cb_found, mut sgv_found) = (false, false);
+    for w in vs.chunks_exact_mut(4) {
+        let t = u32::from_le_bytes(w.try_into().unwrap());
+        if t & 0x7FF == 89 && (t >> 24) & 0x7F == 4 {
+            w.copy_from_slice(&(t & !(1 << 11)).to_le_bytes());
+            cb_found = true;
+        }
+        if t & 0x7FF == 96 && (t >> 24) & 0x7F == 4 {
+            w.copy_from_slice(&((t & !0x7FF) | 97).to_le_bytes());
+            sgv_found = true;
+        }
+    }
+    assert!(cb_found && sgv_found, "no dcl_constantbuffer / dcl_input_sgv");
+    let ps = shdr(&compile("float4 main() : SV_Target { return float4(0, 1, 0, 1); }", s!("ps_4_0")));
+    g.mem.write(34 * PAGE, &vs);
+    g.mem.write(35 * PAGE, &ps);
+
+    g.run(cmd::DX_DEFINE_CONTEXT, &[CID]);
+    g.run(cmd::DX_DEFINE_SHADER, &[0, shader_type::VS, vs.len() as u32]);
+    g.run(cmd::DX_BIND_SHADER, &[CID, 0, 4, 0]);
+    g.run(cmd::DX_DEFINE_SHADER, &[1, shader_type::PS, ps.len() as u32]);
+    g.run(cmd::DX_BIND_SHADER, &[CID, 1, 4, 4096]);
+    g.run(cmd::DX_DEFINE_RENDERTARGET_VIEW, &[0, rt, 141, 3, 0, 0, 1]);
+    g.run(cmd::DX_SET_SHADER, &[0, shader_type::VS]);
+    g.run(cmd::DX_SET_SHADER, &[1, shader_type::PS]);
+    g.run(cmd::DX_SET_SINGLE_CONSTANT_BUFFER, &[0, shader_type::VS, cb, 0, 48]);
+    g.run(cmd::DX_SET_TOPOLOGY, &[1]);
+    g.run(cmd::DX_SET_RENDERTARGETS, &[INVALID_ID, 0]);
+    let vp = [0.0f32, 0.0, 64.0, 64.0, 0.0, 1.0];
+    g.run(cmd::DX_SET_VIEWPORTS, &[0, vp[0].to_bits(), vp[1].to_bits(), vp[2].to_bits(), vp[3].to_bits(), vp[4].to_bits(), vp[5].to_bits()]);
+    g.run(cmd::DX_DRAW, &[3, 0]);
+    g.run(cmd::READBACK_GB_SURFACE, &[rt]);
+    let mut b = [0u8; 4];
+    g.mem.read(16 * PAGE + (60 * 64 + 2) * 4, &mut b);
+    assert_eq!(b, [0, 255, 0, 255], "triangle from constant buffer corners");
+}
+
 #[test]
 fn triangle_reaches_guest_memory() {
     let renderer = match vc_svga3d::create_renderer() {

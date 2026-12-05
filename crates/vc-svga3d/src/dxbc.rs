@@ -94,7 +94,7 @@ pub fn from_vgpu10(ty: u32, code: &[u8]) -> Result<Vec<u8>, &'static str> {
     let chunks: [(&[u8; 4], Vec<u8>); 3] = [
         (b"ISGN", signature_chunk(&inputs, false, ps)),
         (b"OSGN", signature_chunk(&outputs, true, ps)),
-        (if major == 5 { b"SHEX" } else { b"SHDR" }, tokens.to_vec()),
+        (if major == 5 { b"SHEX" } else { b"SHDR" }, patch_tokens(tokens).ok_or("shader instructions")?),
     ];
     Ok(container(&chunks))
 }
@@ -134,6 +134,30 @@ mod op {
     pub const OPERAND_INPUT: u32 = 1;
     pub const OPERAND_OUTPUT: u32 = 2;
     pub const OPERAND_OUTPUT_DEPTH: u32 = 12;
+}
+
+/// The token stream with the declarations D3D drivers expect: generated
+/// system values (vertex, instance and primitive id, front face, sample
+/// index) declared as `dcl_input_sgv`/`dcl_input_ps_sgv`. Mesa declares
+/// them with the `_siv` forms; D3D accepts the shader, but the driver then
+/// supplies zeros (GTK's quads, positioned by vertex id, vanish).
+fn patch_tokens(tokens: &[u8]) -> Option<Vec<u8>> {
+    let mut words: Vec<u32> = tokens.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut i = 2;
+    while i < words.len() {
+        let t = words[i];
+        let opcode = t & 0x7FF;
+        let len = if opcode == op::CUSTOMDATA { *words.get(i + 1)? as usize } else { ((t >> 24) & 0x7F) as usize };
+        if len == 0 || i + len > words.len() {
+            return None;
+        }
+        let generated = (6..=10).contains(&words[i + len - 1]);
+        if generated && (opcode == op::DCL_INPUT_SIV || opcode == op::DCL_INPUT_PS_SIV) {
+            words[i] = (t & !0x7FF) | (opcode - 1);
+        }
+        i += len;
+    }
+    Some(words.iter().flat_map(|w| w.to_le_bytes()).collect())
 }
 
 /// Input and output signatures from the `dcl_input*`/`dcl_output*`

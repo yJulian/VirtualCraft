@@ -441,14 +441,14 @@ impl Svga3d {
         let code = self.mob(mobid)?.read_vec(mem, offset as u64, size as usize)?;
         let container = dxbc::from_vgpu10(ty, &code).map_err(CmdError::Invalid)?;
         let r = self.renderer.as_mut().ok_or(CmdError::Invalid("DX context without 3D support"))?;
-        if let Err(e) = r.define(cid, shid, DxObject::Shader { stage: ty, dxbc: &container }) {
-            // VC_SVGA3D_DUMP=<dir>: keep shaders the host rejects, for analysis.
-            if let Some(dir) = std::env::var_os("VC_SVGA3D_DUMP") {
-                let path = std::path::Path::new(&dir).join(format!("shader-{cid}-{shid}.dxbc"));
-                let _ = std::fs::write(&path, &container);
-            }
-            return Err(CmdError::Host(e));
+        let result = r.define(cid, shid, DxObject::Shader { stage: ty, dxbc: &container });
+        // VC_SVGA3D_DUMP=<dir>: keep every shader (rejected ones marked), for analysis.
+        if let Some(dir) = std::env::var_os("VC_SVGA3D_DUMP") {
+            let mark = if result.is_err() { "-rejected" } else { "" };
+            let path = std::path::Path::new(&dir).join(format!("shader-{cid}-{shid}-{mobid:x}-{offset:x}{mark}.dxbc"));
+            let _ = std::fs::write(&path, &container);
         }
+        result.map_err(CmdError::Host)?;
         self.context_mut(cid)?.shaders.get_mut(&shid).expect("checked above").dxbc = Some(container);
         Ok(())
     }
@@ -871,7 +871,50 @@ impl Svga3d {
         for sid in written.map(|v| v.sid).collect::<Vec<_>>() {
             self.host_written(sid);
         }
+        self.capture(cid, ctx, call);
         Ok(())
+    }
+
+    /// `VC_SVGA3D_CAPTURE=<dir>,<context>`: after each draw of that context,
+    /// writes its first render target (mip 0 of slice 0) as a BMP file.
+    fn capture(&mut self, cid: u32, ctx: &DxContext, call: DrawCall) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let Some(spec) = std::env::var("VC_SVGA3D_CAPTURE").ok() else { return };
+        let Some((dir, want)) = spec.rsplit_once(',') else { return };
+        if want.parse::<u32>().ok() != Some(cid) {
+            return;
+        }
+        let Some(v) = ctx.state.render_targets.iter().find_map(|v| ctx.rt_views.get(v)) else { return };
+        let Some(s) = self.surfaces.get(&v.sid) else { return };
+        let Some(bpp) = crate::format::display_bytes(s.format) else { return };
+        let (w, h) = (s.width, s.height);
+        let bx = Box3 { x: 0, y: 0, z: 0, w, h, d: 1 };
+        let mut raw = vec![0u8; (w * h) as usize * bpp];
+        let r = self.renderer.as_mut().expect("contexts imply a renderer");
+        if r.readback(v.sid, s, 0, &bx, &mut raw).is_err() {
+            return;
+        }
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        crate::format::texels_to_rgba(s.format, &raw, &mut rgba);
+        // 32-bit top-down BMP
+        let mut bmp = Vec::with_capacity(54 + rgba.len());
+        let size = 54 + rgba.len() as u32;
+        bmp.extend_from_slice(b"BM");
+        for v in [size, 0, 54, 40, w, (h as i32).wrapping_neg() as u32] {
+            bmp.extend_from_slice(&v.to_le_bytes());
+        }
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        for v in [0u32, rgba.len() as u32, 2835, 2835, 0, 0] {
+            bmp.extend_from_slice(&v.to_le_bytes());
+        }
+        for px in rgba.chunks_exact(4) {
+            bmp.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("draw-{n:05}-ctx{cid}-sid{:x}-{call:?}.bmp", v.sid).replace([' ', '{', '}', ':', ','], "");
+        let _ = std::fs::write(std::path::Path::new(dir).join(name), bmp);
     }
 
     /// `TRANSFER_FROM_BUFFER`: texels from a buffer surface (with the given

@@ -118,6 +118,8 @@ pub struct D3d11Renderer {
     family_caps: HashMap<u32, u32>,
     /// Index buffer for triangle fans drawn as lists, with its size.
     fan_buffer: Option<(ID3D11Buffer, u32)>,
+    /// How often each debug layer message was seen.
+    debug_seen: HashMap<i32, u32>,
 }
 
 // SAFETY: the device is free-threaded; the immediate context is only used
@@ -129,7 +131,18 @@ impl D3d11Renderer {
     pub fn new() -> Result<Self, String> {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
         let mut last = String::new();
-        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        // VC_SVGA3D_DEBUG=1: D3D11 debug layer, its messages go to stderr.
+        let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if std::env::var_os("VC_SVGA3D_DEBUG").is_some() {
+            flags |= D3D11_CREATE_DEVICE_DEBUG;
+        }
+        // VC_SVGA3D_WARP=1: render in software (to tell driver bugs from ours).
+        let drivers = if std::env::var_os("VC_SVGA3D_WARP").is_some() {
+            vec![D3D_DRIVER_TYPE_WARP]
+        } else {
+            vec![D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
+        };
+        for driver in drivers {
             // Runtimes without D3D 11.1 reject the list that names it.
             for levels in [&levels[..], &levels[1..]] {
                 let (mut device, mut ctx, mut level) = (None, None, D3D_FEATURE_LEVEL::default());
@@ -139,7 +152,7 @@ impl D3d11Renderer {
                         None,
                         driver,
                         HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        flags,
                         Some(levels),
                         D3D11_SDK_VERSION,
                         Some(&mut device),
@@ -175,6 +188,32 @@ impl D3d11Renderer {
             staging: HashMap::new(),
             family_caps: HashMap::new(),
             fan_buffer: None,
+            debug_seen: HashMap::new(),
+        }
+    }
+
+    /// Prints (and clears) the debug layer's messages, if it is on; each
+    /// distinct message only a few times.
+    fn print_debug_messages(&mut self) {
+        let Ok(queue) = self.device.cast::<ID3D11InfoQueue>() else { return };
+        // SAFETY: two-call pattern; the buffer is 8-byte aligned and large enough.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut len = 0usize;
+                let _ = queue.GetMessage(i, None, &mut len);
+                let mut buf = vec![0u64; len.div_ceil(8)];
+                let msg = buf.as_mut_ptr() as *mut D3D11_MESSAGE;
+                if queue.GetMessage(i, Some(msg), &mut len).is_ok() {
+                    let m = &*msg;
+                    let text = String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength));
+                    let seen = self.debug_seen.entry(m.ID.0).or_insert(0);
+                    *seen += 1;
+                    if *seen <= 3 {
+                        eprintln!("d3d11: {}", text.trim_end_matches('\0'));
+                    }
+                }
+            }
+            queue.ClearStoredMessages();
         }
     }
 
@@ -869,7 +908,8 @@ impl Renderer for D3d11Renderer {
             };
             (res, format, bind)
         };
-        let depth_format = format::is_depth(format::to_dxgi(s.format).unwrap_or(0));
+        // Typeless depth surfaces (R24G8 and friends) count by their bind flag.
+        let depth_format = format::is_depth(format::to_dxgi(s.format).unwrap_or(0)) || bind & D3D11_BIND_DEPTH_STENCIL.0 as u32 != 0;
         self.surfaces.insert(
             sid,
             HostSurface {
@@ -1184,5 +1224,6 @@ impl Renderer for D3d11Renderer {
     fn flush(&mut self) {
         // SAFETY: plain call.
         unsafe { self.ctx.Flush() };
+        self.print_debug_messages();
     }
 }

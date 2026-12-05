@@ -113,7 +113,14 @@ Windows guest, stage 2:
   also after reboots. Test-signed (test mode); release needs attestation signing.
 - [x] Firmware display for the SVGA adapter under OVMF: QEMU-style `ramfb` through `fw_cfg` (OVMF has no
   driver for 15AD:0405), shown until the guest enables SVGA mode.
-- [ ] SVGA3D DX host – first part done, not yet tried with a guest:
+- [ ] SVGA3D DX host – first part done. Fedora 45 live (Mesa `svga`, `vmwgfx` SM4) runs GNOME Shell and GTK4
+  apps rendered through Direct3D 11 (Intel Iris Xe; same picture as with 2D). Fixes the real guest needed:
+  surface-only DX commands outside DX contexts (vmwgfx dirty tracking), shader signatures derived from the
+  declarations (Mesa sends none), the DXBC checksum for data ending late in its last MD5 block, triangle fans
+  as indexed lists, typeless depth surfaces, and generated system values (vertex id, ...) declared `_sgv`
+  instead of Mesa's `_siv` (drivers supply zeros otherwise). Diagnostics: `VC_SVGA3D_TRACE=<file>` (command
+  trace), `VC_SVGA3D_DUMP=<dir>` (shaders), `VC_SVGA3D_CAPTURE=<dir>,<ctx>` (render target after each draw),
+  `VC_SVGA3D_DEBUG=1` (D3D11 debug layer), `VC_SVGA3D_WARP=1` (software rasterizer), `examples/dxbc_dump`.
   - Crate `vc-svga3d` (hypervisor independent): MOBs, surfaces and screen targets (moved from `svga_gb.rs`),
     DX contexts with views, states, element layouts, shaders, queries and the bound pipeline state, every
     command body read through bounds-checked accessors. Renderer trait with a Direct3D 11 backend (hardware,
@@ -126,7 +133,7 @@ Windows guest, stage 2:
   - Test: `crates/vc-svga3d/tests/d3d11_pipeline.rs` drives a guest-style command stream (fxc-built SM4 tokens
     plus signatures) through MOBs, views, shaders, a constant buffer, clear, draw, screen target and readback and
     checks the pixels in guest memory; the DXBC checksum is checked against fxc's.
-  - Open: try with a Linux guest (Fedora/Mesa `svga`), VMware opcodes in shaders, stream output, real query
+  - Open: GL/3D apps beyond the desktop (glxgears, Firefox WebRender), performance, VMware opcodes in shaders, stream output, real query
     results, `PRESENTBLT` scaling, snapshots of host-only surface contents (read back before saving), present
     through a shared texture instead of a readback, renderer in a separate process, fuzzing.
 - [ ] Windows WDDM + UMD
