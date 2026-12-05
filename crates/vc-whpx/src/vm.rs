@@ -861,13 +861,43 @@ impl Vm {
         }
     }
 
+    /// Whether the display can publish frames as a shared GPU texture.
+    pub fn gpu_presentable(&self) -> bool {
+        matches!(&self.display, Display::Svga(svga) if svga.lock().unwrap().gpu_presentable())
+    }
+
+    /// Updates the shared GPU texture (see `VmwareSvga::present_gpu`); the
+    /// cursor is then left to the viewer.
+    pub fn present_gpu(&self, screen: &mut Screen) -> Option<crate::svga::GpuPresent> {
+        match &self.display {
+            Display::Svga(svga) => {
+                let mut s = svga.lock().unwrap();
+                s.set_cursor_in_picture(false);
+                s.present_gpu(screen)
+            }
+            _ => None,
+        }
+    }
+
+    /// The hardware cursor while the viewer draws it.
+    pub fn cursor_state(&self) -> Option<vc_core::CursorState> {
+        match &self.display {
+            Display::Svga(svga) => Some(svga.lock().unwrap().cursor_state()),
+            _ => None,
+        }
+    }
+
     /// Brings `screen` up to date with the guest picture; returns the
     /// rectangle that changed.
     pub fn update_screen(&self, screen: &mut Screen) -> Option<Rect> {
         match &self.display {
             Display::None => None,
             Display::Vga(vga) => vga.lock().unwrap().update_screen(screen),
-            Display::Svga(svga) => svga.lock().unwrap().update_screen(screen),
+            Display::Svga(svga) => {
+                let mut s = svga.lock().unwrap();
+                s.set_cursor_in_picture(true);
+                s.update_screen(screen)
+            }
             Display::Linear(_) => {
                 let (w, h, rgba) = self.framebuffer_rgba()?;
                 screen.replace(w, h, &rgba)

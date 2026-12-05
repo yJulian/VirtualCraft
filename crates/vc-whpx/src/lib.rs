@@ -80,7 +80,7 @@ pub mod screen;
 #[cfg(windows)]
 mod guest_rpc;
 #[cfg(windows)]
-mod svga;
+pub mod svga;
 #[cfg(windows)]
 mod vga;
 #[cfg(windows)]

@@ -97,6 +97,53 @@ fn guest_shader(tokens: &[u8], inputs: &[(u32, u32, u32)], outputs: &[(u32, u32,
     v
 }
 
+/// Opens a shared display texture by name on a new device and reads it (BGRA).
+fn read_shared(name: &str, w: u32, h: u32) -> Vec<u8> {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, DXGI_SHARED_RESOURCE_READ};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    let (mut device, mut ctx) = (None, None);
+    // SAFETY: plain D3D11 calls with out-pointers to locals.
+    unsafe {
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))
+            .unwrap();
+        let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (device.unwrap(), ctx.unwrap());
+        let device1: ID3D11Device1 = device.cast().unwrap();
+        let tex: ID3D11Texture2D = device1.OpenSharedResourceByName(&HSTRING::from(name), DXGI_SHARED_RESOURCE_READ.0).expect("open shared texture");
+        let mutex: IDXGIKeyedMutex = tex.cast().unwrap();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging = None;
+        device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+        let staging = staging.unwrap();
+        mutex.AcquireSync(0, 1000).unwrap();
+        ctx.CopyResource(&staging, &tex);
+        mutex.ReleaseSync(0).unwrap();
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w as usize * 4);
+            out[y * w as usize * 4..][..w as usize * 4].copy_from_slice(src);
+        }
+        ctx.Unmap(&staging, 0);
+        out
+    }
+}
+
 fn words(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -377,6 +424,16 @@ fn triangle_reaches_guest_memory() {
     let px = |buf: &[u8], x: usize, y: usize| buf[(y * 64 + x) * 4..][..4].to_vec();
     assert_eq!(px(&rgba, 2, 60), [0, 255, 0, 255], "triangle (lower left) is green");
     assert_eq!(px(&rgba, 60, 2), [0, 0, 255, 255], "background (upper right) is the clear color");
+
+    // The shared display texture, opened on another device as a viewer process would.
+    let shared = g.dev.present(&key, &g.mem, (0, 0, 64, 64)).expect("present");
+    let bgra = read_shared(&shared.name, 64, 64);
+    assert_eq!(bgra[(60 * 64 + 2) * 4..][..3], [0, 255, 0], "shared texture: green triangle");
+    assert_eq!(bgra[(2 * 64 + 60) * 4..][..3], [255, 0, 0], "shared texture: blue background");
+    // CPU pixels go the same way; the texture stays the same while the size does.
+    let again = g.dev.present_pixels(64, 64, (0, 0, 1, 1), &[10, 20, 30, 255]).unwrap();
+    assert_eq!(again, shared);
+    assert_eq!(read_shared(&shared.name, 64, 64)[..4], [30, 20, 10, 255]);
 
     // Readback into the MOB: BGRA in guest memory.
     g.run(cmd::READBACK_GB_SURFACE, &[rt]);

@@ -100,4 +100,26 @@ pub trait Renderer: Send {
 
     /// Submits queued work (end of a command buffer).
     fn flush(&mut self) {}
+
+    /// Copies rectangle `rect` (x, y, w, h) of surface `sid` (subresource 0,
+    /// a BGRA/BGRX format) into the shared display texture, which is
+    /// (re)created at `width`×`height`.
+    fn present_surface(&mut self, _sid: u32, _width: u32, _height: u32, _rect: (u32, u32, u32, u32)) -> HostResult<SharedTexture> {
+        Err("no shared display texture".into())
+    }
+
+    /// Writes `rgba` (the rectangle `rect` as RGBA rows) into the shared
+    /// display texture, which is (re)created at `width`×`height`.
+    fn present_pixels(&mut self, _width: u32, _height: u32, _rect: (u32, u32, u32, u32), _rgba: &[u8]) -> HostResult<SharedTexture> {
+        Err("no shared display texture".into())
+    }
+}
+
+/// The shared display texture: other processes open it by name (Direct3D
+/// 11, B8G8R8A8_UNORM, keyed mutex with key 0 around every access).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedTexture {
+    pub name: String,
+    /// Changes whenever the texture is replaced.
+    pub generation: u32,
 }

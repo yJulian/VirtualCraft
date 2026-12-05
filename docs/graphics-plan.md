@@ -97,8 +97,15 @@ Windows guest, stage 2:
 ## Status
 
 - [x] Phase 0 – shared-memory display (`vc-core/src/framebuffer.rs`, `vc-whpx/src/screen.rs`, `vc-display`
-  command, WHPX dirty tracking for the stdvga VRAM, partial texture uploads in the GUI). Still open: shared
-  D3D11 texture (needed with 3D) and the resize back channel (needed with the SVGA device).
+  command, WHPX dirty tracking for the stdvga VRAM, partial texture uploads in the GUI). Resize back channel:
+  see the SVGA items below.
+- [x] Shared D3D11 display texture (with 3D): the renderer keeps a named shared texture (NT handle, keyed mutex)
+  and copies only the changed rectangle of the screen target into it on the GPU (2D/firmware pictures are
+  uploaded into the same texture). The framebuffer section (format v2) carries its name and generation instead
+  of pixels, plus the hardware cursor, which the GUI then draws as an overlay. The GUI (egui/glow) opens the
+  texture on its own D3D11 device, copies it into a local texture under the keyed mutex (drivers refuse
+  keyed-mutex textures for GL interop) and draws that through `WGL_NV_DX_interop2` in a paint callback. A GUI
+  that cannot (no interop, other GPU) reports so and gets pixels as before. Tested with Fedora 45 in the GUI.
 - [x] SVGA II 2D device (`vc-whpx/src/svga.rs`; `--video vmware`): VGA/VBE core for firmware, FIFO, fences, IRQ,
   hardware cursor composited on the host, guest-backed objects (`svga_gb.rs`: MOBs, surfaces, screen targets –
   without them current `vmwgfx` never shows the cursor plane), snapshots. Tested with Fedora 44 (UEFI and BIOS).

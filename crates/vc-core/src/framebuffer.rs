@@ -6,18 +6,58 @@
 //! carries the rectangle that changed since the previous frame; a named
 //! auto-reset event wakes the reader. The reader bumps a ping counter so the
 //! writer can stop rendering while nobody watches.
+//!
+//! GPU frames: when the reader reports that it can show a shared GPU texture
+//! (`set_gpu_capable`), the writer may publish frames as the name of a
+//! shared Direct3D 11 texture instead of pixels. The hardware cursor is then
+//! not part of the picture; it is published separately (image after the
+//! header, position in the header) for the reader to draw on top.
 
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"VCFB");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER_SIZE: usize = 4096;
+/// Largest cursor image (256×256 RGBA, premultiplied).
+pub const MAX_CURSOR: u32 = 256;
+const CURSOR_BYTES: usize = (MAX_CURSOR * MAX_CURSOR * 4) as usize;
+const FRAME_OFFSET: usize = HEADER_SIZE + CURSOR_BYTES;
+const GPU_NAME_LEN: usize = 64;
 
 /// Largest picture a section is created for (4096×2400).
 pub const MAX_FRAME_BYTES: usize = 4096 * 2400 * 4;
+
+/// A frame that lives in a shared GPU texture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuFrame {
+    /// Name of the shared Direct3D 11 texture (B8G8R8A8, keyed mutex with key 0).
+    pub name: String,
+    /// Changes whenever the texture is replaced (size change).
+    pub generation: u32,
+}
+
+/// The hardware cursor while frames are GPU textures.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CursorState {
+    pub visible: bool,
+    /// Top-left corner of the image in picture coordinates.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Changes whenever the image changes.
+    pub serial: u32,
+    /// Premultiplied RGBA, `width × height` (empty if unchanged since the last read).
+    pub rgba: Vec<u8>,
+}
+
+/// Reader capability values of `gpu_ok`.
+const GPU_UNKNOWN: u32 = 0;
+const GPU_YES: u32 = 1;
+const GPU_NO: u32 = 2;
 
 /// A rectangle in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,8 +108,10 @@ pub struct FrameUpdate {
     pub height: u32,
     /// The region `rgba` covers (the whole picture after a resize).
     pub rect: Rect,
-    /// `rect.w × rect.h` RGBA pixels.
+    /// `rect.w × rect.h` RGBA pixels (empty for GPU frames).
     pub rgba: Vec<u8>,
+    /// Set when the picture is in a shared GPU texture instead of `rgba`.
+    pub gpu: Option<GpuFrame>,
 }
 
 #[repr(C)]
@@ -82,6 +124,20 @@ struct Header {
     dirty: [u32; 4],
     capacity: u64,
     reader_ping: AtomicU64,
+    /// Whether the reader can show GPU frames (`GPU_*`).
+    gpu_ok: AtomicU32,
+    /// The current frame is a GPU texture (under `seq`).
+    gpu_active: u32,
+    gpu_generation: u32,
+    gpu_name: [u16; GPU_NAME_LEN],
+    /// Sequence lock of the cursor fields and image.
+    cursor_seq: AtomicU64,
+    cursor_visible: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+    cursor_w: u32,
+    cursor_h: u32,
+    cursor_serial: u32,
 }
 
 /// Copies `rect` out of a `width`-wide RGBA picture.
@@ -108,7 +164,7 @@ impl FramebufferWriter {
     /// Creates a new section with a unique name.
     pub fn create() -> Result<Self> {
         let name = format!("Local\\VirtualCraft-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
-        let section = imp::Section::create(&name, HEADER_SIZE + MAX_FRAME_BYTES)?;
+        let section = imp::Section::create(&name, FRAME_OFFSET + MAX_FRAME_BYTES)?;
         let w = FramebufferWriter { section, name };
         // SAFETY: the header lies at the start of the fresh, zeroed view.
         unsafe {
@@ -151,12 +207,13 @@ impl FramebufferWriter {
         // SAFETY: the section is HEADER_SIZE + MAX_FRAME_BYTES long and
         // `rect` lies inside the `width`×`height` picture.
         unsafe {
-            let resized = (*p).width != width || (*p).height != height;
+            let resized = (*p).width != width || (*p).height != height || (*p).gpu_active != 0;
             let rect = if resized { Rect::full(width, height) } else { dirty.clamp(width, height) };
             (*p).width = width;
             (*p).height = height;
+            (*p).gpu_active = 0;
             (*p).dirty = [rect.x, rect.y, rect.w, rect.h];
-            let pixels = base.add(HEADER_SIZE);
+            let pixels = base.add(FRAME_OFFSET);
             let row = rect.w as usize * 4;
             for y in rect.y..rect.y + rect.h {
                 let off = (y as usize * width as usize + rect.x as usize) * 4;
@@ -166,18 +223,77 @@ impl FramebufferWriter {
         h.seq.store(seq + 2, Ordering::Release);
         self.section.signal();
     }
+
+    /// Whether the reader can show GPU frames (it said so and is still watching).
+    pub fn reader_gpu_capable(&self) -> bool {
+        self.header().gpu_ok.load(Ordering::Relaxed) == GPU_YES
+    }
+
+    /// Publishes a frame that is in the shared texture `name`
+    /// (`width`×`height`), of which `dirty` changed.
+    pub fn publish_gpu(&self, frame: &GpuFrame, width: u32, height: u32, dirty: Rect) {
+        let h = self.header();
+        let p = self.section.ptr() as *mut Header;
+        let seq = h.seq.load(Ordering::Relaxed);
+        h.seq.store(seq + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        // SAFETY: plain header fields inside the view.
+        unsafe {
+            let changed = (*p).gpu_active == 0 || (*p).gpu_generation != frame.generation || ((*p).width, (*p).height) != (width, height);
+            let rect = if changed { Rect::full(width, height) } else { dirty.clamp(width, height) };
+            (*p).width = width;
+            (*p).height = height;
+            (*p).dirty = [rect.x, rect.y, rect.w, rect.h];
+            (*p).gpu_active = 1;
+            (*p).gpu_generation = frame.generation;
+            let mut name = [0u16; GPU_NAME_LEN];
+            for (d, c) in name.iter_mut().zip(frame.name.encode_utf16().take(GPU_NAME_LEN - 1)) {
+                *d = c;
+            }
+            (*p).gpu_name = name;
+        }
+        h.seq.store(seq + 2, Ordering::Release);
+        self.section.signal();
+    }
+
+    /// Publishes the cursor for GPU frames; `rgba` (premultiplied) only when
+    /// the image changed, with a new `serial`.
+    pub fn publish_cursor(&self, c: &CursorState) {
+        let h = self.header();
+        let p = self.section.ptr() as *mut Header;
+        let seq = h.cursor_seq.load(Ordering::Relaxed);
+        h.cursor_seq.store(seq + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        // SAFETY: header fields and the cursor area inside the view.
+        unsafe {
+            let fits = c.width <= MAX_CURSOR && c.height <= MAX_CURSOR && c.rgba.len() == (c.width * c.height * 4) as usize;
+            if !c.rgba.is_empty() && fits {
+                std::ptr::copy_nonoverlapping(c.rgba.as_ptr(), self.section.ptr().add(HEADER_SIZE), c.rgba.len());
+                (*p).cursor_w = c.width;
+                (*p).cursor_h = c.height;
+                (*p).cursor_serial = c.serial;
+            }
+            (*p).cursor_visible = c.visible as u32;
+            (*p).cursor_x = c.x;
+            (*p).cursor_y = c.y;
+        }
+        h.cursor_seq.store(seq + 2, Ordering::Release);
+        self.section.signal();
+    }
 }
 
 /// A display window's side.
 pub struct FramebufferReader {
     section: imp::Section,
     last_seq: u64,
+    last_cursor_seq: u64,
+    cursor_serial: Option<u32>,
 }
 
 impl FramebufferReader {
     pub fn open(name: &str) -> Result<Self> {
-        let section = imp::Section::open(name, HEADER_SIZE + MAX_FRAME_BYTES)?;
-        let r = FramebufferReader { section, last_seq: 0 };
+        let section = imp::Section::open(name, FRAME_OFFSET + MAX_FRAME_BYTES)?;
+        let r = FramebufferReader { section, last_seq: 0, last_cursor_seq: 0, cursor_serial: None };
         let h = r.header();
         if h.magic != MAGIC || h.version != VERSION || h.capacity != MAX_FRAME_BYTES as u64 {
             bail!("incompatible display section");
@@ -217,12 +333,68 @@ impl FramebufferReader {
                 }
                 let dirty = Rect { x: d[0], y: d[1], w: d[2], h: d[3] }.clamp(width, height);
                 let rect = if self.last_seq != 0 && s1 == self.last_seq + 2 { dirty } else { Rect::full(width, height) };
-                FrameUpdate { width, height, rect, rgba: copy_rect_out(self.section.ptr().add(HEADER_SIZE), width, rect) }
+                if (*p).gpu_active != 0 {
+                    let name = (*p).gpu_name;
+                    let len = name.iter().position(|&c| c == 0).unwrap_or(GPU_NAME_LEN);
+                    let gpu = GpuFrame { name: String::from_utf16_lossy(&name[..len]), generation: (*p).gpu_generation };
+                    FrameUpdate { width, height, rect, rgba: Vec::new(), gpu: Some(gpu) }
+                } else {
+                    let rgba = copy_rect_out(self.section.ptr().add(FRAME_OFFSET), width, rect);
+                    FrameUpdate { width, height, rect, rgba, gpu: None }
+                }
             };
             fence(Ordering::Acquire);
             if h.seq.load(Ordering::Relaxed) == s1 {
                 self.last_seq = s1;
                 return Some(update);
+            }
+        }
+        None
+    }
+
+    /// Tells the writer whether this reader can show GPU frames.
+    pub fn set_gpu_capable(&self, capable: bool) {
+        self.header().gpu_ok.store(if capable { GPU_YES } else { GPU_NO }, Ordering::Relaxed);
+    }
+
+    /// Whether the reader has said if it can show GPU frames.
+    pub fn gpu_capability_known(&self) -> bool {
+        self.header().gpu_ok.load(Ordering::Relaxed) != GPU_UNKNOWN
+    }
+
+    /// The cursor, if it changed since the previous call; the image only
+    /// when it is new to this reader.
+    pub fn cursor(&mut self) -> Option<CursorState> {
+        let h = self.header();
+        let p = h as *const Header;
+        for _ in 0..100 {
+            let s1 = h.cursor_seq.load(Ordering::Acquire);
+            if s1 == self.last_cursor_seq {
+                return None;
+            }
+            if s1 & 1 != 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            // SAFETY: header fields and the cursor area inside the view.
+            let c = unsafe {
+                let (w, hgt, serial) = ((*p).cursor_w.min(MAX_CURSOR), (*p).cursor_h.min(MAX_CURSOR), (*p).cursor_serial);
+                let rgba = if self.cursor_serial != Some(serial) {
+                    let mut v = vec![0u8; (w * hgt * 4) as usize];
+                    std::ptr::copy_nonoverlapping(self.section.ptr().add(HEADER_SIZE), v.as_mut_ptr(), v.len());
+                    v
+                } else {
+                    Vec::new()
+                };
+                CursorState { visible: (*p).cursor_visible != 0, x: (*p).cursor_x, y: (*p).cursor_y, width: w, height: hgt, serial, rgba }
+            };
+            fence(Ordering::Acquire);
+            if h.cursor_seq.load(Ordering::Relaxed) == s1 {
+                self.last_cursor_seq = s1;
+                if !c.rgba.is_empty() || c.width == 0 {
+                    self.cursor_serial = Some(c.serial);
+                }
+                return Some(c);
             }
         }
         None
@@ -410,6 +582,43 @@ mod tests {
         w.publish(4, 2, &picture(4, 2, 5), Rect::default());
         assert_eq!(r.next(Duration::ZERO).unwrap().rect, Rect::full(4, 2));
         assert!(w.reader_ping() >= 5);
+    }
+
+    #[test]
+    fn gpu_frames_and_cursor() {
+        let w = FramebufferWriter::create().unwrap();
+        let mut r = FramebufferReader::open(w.name()).unwrap();
+        assert!(!w.reader_gpu_capable() && !r.gpu_capability_known());
+        r.set_gpu_capable(true);
+        assert!(w.reader_gpu_capable());
+
+        let tex = GpuFrame { name: "VirtualCraftDisplay-1-1".into(), generation: 1 };
+        let rect = Rect { x: 1, y: 1, w: 2, h: 1 };
+        w.publish_gpu(&tex, 8, 4, rect);
+        let u = r.next(Duration::ZERO).unwrap();
+        assert_eq!((u.gpu.as_ref(), u.rect, u.rgba.len()), (Some(&tex), Rect::full(8, 4), 0));
+        w.publish_gpu(&tex, 8, 4, rect);
+        assert_eq!(r.next(Duration::ZERO).unwrap().rect, rect);
+        // A new texture and the switch back to pixels repaint everything.
+        let tex2 = GpuFrame { generation: 2, ..tex };
+        w.publish_gpu(&tex2, 8, 4, rect);
+        assert_eq!(r.next(Duration::ZERO).unwrap().rect, Rect::full(8, 4));
+        w.publish(8, 4, &picture(8, 4, 3), rect);
+        let u = r.next(Duration::ZERO).unwrap();
+        assert_eq!((u.gpu, u.rect), (None, Rect::full(8, 4)));
+
+        // The cursor image travels once per serial; positions every time.
+        assert!(r.cursor().is_none());
+        let img = vec![7u8; 2 * 3 * 4];
+        w.publish_cursor(&CursorState { visible: true, x: 5, y: 6, width: 2, height: 3, serial: 1, rgba: img.clone() });
+        let c = r.cursor().unwrap();
+        assert_eq!((c.visible, c.x, c.y, c.width, c.height, c.rgba), (true, 5, 6, 2, 3, img));
+        assert!(r.cursor().is_none());
+        w.publish_cursor(&CursorState { visible: true, x: 9, y: 1, serial: 1, ..CursorState::default() });
+        let c = r.cursor().unwrap();
+        assert_eq!((c.x, c.y, c.width, c.rgba.len()), (9, 1, 2, 0));
+        r.set_gpu_capable(false);
+        assert!(!w.reader_gpu_capable() && r.gpu_capability_known());
     }
 
     #[test]

@@ -6,6 +6,11 @@ mod chrome;
 mod console;
 mod create;
 mod display;
+#[cfg(windows)]
+mod gpu_view;
+#[cfg(not(windows))]
+#[path = "gpu_view_stub.rs"]
+mod gpu_view;
 mod jobs;
 mod keymap;
 mod settings;
@@ -167,6 +172,13 @@ impl App {
         };
         app.reload();
         app.selected = app.vms.first().map(|v| v.path.clone());
+        // VIRTUALCRAFT_SHOW=<VM name>: start on that VM's display (tests, scripts).
+        if let Ok(name) = std::env::var("VIRTUALCRAFT_SHOW") {
+            if let Some(v) = app.vms.iter().find(|v| v.bundle.as_ref().is_ok_and(|b| b.config.name == name)) {
+                app.selected = Some(v.path.clone());
+                app.tab = Tab::Display;
+            }
+        }
         // Release builds open .vcraft packages on double-click (unless another
         // program handles them); development builds leave the setting alone.
         if cfg!(not(debug_assertions)) {

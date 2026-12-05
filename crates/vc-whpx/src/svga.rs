@@ -311,7 +311,22 @@ pub struct VmwareSvga {
     base: Screen,
     cursor_drawn: Option<Rect>,
     cursor_changed: bool,
+    /// Changes with every new cursor image (for viewers that draw it).
+    cursor_serial: u32,
+    /// Whether the CPU picture includes the cursor (not when a viewer
+    /// draws it over the shared texture).
+    cursor_in_picture: bool,
+    /// The screen target last shown through the shared texture.
+    gpu_shown: Option<TargetKey>,
     fifo_error_logged: bool,
+}
+
+/// A frame in the shared display texture.
+pub struct GpuPresent {
+    pub texture: vc_svga3d::SharedTexture,
+    pub width: u32,
+    pub height: u32,
+    pub dirty: Rect,
 }
 
 /// Reads a little-endian word of a FIFO command.
@@ -368,6 +383,9 @@ impl VmwareSvga {
             base: Screen::default(),
             cursor_drawn: None,
             cursor_changed: false,
+            cursor_serial: 0,
+            cursor_in_picture: true,
+            gpu_shown: None,
             fifo_error_logged: false,
         };
         svga.init_fifo_caps();
@@ -729,6 +747,7 @@ impl VmwareSvga {
     fn set_cursor(&mut self, hot_x: u32, hot_y: u32, width: u32, height: u32, rgba: Vec<u8>) {
         self.cursor = Cursor { width, height, hot_x: hot_x.min(width), hot_y: hot_y.min(height), rgba };
         self.cursor_changed = true;
+        self.cursor_serial = self.cursor_serial.wrapping_add(1);
     }
 
     /// AND/XOR mask cursor: 1-bit AND mask, 1- or 32-bit XOR mask.
@@ -819,7 +838,7 @@ impl VmwareSvga {
         let (w, h) = (self.base.width, self.base.height);
         let resized = screen.resize(w, h);
         let mut damage = if resized { Some(Rect::full(w, h)) } else { base_damage };
-        let cursor = self.cursor_rect(w, h);
+        let cursor = if self.cursor_in_picture { self.cursor_rect(w, h) } else { None };
         if std::mem::take(&mut self.cursor_changed) || cursor != self.cursor_drawn {
             for r in [cursor, self.cursor_drawn].into_iter().flatten() {
                 damage = Some(damage.map_or(r, |d| d.union(&r)));
@@ -907,6 +926,87 @@ impl VmwareSvga {
             Some((self.regs.width, self.regs.height))
         } else {
             self.vga.resolution().or_else(|| self.ramfb.lock().unwrap().map(|f| (f.width, f.height)))
+        }
+    }
+
+    /// Whether frames can go through the shared display texture (3D on).
+    pub fn gpu_presentable(&self) -> bool {
+        self.gb.has_renderer()
+    }
+
+    /// Draws the cursor into the CPU picture (`true`) or leaves it to the
+    /// viewer (`false`, with the shared texture).
+    pub fn set_cursor_in_picture(&mut self, on: bool) {
+        if self.cursor_in_picture != on {
+            self.cursor_in_picture = on;
+            self.cursor_changed = true;
+        }
+    }
+
+    /// Brings the shared display texture up to date: a 3D screen target is
+    /// copied on the GPU, anything else (firmware, 2D modes) uploaded from
+    /// the CPU picture in `screen`. Returns the frame if something changed.
+    pub fn present_gpu(&mut self, screen: &mut Screen) -> Option<GpuPresent> {
+        self.process_fifo();
+        if let Some(t) = self.gb.primary() {
+            let rect = if self.gpu_shown != Some(t) {
+                self.target_damage = None;
+                Rect::full(t.width, t.height)
+            } else {
+                self.target_damage.take()?.clamp(t.width, t.height)
+            };
+            self.gpu_shown = Some(t);
+            // The CPU picture is stale now; it is drawn in full when used again.
+            self.shown_target = None;
+            if rect.is_empty() {
+                return None;
+            }
+            return match self.gb.present(&t, &*self.mem, (rect.x, rect.y, rect.w, rect.h)) {
+                Ok(texture) => Some(GpuPresent { texture, width: t.width, height: t.height, dirty: rect }),
+                Err(e) => {
+                    self.log_error(cmd::UPDATE, &CmdError::Host(e));
+                    None
+                }
+            };
+        }
+        if self.gpu_shown.take().is_some() {
+            *screen = Screen::default();
+        }
+        let dirty = self.update_screen(screen)?;
+        let (stride, row) = (screen.width as usize * 4, dirty.w as usize * 4);
+        let mut rgba = Vec::with_capacity(row * dirty.h as usize);
+        for y in dirty.y..dirty.y + dirty.h {
+            let off = y as usize * stride + dirty.x as usize * 4;
+            rgba.extend_from_slice(&screen.rgba[off..off + row]);
+        }
+        match self.gb.present_pixels(screen.width, screen.height, (dirty.x, dirty.y, dirty.w, dirty.h), &rgba) {
+            Ok(texture) => Some(GpuPresent { texture, width: screen.width, height: screen.height, dirty }),
+            Err(e) => {
+                self.log_error(cmd::UPDATE, &CmdError::Host(e));
+                None
+            }
+        }
+    }
+
+    /// The hardware cursor for viewers that draw it themselves.
+    pub fn cursor_state(&self) -> vc_core::CursorState {
+        let c = &self.cursor;
+        let on = if self.fifo_has(fifo::CURSOR_COUNT) && self.fifo_read(fifo::CURSOR_COUNT) != 0 {
+            self.fifo_read(fifo::CURSOR_ON)
+        } else {
+            self.regs.cursor_on
+        };
+        let (x, y) = self.cursor_origin();
+        // Only an SVGA picture has the hardware cursor.
+        let shown = self.svga_enabled() || self.gb.primary().is_some();
+        vc_core::CursorState {
+            visible: on == 1 && c.width > 0 && c.height > 0 && shown,
+            x,
+            y,
+            width: c.width,
+            height: c.height,
+            serial: self.cursor_serial,
+            rgba: c.rgba.clone(),
         }
     }
 
@@ -1125,6 +1225,7 @@ impl PciDevice for VmwareSvga {
         *self.ramfb.lock().unwrap() = svga.get("ramfb").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
         self.cursor_changed = true;
         self.shown_target = None;
+        self.gpu_shown = None;
         self.config_changed();
         Ok(())
     }

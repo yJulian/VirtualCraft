@@ -27,7 +27,7 @@ pub mod d3d11;
 pub use body::{CmdError, CmdResult};
 pub use device::{Damage, Svga3d, Target, TargetKey};
 pub use mem::GuestMem;
-pub use renderer::Renderer;
+pub use renderer::{Renderer, SharedTexture};
 
 /// Creates the host renderer of this platform.
 pub fn create_renderer() -> Result<Box<dyn Renderer>, String> {

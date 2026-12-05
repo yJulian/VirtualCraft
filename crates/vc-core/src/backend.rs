@@ -122,6 +122,13 @@ pub trait DisplaySession: Send {
         Ok(())
     }
     fn send_input(&mut self, events: &[InputEvent]) -> Result<()>;
+    /// Tells the VM whether this viewer can show frames as shared GPU
+    /// textures ([`crate::framebuffer::GpuFrame`]).
+    fn set_gpu_capable(&mut self, _capable: bool) {}
+    /// The hardware cursor while frames are GPU textures, if it changed.
+    fn cursor(&mut self) -> Option<crate::framebuffer::CursorState> {
+        None
+    }
 }
 
 /// Bidirectional serial console stream.

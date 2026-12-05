@@ -4161,6 +4161,7 @@ dependencies = [
  "uuid",
  "vc-backends",
  "vc-core",
+ "windows 0.62.2",
 ]
 
 [[package]]

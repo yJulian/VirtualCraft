@@ -11,7 +11,7 @@ use crate::format;
 use crate::mem::GuestMem;
 use crate::mob::Mob;
 use crate::proto::{cmd, INVALID_ID};
-use crate::renderer::Renderer;
+use crate::renderer::{Renderer, SharedTexture};
 use crate::surface::{Box3, HostState, Surface};
 
 /// A screen target (`DEFINE_GB_SCREENTARGET`).
@@ -484,6 +484,29 @@ impl Svga3d {
             format::display_bytes(s.format)?;
             Some(TargetKey { stid, sid, mob, format: s.format, width: t.width.min(s.width), height: t.height.min(s.height) })
         })
+    }
+
+    /// Brings rectangle `rect` (x, y, w, h) of the shared display texture up
+    /// to date with the target's surface: copied on the GPU when the host
+    /// has the surface, else uploaded from guest memory.
+    pub fn present(&mut self, key: &TargetKey, mem: &dyn GuestMem, rect: (u32, u32, u32, u32)) -> Result<SharedTexture, String> {
+        let on_host = self.surfaces.get(&key.sid).is_some_and(|s| s.host != HostState::None);
+        let r = self.renderer.as_mut().ok_or("no renderer")?;
+        if on_host {
+            if let Ok(t) = r.present_surface(key.sid, key.width, key.height, rect) {
+                return Ok(t);
+            }
+        }
+        let (x, y, w, h) = rect;
+        let (w, h) = (w.min(key.width.saturating_sub(x)), h.min(key.height.saturating_sub(y)));
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        self.read_rect(key, mem, (x, y, w, h), &mut rgba);
+        self.present_pixels(key.width, key.height, (x, y, w, h), &rgba)
+    }
+
+    /// Writes RGBA pixels (firmware and 2D pictures) into the shared display texture.
+    pub fn present_pixels(&mut self, width: u32, height: u32, rect: (u32, u32, u32, u32), rgba: &[u8]) -> Result<SharedTexture, String> {
+        self.renderer.as_mut().ok_or("no renderer")?.present_pixels(width, height, rect, rgba)
     }
 
     /// Reads a rectangle of the target's surface as RGBA rows of `w` pixels:

@@ -8,17 +8,17 @@
 
 use std::collections::HashMap;
 
-use windows::core::{Interface, PCSTR};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::core::{Interface, HSTRING, PCSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIKeyedMutex, IDXGIResource1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE};
 
 use crate::dx::{BlendDesc, DepthStencilDesc, InputElement, PipelineState, RasterizerDesc, SamplerDesc, ViewDesc};
 use crate::format::{self, dxgi};
 use crate::proto::{resource, shader_type, surface_flags as sf, INVALID_ID};
-use crate::renderer::{DrawCall, DxObject, HostResult, ObjectKind, Renderer};
+use crate::renderer::{DrawCall, DxObject, HostResult, ObjectKind, Renderer, SharedTexture};
 use crate::surface::{Box3, Dimension, Surface};
 
 /// `SVGA3D_DXFMT_*`
@@ -120,6 +120,39 @@ pub struct D3d11Renderer {
     fan_buffer: Option<(ID3D11Buffer, u32)>,
     /// How often each debug layer message was seen.
     debug_seen: HashMap<i32, u32>,
+    /// The shared display texture and how many were created.
+    display: Option<DisplayTexture>,
+    display_generation: u32,
+}
+
+/// A texture other processes open by name to show the guest picture.
+struct DisplayTexture {
+    tex: ID3D11Texture2D,
+    mutex: IDXGIKeyedMutex,
+    handle: HANDLE,
+    name: String,
+    generation: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for DisplayTexture {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateSharedHandle and is closed once.
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// `WAIT_TIMEOUT`, which `AcquireSync` returns as a success code.
+const WAIT_TIMEOUT: i32 = 0x102;
+
+/// Takes the keyed mutex of a shared texture (key 0); `false` on timeout.
+fn acquire(mutex: &IDXGIKeyedMutex, ms: u32) -> bool {
+    // SAFETY: plain COM call through the vtable, to see the exact status.
+    let hr = unsafe { (Interface::vtable(mutex).AcquireSync)(Interface::as_raw(mutex), 0, ms) };
+    hr.0 >= 0 && hr.0 != WAIT_TIMEOUT
 }
 
 // SAFETY: the device is free-threaded; the immediate context is only used
@@ -189,6 +222,8 @@ impl D3d11Renderer {
             family_caps: HashMap::new(),
             fan_buffer: None,
             debug_seen: HashMap::new(),
+            display: None,
+            display_generation: 0,
         }
     }
 
@@ -657,6 +692,62 @@ impl D3d11Renderer {
         // SAFETY: the box lies inside the source buffer.
         unsafe { self.ctx.CopySubresourceRegion(&buf, 0, 0, 0, 0, &src, 0, Some(&bx)) };
         Ok(Some(buf))
+    }
+}
+
+impl D3d11Renderer {
+    /// The shared display texture at `width`×`height` (replaced when the size changes).
+    fn display_texture(&mut self, width: u32, height: u32) -> HostResult<&DisplayTexture> {
+        if self.display.as_ref().is_some_and(|d| (d.width, d.height) == (width, height)) {
+            return Ok(self.display.as_ref().unwrap());
+        }
+        self.display = None;
+        self.display_generation += 1;
+        let generation = self.display_generation;
+        let name = format!("VirtualCraftDisplay-{}-{generation}", std::process::id());
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32,
+        };
+        let mut tex = None;
+        // SAFETY: complete descriptor; out-pointer to a local.
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| err("display texture", e))?;
+        let tex = tex.unwrap();
+        let resource: IDXGIResource1 = tex.cast().map_err(|e| err("display texture", e))?;
+        let access = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
+        // SAFETY: names the shared handle so a viewer process can open it.
+        let handle = unsafe { resource.CreateSharedHandle(None, access, &HSTRING::from(&name)) }.map_err(|e| err("share display texture", e))?;
+        let mutex: IDXGIKeyedMutex = tex.cast().map_err(|e| err("display texture mutex", e))?;
+        self.display = Some(DisplayTexture { tex, mutex, handle, name, generation, width, height });
+        Ok(self.display.as_ref().unwrap())
+    }
+
+    /// Runs `f` on the display texture with its keyed mutex held, then
+    /// submits the work.
+    fn update_display(&mut self, width: u32, height: u32, f: impl FnOnce(&ID3D11DeviceContext, &ID3D11Texture2D)) -> HostResult<SharedTexture> {
+        let d = self.display_texture(width, height)?;
+        let (tex, mutex) = (d.tex.clone(), d.mutex.clone());
+        let shared = SharedTexture { name: d.name.clone(), generation: d.generation };
+        // A viewer holds the mutex only while it draws; after a timeout the
+        // frame is written anyway (at worst it tears).
+        let locked = acquire(&mutex, 100);
+        f(&self.ctx, &tex);
+        // SAFETY: plain calls; the mutex is ours if `locked`.
+        unsafe {
+            if locked {
+                let _ = mutex.ReleaseSync(0);
+            }
+            self.ctx.Flush();
+        }
+        Ok(shared)
     }
 }
 
@@ -1225,5 +1316,36 @@ impl Renderer for D3d11Renderer {
         // SAFETY: plain call.
         unsafe { self.ctx.Flush() };
         self.print_debug_messages();
+    }
+
+    fn present_surface(&mut self, sid: u32, width: u32, height: u32, (x, y, w, h): (u32, u32, u32, u32)) -> HostResult<SharedTexture> {
+        let hs = self.surface(sid)?;
+        if hs.dim != Dimension::Tex2D || hs.multisampled || format::typeless(hs.format) != dxgi::B8G8R8A8_TYPELESS {
+            return Err("surface cannot be copied to the display texture".into());
+        }
+        let src = hs.res.clone();
+        let (sw, sh) = (hs.width, hs.height);
+        let (x1, y1) = ((x + w).min(width).min(sw), (y + h).min(height).min(sh));
+        self.update_display(width, height, |ctx, tex| {
+            if x1 > x && y1 > y {
+                let bx = D3D11_BOX { left: x, top: y, front: 0, right: x1, bottom: y1, back: 1 };
+                // SAFETY: the box lies inside both textures (same format family).
+                unsafe { ctx.CopySubresourceRegion(tex, 0, x, y, 0, &src, 0, Some(&bx)) };
+            }
+        })
+    }
+
+    fn present_pixels(&mut self, width: u32, height: u32, (x, y, w, h): (u32, u32, u32, u32), rgba: &[u8]) -> HostResult<SharedTexture> {
+        if x + w > width || y + h > height || rgba.len() < (w * h * 4) as usize {
+            return Err("pixels outside the display texture".into());
+        }
+        let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        self.update_display(width, height, |ctx, tex| {
+            if w > 0 && h > 0 {
+                let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+                // SAFETY: `bgra` holds `w`×`h` pixels.
+                unsafe { ctx.UpdateSubresource(tex, 0, Some(&bx), bgra.as_ptr() as *const _, w * 4, 0) };
+            }
+        })
     }
 }

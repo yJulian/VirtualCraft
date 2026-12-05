@@ -376,7 +376,7 @@ impl DisplaySession for QmpDisplay {
         }
         self.last_poll = Some(Instant::now());
         let f = self.frame()?;
-        Ok(Some(FrameUpdate { width: f.width, height: f.height, rect: Rect::full(f.width, f.height), rgba: f.rgba }))
+        Ok(Some(FrameUpdate { width: f.width, height: f.height, rect: Rect::full(f.width, f.height), rgba: f.rgba, gpu: None }))
     }
 
     fn frame(&mut self) -> Result<Frame> {
@@ -457,6 +457,14 @@ impl DisplaySession for SharedDisplay {
 
     fn send_input(&mut self, events: &[InputEvent]) -> Result<()> {
         self.inner.send_input(events)
+    }
+
+    fn set_gpu_capable(&mut self, capable: bool) {
+        self.reader.set_gpu_capable(capable);
+    }
+
+    fn cursor(&mut self) -> Option<crate::framebuffer::CursorState> {
+        self.reader.cursor()
     }
 }
 

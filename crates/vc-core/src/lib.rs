@@ -25,7 +25,7 @@ pub use backend::{
     MouseButton, RuntimeSummary, StartOptions, VmState,
 };
 pub use bundle::VmBundle;
-pub use framebuffer::{FrameUpdate, Rect};
+pub use framebuffer::{CursorState, FrameUpdate, GpuFrame, Rect};
 pub use config::*;
 pub use library::{Library, LibraryEntry};
 pub use util::sanitize_file_name;

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use vc_core::config::{BootOrder, DiskInterface, DisplayMode, Firmware, NetworkMode, OsType, Protocol, VideoAdapter};
-use vc_core::framebuffer::FramebufferWriter;
+use vc_core::framebuffer::{CursorState, FramebufferWriter, GpuFrame};
 use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
@@ -59,6 +59,8 @@ fn start_display(current: CurrentVm) -> Result<String, String> {
             let mut screen = Screen::default();
             let mut shown = std::sync::Weak::<Vm>::new();
             let (mut ping, mut seen) = (writer.reader_ping(), Instant::now());
+            let mut gpu_mode = false;
+            let mut cursor_sent: Option<CursorState> = None;
             loop {
                 std::thread::sleep(FRAME_INTERVAL);
                 let now = writer.reader_ping();
@@ -73,8 +75,37 @@ fn start_display(current: CurrentVm) -> Result<String, String> {
                     shown = Arc::downgrade(&vm);
                     screen = Screen::default();
                 }
-                if let Some(dirty) = vm.update_screen(&mut screen) {
-                    writer.publish(screen.width, screen.height, &screen.rgba, dirty);
+                // With 3D and a viewer that can open it, frames go through
+                // a shared GPU texture and the viewer draws the cursor.
+                let gpu = writer.reader_gpu_capable() && vm.gpu_presentable();
+                if gpu != gpu_mode {
+                    eprintln!("display: frames {}", if gpu { "via shared GPU texture" } else { "via shared memory" });
+                    gpu_mode = gpu;
+                    screen = Screen::default();
+                    cursor_sent = None;
+                }
+                if !gpu {
+                    if let Some(dirty) = vm.update_screen(&mut screen) {
+                        writer.publish(screen.width, screen.height, &screen.rgba, dirty);
+                    }
+                    continue;
+                }
+                if let Some(p) = vm.present_gpu(&mut screen) {
+                    let frame = GpuFrame { name: p.texture.name, generation: p.texture.generation };
+                    writer.publish_gpu(&frame, p.width, p.height, p.dirty);
+                }
+                if let Some(mut c) = vm.cursor_state() {
+                    let image_known = cursor_sent.as_ref().is_some_and(|s| s.serial == c.serial);
+                    let moved = cursor_sent.as_ref().map_or(true, |s| (s.visible, s.x, s.y) != (c.visible, c.x, c.y));
+                    if !image_known || moved {
+                        let rgba = std::mem::take(&mut c.rgba);
+                        let sent = CursorState { rgba: Vec::new(), ..c.clone() };
+                        if !image_known {
+                            c.rgba = rgba;
+                        }
+                        writer.publish_cursor(&c);
+                        cursor_sent = Some(sent);
+                    }
                 }
             }
         })

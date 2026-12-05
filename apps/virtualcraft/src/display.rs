@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Event, Modifiers, PointerButton, Rect, RichText, Sense, Vec2};
-use vc_core::{runtime, FrameUpdate, InputEvent, MouseButton, Rect as Area, VmBundle};
+use vc_core::{runtime, CursorState, FrameUpdate, GpuFrame, InputEvent, MouseButton, Rect as Area, VmBundle};
 
+use crate::gpu_view::GpuView;
 use crate::keymap;
 
 /// The guest picture as the worker keeps it, plus what the view has not
@@ -22,10 +23,24 @@ struct Shared {
     dirty: Option<Area>,
     resized: bool,
     error: Option<String>,
+    /// The picture is in this shared GPU texture (instead of `rgba`).
+    gpu: Option<GpuFrame>,
+    /// The cursor (drawn by the view with GPU frames); a new image waits in `cursor_image`.
+    cursor: Option<CursorState>,
+    cursor_image: Option<CursorState>,
 }
 
 impl Shared {
     fn apply(&mut self, u: FrameUpdate) {
+        if let Some(gpu) = u.gpu {
+            (self.width, self.height) = (u.width, u.height);
+            self.gpu = Some(gpu);
+            self.rgba = Vec::new();
+            self.dirty = None;
+            self.error = None;
+            return;
+        }
+        self.gpu = None;
         if (u.width, u.height) != (self.width, self.height) || self.rgba.is_empty() {
             self.width = u.width;
             self.height = u.height;
@@ -43,11 +58,21 @@ impl Shared {
     }
 
     fn has_picture(&self) -> bool {
-        !self.rgba.is_empty()
+        !self.rgba.is_empty() || self.gpu.is_some()
+    }
+
+    fn apply_cursor(&mut self, c: CursorState) {
+        if !c.rgba.is_empty() {
+            self.cursor_image = Some(c.clone());
+        }
+        self.cursor = Some(CursorState { rgba: Vec::new(), ..c });
     }
 
     /// Takes the pending change as (whole picture?, position, image).
     fn take_upload(&mut self) -> Option<(bool, [usize; 2], egui::ColorImage)> {
+        if self.rgba.is_empty() {
+            return None;
+        }
         let full = Area::full(self.width, self.height);
         let rect = if std::mem::take(&mut self.resized) {
             self.dirty = None;
@@ -70,6 +95,8 @@ impl Shared {
 enum Msg {
     Input(Vec<InputEvent>),
     Resize(u32, u32),
+    /// Whether the view can show shared GPU textures.
+    GpuCapable(bool),
 }
 
 /// How long the window size must stay unchanged before the guest is asked to follow.
@@ -89,6 +116,10 @@ pub struct DisplayView {
     /// Display area size (pixels) and since when it is unchanged; the size last requested.
     area: Option<((u32, u32), Instant)>,
     requested: Option<(u32, u32)>,
+    /// Shows shared GPU textures; what was last reported to the worker about it.
+    gpu: GpuView,
+    gpu_reported: Option<bool>,
+    cursor_texture: Option<egui::TextureHandle>,
 }
 
 impl DisplayView {
@@ -102,6 +133,7 @@ impl DisplayView {
             stop: stop.clone(),
             input: rx,
             ctx: ctx.clone(),
+            gpu_capable: None,
         };
         std::thread::spawn(move || worker.run());
         DisplayView {
@@ -116,6 +148,9 @@ impl DisplayView {
             auto_resize: true,
             area: None,
             requested: None,
+            gpu: GpuView::new(),
+            gpu_reported: None,
+            cursor_texture: None,
         }
     }
 
@@ -178,16 +213,30 @@ impl DisplayView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let (upload, size, error) = {
+        // Tell the VM whether this view can show shared GPU textures (once
+        // known, and again if drawing them fails later).
+        let capable = self.gpu.capable();
+        if capable.is_some() && capable != self.gpu_reported {
+            if let Some(e) = self.gpu.failure() {
+                eprintln!("display: shared GPU textures unavailable: {e}");
+            }
+            let _ = self.input.send(Msg::GpuCapable(capable == Some(true)));
+            self.gpu_reported = capable;
+        }
+        let (upload, size, error, gpu_frame, cursor, cursor_image) = {
             let mut s = self.shared.lock().unwrap();
-            if self.texture.is_none() && s.has_picture() {
+            if self.texture.is_none() && !s.rgba.is_empty() {
                 s.resized = true;
             }
             let size = s.has_picture().then_some((s.width, s.height));
-            (s.take_upload(), size, s.error.clone())
+            (s.take_upload(), size, s.error.clone(), s.gpu.clone(), s.cursor.clone(), s.cursor_image.take())
         };
         if size.is_none() && error.is_some() {
             self.texture = None;
+        }
+        if let Some(c) = cursor_image {
+            let img = egui::ColorImage::from_rgba_premultiplied([c.width as usize, c.height as usize], &c.rgba);
+            self.cursor_texture = Some(ui.ctx().load_texture("vm-cursor", img, egui::TextureOptions::NEAREST));
         }
         if let Some((full, pos, img)) = upload {
             match &mut self.texture {
@@ -218,7 +267,13 @@ impl DisplayView {
             }
         });
 
-        let Some(tex) = &self.texture else {
+        // Picture size: the GPU frame's, else the CPU texture's.
+        let picture = match (&gpu_frame, &self.texture, size) {
+            (Some(_), _, Some((w, h))) => Some(Vec2::new(w as f32, h as f32)),
+            (None, Some(t), _) => Some(t.size_vec2()),
+            _ => None,
+        };
+        let Some(tex_size) = picture else {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| match &error {
                 Some(e) => {
@@ -234,29 +289,40 @@ impl DisplayView {
             return;
         };
 
-        let tex_size = tex.size_vec2();
         let avail = ui.available_size();
         if self.auto_resize {
             let ctx = ui.ctx().clone();
             self.follow_area(&ctx, avail, size);
         }
-        let Some(tex) = &self.texture else { return };
-        let size = if self.scale_to_fit {
-            let s = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1);
-            tex_size * s
-        } else {
-            tex_size
-        };
-        let tex_id = tex.id();
+        let scale = if self.scale_to_fit { (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1) } else { 1.0 };
+        let size = tex_size * scale;
+        let tex_id = self.texture.as_ref().map(|t| t.id());
+        let probe = self.gpu.capable().is_none();
         let inner = egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
             ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-            ui.painter().image(
-                tex_id,
-                rect,
-                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            match (&gpu_frame, tex_id) {
+                (Some(frame), _) => {
+                    ui.painter().add(self.gpu.paint(rect, frame.clone()));
+                    // The VM leaves the cursor to the view with GPU frames.
+                    if let (Some(c), Some(t)) = (&cursor, &self.cursor_texture) {
+                        if c.visible {
+                            let min = rect.min + Vec2::new(c.x as f32, c.y as f32) * scale;
+                            let r = Rect::from_min_size(min, t.size_vec2() * scale);
+                            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                            ui.painter().with_clip_rect(rect).image(t.id(), r, uv, Color32::WHITE);
+                        }
+                    }
+                }
+                (None, Some(id)) => {
+                    ui.painter().image(id, rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    if probe {
+                        ui.painter().add(self.gpu.probe(rect));
+                        ui.ctx().request_repaint();
+                    }
+                }
+                _ => {}
+            }
             if self.capture {
                 ui.painter().rect_stroke(
                     rect,
@@ -356,10 +422,12 @@ struct Worker {
     stop: Arc<AtomicBool>,
     input: Receiver<Msg>,
     ctx: egui::Context,
+    /// What the view said about GPU textures (repeated to new sessions).
+    gpu_capable: Option<bool>,
 }
 
 impl Worker {
-    fn run(self) {
+    fn run(mut self) {
         while !self.stop.load(Ordering::SeqCst) {
             let mut session = match runtime::open_display(&self.vm) {
                 Ok(s) => s,
@@ -370,6 +438,9 @@ impl Worker {
                     continue;
                 }
             };
+            if let Some(capable) = self.gpu_capable {
+                session.set_gpu_capable(capable);
+            }
             while !self.stop.load(Ordering::SeqCst) {
                 let mut batch = Vec::new();
                 let mut resize = None;
@@ -377,7 +448,15 @@ impl Worker {
                     match msg {
                         Msg::Input(mut ev) => batch.append(&mut ev),
                         Msg::Resize(w, h) => resize = Some((w, h)),
+                        Msg::GpuCapable(capable) => {
+                            self.gpu_capable = Some(capable);
+                            session.set_gpu_capable(capable);
+                        }
                     }
+                }
+                if let Some(c) = session.cursor() {
+                    self.shared.lock().unwrap().apply_cursor(c);
+                    self.ctx.request_repaint();
                 }
                 if let Some((w, h)) = resize {
                     // Best effort: backends without guest support just ignore it.
