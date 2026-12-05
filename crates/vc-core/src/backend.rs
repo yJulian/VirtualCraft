@@ -125,7 +125,10 @@ pub trait DisplaySession: Send {
     /// Tells the VM whether this viewer can show frames as shared GPU
     /// textures ([`crate::framebuffer::GpuFrame`]).
     fn set_gpu_capable(&mut self, _capable: bool) {}
-    /// The hardware cursor while frames are GPU textures, if it changed.
+    /// Tells the VM that this viewer draws the hardware cursor itself (so
+    /// it is left out of the picture and published with [`Self::cursor`]).
+    fn set_draws_cursor(&mut self, _draws: bool) {}
+    /// The hardware cursor (with GPU frames or `set_draws_cursor`), if it changed.
     fn cursor(&mut self) -> Option<crate::framebuffer::CursorState> {
         None
     }

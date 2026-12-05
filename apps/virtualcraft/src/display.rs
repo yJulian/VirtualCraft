@@ -367,6 +367,26 @@ impl DisplayView {
         });
     }
 
+    /// One pointer, as with mouse integration in VirtualBox/VMware: while
+    /// input goes to the VM, the host pointer is hidden over the picture and
+    /// the guest's cursor image is drawn at the host pointer's position (no
+    /// lag, but the guest's shape). The VM leaves the cursor out of the
+    /// picture for this view. Otherwise the host pointer shows as usual.
+    fn paint_cursor(&self, ui: &egui::Ui, rect: Rect, p: &Picture) {
+        if !self.capture {
+            return;
+        }
+        let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|pos| rect.contains(*pos)) else { return };
+        // Without a hardware cursor (e.g. standard VGA) the guest draws its own.
+        let Some(c) = &p.cursor else { return };
+        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        let Some(t) = self.cursor_texture.as_ref().filter(|_| c.visible) else { return };
+        let min = pos - Vec2::new(c.hot_x as f32, c.hot_y as f32) * p.scale;
+        let r = Rect::from_min_size(min, t.size_vec2() * p.scale);
+        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().with_clip_rect(rect).image(t.id(), r, uv, Color32::WHITE);
+    }
+
     /// Draws the picture (GPU texture or CPU texture) and the cursor into `rect`.
     fn paint(&self, ui: &egui::Ui, rect: Rect, p: &Picture) {
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
@@ -374,14 +394,6 @@ impl DisplayView {
         match (&p.gpu_frame, p.tex_id) {
             (Some(frame), _) => {
                 ui.painter().add(self.gpu.paint(rect, frame.clone()));
-                // The VM leaves the cursor to the view with GPU frames.
-                if let (Some(c), Some(t)) = (&p.cursor, &self.cursor_texture) {
-                    if c.visible {
-                        let min = rect.min + Vec2::new(c.x as f32, c.y as f32) * p.scale;
-                        let r = Rect::from_min_size(min, t.size_vec2() * p.scale);
-                        ui.painter().with_clip_rect(rect).image(t.id(), r, uv, Color32::WHITE);
-                    }
-                }
             }
             (None, Some(id)) => {
                 ui.painter().image(id, rect, uv, Color32::WHITE);
@@ -392,6 +404,7 @@ impl DisplayView {
             }
             _ => {}
         }
+        self.paint_cursor(ui, rect, p);
         // In full screen the capture frame would only cover the picture's edge.
         if self.capture && !self.fullscreen {
             ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(230, 160, 40)), egui::StrokeKind::Outside);
@@ -490,6 +503,8 @@ impl Worker {
             if let Some(capable) = self.gpu_capable {
                 session.set_gpu_capable(capable);
             }
+            // The view draws the hardware cursor at the host pointer (see paint_cursor).
+            session.set_draws_cursor(true);
             while !self.stop.load(Ordering::SeqCst) {
                 let mut batch = Vec::new();
                 let mut resize = None;

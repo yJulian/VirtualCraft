@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"VCFB");
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER_SIZE: usize = 4096;
 /// Largest cursor image (256×256 RGBA, premultiplied).
 pub const MAX_CURSOR: u32 = 256;
@@ -39,7 +39,8 @@ pub struct GpuFrame {
     pub generation: u32,
 }
 
-/// The hardware cursor while frames are GPU textures.
+/// The hardware cursor when the reader draws it (always with GPU frames,
+/// else when it asked to with `set_draws_cursor`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CursorState {
     pub visible: bool,
@@ -48,6 +49,9 @@ pub struct CursorState {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    /// The pointer's position in the image.
+    pub hot_x: u32,
+    pub hot_y: u32,
     /// Changes whenever the image changes.
     pub serial: u32,
     /// Premultiplied RGBA, `width × height` (empty if unchanged since the last read).
@@ -138,6 +142,11 @@ struct Header {
     cursor_w: u32,
     cursor_h: u32,
     cursor_serial: u32,
+    cursor_hot_x: u32,
+    cursor_hot_y: u32,
+    /// The reader draws the cursor itself (at its own pointer position), so
+    /// it must not be part of the picture.
+    reader_cursor: AtomicU32,
 }
 
 /// Copies `rect` out of a `width`-wide RGBA picture.
@@ -224,6 +233,11 @@ impl FramebufferWriter {
         self.section.signal();
     }
 
+    /// Whether the reader draws the cursor itself (keep it out of the picture).
+    pub fn reader_draws_cursor(&self) -> bool {
+        self.header().reader_cursor.load(Ordering::Relaxed) != 0
+    }
+
     /// Whether the reader can show GPU frames (it said so and is still watching).
     pub fn reader_gpu_capable(&self) -> bool {
         self.header().gpu_ok.load(Ordering::Relaxed) == GPU_YES
@@ -272,6 +286,8 @@ impl FramebufferWriter {
                 (*p).cursor_w = c.width;
                 (*p).cursor_h = c.height;
                 (*p).cursor_serial = c.serial;
+                (*p).cursor_hot_x = c.hot_x.min(c.width);
+                (*p).cursor_hot_y = c.hot_y.min(c.height);
             }
             (*p).cursor_visible = c.visible as u32;
             (*p).cursor_x = c.x;
@@ -352,6 +368,11 @@ impl FramebufferReader {
         None
     }
 
+    /// Tells the writer that this reader draws the cursor itself.
+    pub fn set_draws_cursor(&self, draws: bool) {
+        self.header().reader_cursor.store(draws as u32, Ordering::Relaxed);
+    }
+
     /// Tells the writer whether this reader can show GPU frames.
     pub fn set_gpu_capable(&self, capable: bool) {
         self.header().gpu_ok.store(if capable { GPU_YES } else { GPU_NO }, Ordering::Relaxed);
@@ -386,7 +407,17 @@ impl FramebufferReader {
                 } else {
                     Vec::new()
                 };
-                CursorState { visible: (*p).cursor_visible != 0, x: (*p).cursor_x, y: (*p).cursor_y, width: w, height: hgt, serial, rgba }
+                CursorState {
+                    visible: (*p).cursor_visible != 0,
+                    x: (*p).cursor_x,
+                    y: (*p).cursor_y,
+                    width: w,
+                    height: hgt,
+                    hot_x: (*p).cursor_hot_x,
+                    hot_y: (*p).cursor_hot_y,
+                    serial,
+                    rgba,
+                }
             };
             fence(Ordering::Acquire);
             if h.cursor_seq.load(Ordering::Relaxed) == s1 {
@@ -610,9 +641,12 @@ mod tests {
         // The cursor image travels once per serial; positions every time.
         assert!(r.cursor().is_none());
         let img = vec![7u8; 2 * 3 * 4];
-        w.publish_cursor(&CursorState { visible: true, x: 5, y: 6, width: 2, height: 3, serial: 1, rgba: img.clone() });
+        assert!(!w.reader_draws_cursor());
+        r.set_draws_cursor(true);
+        assert!(w.reader_draws_cursor());
+        w.publish_cursor(&CursorState { visible: true, x: 5, y: 6, width: 2, height: 3, hot_x: 1, hot_y: 2, serial: 1, rgba: img.clone() });
         let c = r.cursor().unwrap();
-        assert_eq!((c.visible, c.x, c.y, c.width, c.height, c.rgba), (true, 5, 6, 2, 3, img));
+        assert_eq!((c.visible, c.x, c.y, c.width, c.height, c.hot_x, c.hot_y, c.rgba), (true, 5, 6, 2, 3, 1, 2, img));
         assert!(r.cursor().is_none());
         w.publish_cursor(&CursorState { visible: true, x: 9, y: 1, serial: 1, ..CursorState::default() });
         let c = r.cursor().unwrap();

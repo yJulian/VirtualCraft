@@ -888,14 +888,15 @@ impl Vm {
     }
 
     /// Brings `screen` up to date with the guest picture; returns the
-    /// rectangle that changed.
-    pub fn update_screen(&self, screen: &mut Screen) -> Option<Rect> {
+    /// rectangle that changed. `with_cursor`: draw the hardware cursor into
+    /// it (`false` when the viewer draws it).
+    pub fn update_screen(&self, screen: &mut Screen, with_cursor: bool) -> Option<Rect> {
         match &self.display {
             Display::None => None,
             Display::Vga(vga) => vga.lock().unwrap().update_screen(screen),
             Display::Svga(svga) => {
                 let mut s = svga.lock().unwrap();
-                s.set_cursor_in_picture(true);
+                s.set_cursor_in_picture(with_cursor);
                 s.update_screen(screen)
             }
             Display::Linear(_) => {

@@ -463,6 +463,10 @@ impl DisplaySession for SharedDisplay {
         self.reader.set_gpu_capable(capable);
     }
 
+    fn set_draws_cursor(&mut self, draws: bool) {
+        self.reader.set_draws_cursor(draws);
+    }
+
     fn cursor(&mut self) -> Option<crate::framebuffer::CursorState> {
         self.reader.cursor()
     }

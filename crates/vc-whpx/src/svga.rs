@@ -1010,6 +1010,8 @@ impl VmwareSvga {
             y,
             width: c.width,
             height: c.height,
+            hot_x: c.hot_x,
+            hot_y: c.hot_y,
             serial: self.cursor_serial,
             rgba: c.rgba.clone(),
         }

@@ -84,15 +84,19 @@ fn start_display(current: CurrentVm) -> Result<String, String> {
                     screen = Screen::default();
                     cursor_sent = None;
                 }
-                if !gpu {
-                    if let Some(dirty) = vm.update_screen(&mut screen) {
-                        writer.publish(screen.width, screen.height, &screen.rgba, dirty);
+                // A viewer that draws the cursor itself (at its own pointer
+                // position) gets it separately; GPU frames never contain it.
+                let viewer_cursor = gpu || writer.reader_draws_cursor();
+                if gpu {
+                    if let Some(p) = vm.present_gpu(&mut screen) {
+                        let frame = GpuFrame { name: p.texture.name, generation: p.texture.generation };
+                        writer.publish_gpu(&frame, p.width, p.height, p.dirty);
                     }
-                    continue;
+                } else if let Some(dirty) = vm.update_screen(&mut screen, !viewer_cursor) {
+                    writer.publish(screen.width, screen.height, &screen.rgba, dirty);
                 }
-                if let Some(p) = vm.present_gpu(&mut screen) {
-                    let frame = GpuFrame { name: p.texture.name, generation: p.texture.generation };
-                    writer.publish_gpu(&frame, p.width, p.height, p.dirty);
+                if !viewer_cursor {
+                    continue;
                 }
                 if let Some(mut c) = vm.cursor_state() {
                     let image_known = cursor_sent.as_ref().is_some_and(|s| s.serial == c.serial);
