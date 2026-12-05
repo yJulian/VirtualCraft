@@ -83,6 +83,8 @@ mod reg {
     pub const SCREENTARGET_MAX_WIDTH: u32 = 55;
     pub const SCREENTARGET_MAX_HEIGHT: u32 = 56;
     pub const MOB_MAX_SIZE: u32 = 57;
+    pub const CURSOR_MAX_BYTE_SIZE: u32 = 66;
+    pub const CURSOR_MAX_DIMENSION: u32 = 67;
     pub const PALETTE_BASE: u32 = 1024;
 }
 
@@ -494,6 +496,9 @@ impl VmwareSvga {
             reg::SCREENTARGET_MAX_WIDTH => MAX_WIDTH,
             reg::SCREENTARGET_MAX_HEIGHT => MAX_HEIGHT,
             reg::MOB_MAX_SIZE => MOB_MAX_SIZE as u32,
+            // Newer vmwgfx (Linux 7.x) rejects every hardware cursor while these read 0.
+            reg::CURSOR_MAX_DIMENSION => MAX_CURSOR,
+            reg::CURSOR_MAX_BYTE_SIZE => MAX_CURSOR * MAX_CURSOR * 4,
             i if (reg::PALETTE_BASE..reg::PALETTE_BASE + 768).contains(&i) => r.palette[(i - reg::PALETTE_BASE) as usize],
             _ => 0,
         }
