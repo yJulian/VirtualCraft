@@ -57,6 +57,26 @@ pub struct Svga3d {
     logged: HashSet<u32>,
 }
 
+/// `VC_SVGA3D_TRACE=<file>`: every 3D command (id, context, the first
+/// words of its body) is written there, for debugging guest drivers.
+fn trace(id: u32, body: &[u8], dx_cid: Option<u32>) {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    static TRACE: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+    let out = TRACE.get_or_init(|| {
+        let path = std::env::var_os("VC_SVGA3D_TRACE")?;
+        Some(Mutex::new(std::io::BufWriter::new(std::fs::File::create(path).ok()?)))
+    });
+    let Some(out) = out else { return };
+    let words: Vec<String> = body.chunks_exact(4).take(24).map(|c| format!("{:x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+    let cid = dx_cid.map_or("-".to_string(), |c| c.to_string());
+    let mut out = out.lock().unwrap();
+    let _ = writeln!(out, "{id} ctx {cid} len {} : {}", body.len(), words.join(" "));
+    if id == crate::proto::cmd::UPDATE_GB_SCREENTARGET {
+        let _ = out.flush();
+    }
+}
+
 fn image_id(b: &Body, off: usize) -> CmdResult<(u32, u32, u32)> {
     Ok((b.u32(off)?, b.u32(off + 4)?, b.u32(off + 8)?))
 }
@@ -121,6 +141,7 @@ impl Svga3d {
     /// `id`/`size` header). `dx_cid` is the DX context of the command
     /// buffer, if any.
     pub fn execute(&mut self, id: u32, body: &[u8], mem: &dyn GuestMem, dx_cid: Option<u32>) -> CmdResult<Option<Damage>> {
+        trace(id, body, dx_cid);
         let b = Body::new(id, body);
         match id {
             cmd::DEFINE_GB_MOB | cmd::DEFINE_GB_MOB64 | cmd::REDEFINE_GB_MOB64 => {
@@ -534,6 +555,8 @@ mod tests {
         assert!(gb.execute(cmd::DX_DEFINE_CONTEXT, &words(&[1]), &mem, None).is_err());
         assert!(gb.execute(cmd::UPDATE_GB_SURFACE, &words(&[3]), &mem, None).is_ok());
         assert_eq!(gb.execute(cmd::DX_DRAW, &words(&[3, 0]), &mem, None), Err(CmdError::NoContext));
+        // vmwgfx sends surface transfers outside DX contexts.
+        assert!(gb.execute(cmd::DX_UPDATE_SUBRESOURCE, &words(&[3, 0, 0, 0, 0, 16, 1, 1]), &mem, None).is_ok());
     }
 
     /// Saved states from before 3D (no sizes, no contexts) still load.

@@ -33,17 +33,53 @@ fn compile(src: &str, target: PCSTR) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec() }
 }
 
-/// The SHDR chunk (token stream) of a DXBC container.
-fn shdr(dxbc: &[u8]) -> Vec<u8> {
+/// A chunk of a DXBC container.
+fn chunk(dxbc: &[u8], tag: &[u8; 4]) -> Vec<u8> {
     let u32_at = |o: usize| u32::from_le_bytes(dxbc[o..o + 4].try_into().unwrap()) as usize;
     let count = u32_at(28);
     for i in 0..count {
         let off = u32_at(32 + i * 4);
-        if &dxbc[off..off + 4] == b"SHDR" {
+        if &dxbc[off..off + 4] == tag {
             return dxbc[off + 8..off + 8 + u32_at(off + 4)].to_vec();
         }
     }
-    panic!("no SHDR chunk");
+    panic!("no {} chunk", String::from_utf8_lossy(tag));
+}
+
+/// The SHDR chunk (token stream) of a DXBC container.
+fn shdr(dxbc: &[u8]) -> Vec<u8> {
+    chunk(dxbc, b"SHDR")
+}
+
+/// (register, system value, mask, read/write mask) of a signature chunk.
+fn signature(dxbc: &[u8], tag: &[u8; 4]) -> Vec<(u32, u32, u8, u8)> {
+    let c = chunk(dxbc, tag);
+    let u32_at = |o: usize| u32::from_le_bytes(c[o..o + 4].try_into().unwrap());
+    (0..u32_at(0) as usize)
+        .map(|i| {
+            let e = 8 + i * 24;
+            (u32_at(e + 16), u32_at(e + 8), c[e + 20], c[e + 21])
+        })
+        .collect()
+}
+
+/// Mesa sends no signature block: the device derives the signatures from
+/// the declarations, matching what fxc puts into ISGN/OSGN.
+#[test]
+fn signatures_from_declarations_match_fxc() {
+    let vs = "struct O { float4 pos : SV_Position; float4 a : TEXCOORD0; float4 b : TEXCOORD1; };
+              O main(float4 p : P0, float4 c : C1, uint id : SV_VertexID) { O o; o.pos = p; o.a = c * id; o.b = c; return o; }";
+    let ps = "float4 main(float4 pos : SV_Position, float4 a : TEXCOORD0, float4 b : TEXCOORD1, bool front : SV_IsFrontFace,
+              out float4 c1 : SV_Target1, out float d : SV_Depth) : SV_Target0 { c1 = b; d = pos.z; return front ? a : b; }";
+    for (src, target, ty) in [(vs, s!("vs_4_0"), shader_type::VS), (ps, s!("ps_4_0"), shader_type::PS)] {
+        let fxc = compile(src, target);
+        let ours = dxbc::from_vgpu10(ty, &shdr(&fxc)).unwrap();
+        let used = |v: Vec<(u32, u32, u8, u8)>| v.into_iter().map(|(r, s, _, rw)| (r, s, rw)).collect::<Vec<_>>();
+        let written = |v: Vec<(u32, u32, u8, u8)>| v.into_iter().map(|(r, s, m, _)| (r, s, m)).collect::<Vec<_>>();
+        // Inputs: the declared (used) components; outputs: the full mask.
+        assert_eq!(used(signature(&ours, b"ISGN")), used(signature(&fxc, b"ISGN")), "inputs of {src}");
+        assert_eq!(written(signature(&ours, b"OSGN")), written(signature(&fxc, b"OSGN")), "outputs of {src}");
+    }
 }
 
 /// Tokens followed by an SVGA signature block: entries are
@@ -95,10 +131,100 @@ impl Guest {
     }
 }
 
+/// Shaders of many sizes, so every way the last MD5 block can end is hit.
 #[test]
 fn checksum_matches_fxc() {
-    let blob = compile("float4 main(float2 p : ATTRIB0) : SV_Position { return float4(p, 0, 1); }", s!("vs_4_0"));
-    assert_eq!(blob[4..20], dxbc::checksum(&blob), "DXBC checksum differs from fxc's");
+    let mut tails = std::collections::BTreeSet::new();
+    // Instruction count and semantic name length vary the size in 4-byte steps.
+    for (n, name) in (1..12).flat_map(|n| (1..9).map(move |l| (n, "P".repeat(l)))) {
+        let body: String = (0..n).map(|i| format!("p = p * {i}.5 + p.yzwx;")).collect();
+        let blob = compile(&format!("float4 main(float4 p : {name}) : SV_Position {{ {body} return p; }}"), s!("vs_4_0"));
+        tails.insert((blob.len() - 20) % 64);
+        assert_eq!(blob[4..20], dxbc::checksum(&blob), "DXBC checksum differs from fxc's ({} bytes)", blob.len());
+    }
+    assert!(tails.iter().any(|&t| t >= 56), "no shader ends its last block late: {tails:?}");
+}
+
+/// A textured full-screen quad: shader resource view, sampler and the
+/// varyings between the stages, with shaders as Mesa sends them (tokens
+/// only, signatures from the declarations).
+#[test]
+fn texture_sampling() {
+    let renderer = match vc_svga3d::create_renderer() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+    };
+    let mut g = Guest { dev: Svga3d::new(Some(renderer)), mem: VecMem::new(1 << 20) };
+    let (rt, vb, tex) = (10, 11, 12);
+    g.mob(1, 16, 64 * 64 * 4);
+    g.mob(2, 32, 4096);
+    g.mob(3, 33, 4096);
+    g.mob(4, 34, 2 * 4096);
+    // A quad as triangle fan (as Mesa draws them; D3D11 has no fans).
+    let verts: [f32; 8] = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0];
+    g.mem.write(32 * PAGE, &verts.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>());
+    // 2x2 R8G8B8A8_UNORM texture: red, green / blue, white (row 0 first).
+    g.mem.write(33 * PAGE, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+
+    g.surface(rt, sf::BIND_RENDER_TARGET | sf::BIND_SHADER_RESOURCE, 141, (64, 64), 1);
+    g.surface(vb, sf::BIND_VERTEX_BUFFER, 37, (32, 1), 2);
+    g.surface(tex, sf::BIND_SHADER_RESOURCE, 68, (2, 2), 3);
+
+    let vs = shdr(&compile(
+        "struct O { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+         O main(float2 p : ATTRIB0) { O o; o.pos = float4(p, 0, 1); o.uv = p * 0.5 + 0.5; return o; }",
+        s!("vs_4_0"),
+    ));
+    let ps = shdr(&compile(
+        "Texture2D t : register(t0); SamplerState s : register(s0);
+         float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return t.Sample(s, uv); }",
+        s!("ps_4_0"),
+    ));
+    g.mem.write(34 * PAGE, &vs);
+    g.mem.write(35 * PAGE, &ps);
+
+    g.run(cmd::DX_DEFINE_CONTEXT, &[CID]);
+    g.run(cmd::DX_DEFINE_SHADER, &[0, shader_type::VS, vs.len() as u32]);
+    g.run(cmd::DX_BIND_SHADER, &[CID, 0, 4, 0]);
+    g.run(cmd::DX_DEFINE_SHADER, &[1, shader_type::PS, ps.len() as u32]);
+    g.run(cmd::DX_BIND_SHADER, &[CID, 1, 4, 4096]);
+    g.run(cmd::DX_DEFINE_RENDERTARGET_VIEW, &[0, rt, 141, 3, 0, 0, 1]);
+    // SRV 0: TEXTURE2D, mip 0, 1 mip level.
+    g.run(cmd::DX_DEFINE_SHADERRESOURCE_VIEW, &[0, tex, 68, 3, 0, 0, 1, 1]);
+    // Sampler 0: point filtering, clamp, LOD 0..1000.
+    let mut sampler = vec![0u8; 44];
+    sampler[8..11].copy_from_slice(&[3, 3, 3]);
+    sampler[16] = 1;
+    sampler[40..44].copy_from_slice(&1000.0f32.to_le_bytes());
+    g.run_bytes(cmd::DX_DEFINE_SAMPLER_STATE, &sampler);
+    g.run(cmd::DX_DEFINE_ELEMENTLAYOUT, &[0, 0, 0, 125, 0, 0, 0]);
+
+    g.run(cmd::DX_SET_SHADER, &[0, shader_type::VS]);
+    g.run(cmd::DX_SET_SHADER, &[1, shader_type::PS]);
+    g.run(cmd::DX_SET_SHADER_RESOURCES, &[0, shader_type::PS, 0]);
+    g.run(cmd::DX_SET_SAMPLERS, &[0, shader_type::PS, 0]);
+    g.run(cmd::DX_SET_INPUT_LAYOUT, &[0]);
+    g.run(cmd::DX_SET_VERTEX_BUFFERS, &[0, vb, 8, 0]);
+    g.run(cmd::DX_SET_TOPOLOGY, &[6]);
+    g.run(cmd::DX_SET_RENDERTARGETS, &[INVALID_ID, 0]);
+    let vp = [0.0f32, 0.0, 64.0, 64.0, 0.0, 1.0];
+    g.run(cmd::DX_SET_VIEWPORTS, &[0, vp[0].to_bits(), vp[1].to_bits(), vp[2].to_bits(), vp[3].to_bits(), vp[4].to_bits(), vp[5].to_bits()]);
+    g.run(cmd::DX_DRAW, &[4, 0]);
+
+    g.run(cmd::DEFINE_GB_SCREENTARGET, &[0, 64, 64, 0, 0, 1, 0]);
+    g.run(cmd::BIND_GB_SCREENTARGET, &[0, rt, 0, 0]);
+    let key = g.dev.primary().unwrap();
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    g.dev.read_rect(&key, &g.mem, (0, 0, 64, 64), &mut rgba);
+    let px = |x: usize, y: usize| rgba[(y * 64 + x) * 4..][..4].to_vec();
+    // Screen y grows downwards, uv.y upwards: the bottom row of the screen shows texel row 0.
+    assert_eq!(px(8, 56), [255, 0, 0, 255], "bottom left: red");
+    assert_eq!(px(56, 56), [0, 255, 0, 255], "bottom right: green");
+    assert_eq!(px(8, 8), [0, 0, 255, 255], "top left: blue");
+    assert_eq!(px(56, 8), [255, 255, 255, 255], "top right: white");
 }
 
 #[test]
@@ -134,8 +260,8 @@ fn triangle_reaches_guest_memory() {
     // Shaders, as a guest driver would put them into a MOB.
     let vs = shdr(&compile("float4 main(float2 p : ATTRIB0) : SV_Position { return float4(p, 0, 1); }", s!("vs_4_0")));
     let ps = shdr(&compile("cbuffer c : register(b0) { float4 color; }; float4 main() : SV_Target { return color; }", s!("ps_4_0")));
+    // The vertex shader with a signature block, the pixel shader without (as Mesa sends it).
     let vs = guest_shader(&vs, &[(0, 0, 0x3)], &[(0, 1, 0xF)]);
-    let ps = guest_shader(&ps, &[], &[(0, 0, 0xF)]);
     g.mem.write(34 * PAGE, &vs);
     g.mem.write(35 * PAGE, &ps);
 

@@ -73,6 +73,8 @@ struct HostSurface {
     multisampled: bool,
     /// A depth/stencil format (copies and uploads take whole subresources).
     depth_format: bool,
+    /// D3D11 bind flags (diagnostics).
+    bind: u32,
 }
 
 impl HostSurface {
@@ -112,6 +114,10 @@ pub struct D3d11Renderer {
     constant_buffers: HashMap<(usize, usize), (ID3D11Buffer, u32)>,
     /// CPU-accessible copies of one subresource, by resource kind and size.
     staging: HashMap<(u8, u32, u32, u32, u32), ID3D11Resource>,
+    /// `CheckFormatSupport` flags of whole typeless families.
+    family_caps: HashMap<u32, u32>,
+    /// Index buffer for triangle fans drawn as lists, with its size.
+    fan_buffer: Option<(ID3D11Buffer, u32)>,
 }
 
 // SAFETY: the device is free-threaded; the immediate context is only used
@@ -167,12 +173,26 @@ impl D3d11Renderer {
             contexts: HashMap::new(),
             constant_buffers: HashMap::new(),
             staging: HashMap::new(),
+            family_caps: HashMap::new(),
+            fan_buffer: None,
         }
     }
 
     fn support(&self, d: u32) -> u32 {
         // SAFETY: plain query.
         unsafe { self.device.CheckFormatSupport(fmt(d)) }.unwrap_or(0)
+    }
+
+    /// What any format of `d`'s typeless family supports: a typeless
+    /// resource can be bound wherever one of its typed views can.
+    fn family_support(&mut self, d: u32) -> u32 {
+        let family = format::typeless(d);
+        if let Some(&s) = self.family_caps.get(&family) {
+            return s;
+        }
+        let s = (1..=115).filter(|&f| format::typeless(f) == family).fold(self.support(d), |acc, f| acc | self.support(f));
+        self.family_caps.insert(family, s);
+        s
     }
 
     fn surface(&self, sid: u32) -> HostResult<&HostSurface> {
@@ -356,7 +376,9 @@ impl D3d11Renderer {
                         _ => return Err("depth/stencil view of a buffer or volume".into()),
                     }
                     let mut view = None;
-                    self.device.CreateDepthStencilView(res, Some(&d), Some(&mut view)).map_err(|e| err("depth/stencil view", e))?;
+                    self.device.CreateDepthStencilView(res, Some(&d), Some(&mut view)).map_err(|e| {
+                        err(&format!("depth/stencil view {v:?} on {:?} resource format {} bind {:#x} ({} slices)", hs.dim, hs.format, hs.bind, hs.slices), e)
+                    })?;
                     Ok(view.unwrap().cast().unwrap())
                 }
                 _ => {
@@ -599,6 +621,94 @@ impl D3d11Renderer {
     }
 }
 
+/// `SVGA3D_PRIMITIVE_TRIANGLEFAN`
+const TRIANGLEFAN: u32 = 6;
+
+/// Triangle list indices of a fan over `vertices` (in fan order).
+fn fan_list(vertices: &[u32]) -> Vec<u32> {
+    (1..vertices.len().saturating_sub(1)).flat_map(|i| [vertices[0], vertices[i], vertices[i + 1]]).collect()
+}
+
+impl D3d11Renderer {
+    /// Turns a draw of a triangle fan into an indexed draw of a triangle
+    /// list; returns the new call and the index buffer that holds the list.
+    fn fan_to_list(&mut self, st: &PipelineState, call: DrawCall) -> HostResult<(DrawCall, Option<ID3D11Buffer>)> {
+        let (indices, call) = match call {
+            DrawCall::Draw { vertex_count, start_vertex } => {
+                let list = fan_list(&(start_vertex..start_vertex + vertex_count).collect::<Vec<_>>());
+                let n = list.len() as u32;
+                (list, DrawCall::Indexed { index_count: n, start_index: 0, base_vertex: 0 })
+            }
+            DrawCall::Instanced { vertex_count, instance_count, start_vertex, start_instance } => {
+                let list = fan_list(&(start_vertex..start_vertex + vertex_count).collect::<Vec<_>>());
+                let n = list.len() as u32;
+                (list, DrawCall::IndexedInstanced { index_count: n, instance_count, start_index: 0, base_vertex: 0, start_instance })
+            }
+            DrawCall::Indexed { index_count, start_index, base_vertex } => {
+                let list = fan_list(&self.read_indices(st, start_index, index_count)?);
+                let n = list.len() as u32;
+                (list, DrawCall::Indexed { index_count: n, start_index: 0, base_vertex })
+            }
+            DrawCall::IndexedInstanced { index_count, instance_count, start_index, base_vertex, start_instance } => {
+                let list = fan_list(&self.read_indices(st, start_index, index_count)?);
+                let n = list.len() as u32;
+                (list, DrawCall::IndexedInstanced { index_count: n, instance_count, start_index: 0, base_vertex, start_instance })
+            }
+        };
+        if indices.is_empty() {
+            return Ok((call, None));
+        }
+        let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let size = bytes.len() as u32;
+        let buf = match &self.fan_buffer {
+            Some((b, cap)) if *cap >= size => b.clone(),
+            _ => {
+                let cap = size.next_power_of_two().max(4096);
+                let desc = D3D11_BUFFER_DESC { ByteWidth: cap, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_INDEX_BUFFER.0 as u32, ..Default::default() };
+                let mut b = None;
+                // SAFETY: complete descriptor.
+                unsafe { self.device.CreateBuffer(&desc, None, Some(&mut b)) }.map_err(|e| err("fan index buffer", e))?;
+                let b = b.unwrap();
+                self.fan_buffer = Some((b.clone(), cap));
+                b
+            }
+        };
+        let bx = D3D11_BOX { left: 0, right: size, top: 0, bottom: 1, front: 0, back: 1 };
+        // SAFETY: `bytes` holds `size` bytes.
+        unsafe { self.ctx.UpdateSubresource(&buf, 0, Some(&bx), bytes.as_ptr() as *const _, size, size) };
+        Ok((call, Some(buf)))
+    }
+
+    /// `count` indices from `start` of the bound index buffer (read back from the host).
+    fn read_indices(&mut self, st: &PipelineState, start: u32, count: u32) -> HostResult<Vec<u32>> {
+        let wide = st.index_format == 77;
+        let size = if wide { 4 } else { 2 };
+        let hs = self.surface(st.index_buffer)?;
+        let res = hs.res.clone();
+        let begin = st.index_offset as u64 + start as u64 * size;
+        let end = (begin + count as u64 * size).min(hs.width as u64);
+        if begin >= end {
+            return Ok(Vec::new());
+        }
+        let staging = self.staging_for(st.index_buffer, 0)?;
+        let bx = D3D11_BOX { left: begin as u32, right: end as u32, top: 0, bottom: 1, front: 0, back: 1 };
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the box lies inside the buffer; the staging copy has its size.
+        let data = unsafe {
+            self.ctx.CopySubresourceRegion(&staging, 0, begin as u32, 0, 0, &res, 0, Some(&bx));
+            self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).map_err(|e| err("map indices", e))?;
+            let data = std::slice::from_raw_parts((m.pData as *const u8).add(begin as usize), (end - begin) as usize).to_vec();
+            self.ctx.Unmap(&staging, 0);
+            data
+        };
+        Ok(if wide {
+            data.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        } else {
+            data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect()
+        })
+    }
+}
+
 fn topology(t: u32) -> D3D_PRIMITIVE_TOPOLOGY {
     D3D_PRIMITIVE_TOPOLOGY(match t {
         1 => 4,  // triangle list
@@ -624,7 +734,13 @@ impl Renderer for D3d11Renderer {
             return dxfmt::SUPPORTED | dxfmt::DX_VERTEX_BUFFER;
         }
         let Some(d) = format::to_dxgi(svga) else { return 0 };
-        let s = self.support(host_format(d));
+        let d = host_format(d);
+        // A typeless format can do what its typed views can.
+        let s = if format::typeless(d) == d {
+            (1..=115).filter(|&f| format::typeless(f) == d).fold(self.support(d), |acc, f| acc | self.support(f))
+        } else {
+            self.support(d)
+        };
         if s == 0 {
             return 0;
         }
@@ -651,7 +767,7 @@ impl Renderer for D3d11Renderer {
         self.destroy_surface(sid);
         let dim = s.dimension();
         let usage = D3D11_USAGE_DEFAULT;
-        let (res, format): (ID3D11Resource, u32) = if dim == Dimension::Buffer {
+        let (res, format, bind): (ID3D11Resource, u32, u32) = if dim == Dimension::Buffer {
             let mut bind = 0;
             for (flag, b) in [
                 (sf::BIND_VERTEX_BUFFER | sf::HINT_VERTEXBUFFER, D3D11_BIND_VERTEX_BUFFER),
@@ -671,10 +787,10 @@ impl Renderer for D3d11Renderer {
             let mut b = None;
             // SAFETY: complete descriptor.
             unsafe { self.device.CreateBuffer(&desc, None, Some(&mut b)) }.map_err(|e| err("buffer", e))?;
-            (b.unwrap().cast().unwrap(), dxgi::UNKNOWN)
+            (b.unwrap().cast().unwrap(), dxgi::UNKNOWN, bind)
         } else {
             let typed = format::to_dxgi(s.format).map(host_format).ok_or_else(|| format!("surface format {} not supported by the host", s.format))?;
-            let support = self.support(typed);
+            let support = self.family_support(typed);
             let has = |f: D3D11_FORMAT_SUPPORT| support & f.0 as u32 != 0;
             let mut bind = 0;
             if s.flags & (sf::BIND_SHADER_RESOURCE | sf::HINT_TEXTURE) != 0 && (has(D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) || has(D3D11_FORMAT_SUPPORT_SHADER_LOAD)) {
@@ -751,7 +867,7 @@ impl Renderer for D3d11Renderer {
                     }
                 }
             };
-            (res, format)
+            (res, format, bind)
         };
         let depth_format = format::is_depth(format::to_dxgi(s.format).unwrap_or(0));
         self.surfaces.insert(
@@ -767,6 +883,7 @@ impl Renderer for D3d11Renderer {
                 cube: s.is_cube(),
                 multisampled: s.flags & sf::MULTISAMPLE != 0 && s.samples > 1,
                 depth_format,
+                bind,
             },
         );
         Ok(())
@@ -933,6 +1050,8 @@ impl Renderer for D3d11Renderer {
     }
 
     fn draw(&mut self, cid: u32, st: &PipelineState, call: DrawCall) -> HostResult {
+        // D3D11 has no triangle fans: draw them as indexed triangle lists.
+        let (call, fan_indices) = if st.topology == TRIANGLEFAN { self.fan_to_list(st, call)? } else { (call, None) };
         let vs_id = st.shaders[shader_type::VS as usize - 1];
         let il = self.input_layout(cid, st.input_layout, vs_id)?;
 
@@ -941,8 +1060,15 @@ impl Renderer for D3d11Renderer {
         let vbs: Vec<Option<ID3D11Buffer>> = bound.iter().map(|v| self.surfaces.get(&v.sid).and_then(|s| s.res.cast::<ID3D11Buffer>().ok())).collect();
         let strides: Vec<u32> = bound.iter().map(|v| v.stride).collect();
         let offsets: Vec<u32> = bound.iter().map(|v| v.offset).collect();
-        let ib = self.surfaces.get(&st.index_buffer).and_then(|s| s.res.cast::<ID3D11Buffer>().ok());
-        let index_format = if st.index_format == 77 { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R16_UINT };
+        let (ib, index_format, index_offset) = match fan_indices {
+            Some(ib) => (Some(ib), DXGI_FORMAT_R32_UINT, 0),
+            None => (
+                self.surfaces.get(&st.index_buffer).and_then(|s| s.res.cast::<ID3D11Buffer>().ok()),
+                if st.index_format == 77 { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R16_UINT },
+                st.index_offset,
+            ),
+        };
+        let topology = if st.topology == TRIANGLEFAN { D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST } else { topology(st.topology) };
 
         // Constant buffers of the bound stages
         let mut cbs: Vec<Vec<Option<ID3D11Buffer>>> = Vec::new();
@@ -1005,8 +1131,8 @@ impl Renderer for D3d11Renderer {
             if !vbs.is_empty() {
                 ctx.IASetVertexBuffers(0, vbs.len() as u32, Some(vbs.as_ptr()), Some(strides.as_ptr()), Some(offsets.as_ptr()));
             }
-            ctx.IASetIndexBuffer(ib.as_ref(), index_format, st.index_offset);
-            ctx.IASetPrimitiveTopology(topology(st.topology));
+            ctx.IASetIndexBuffer(ib.as_ref(), index_format, index_offset);
+            ctx.IASetPrimitiveTopology(topology);
             ctx.VSSetShader(vs.as_ref(), None);
             ctx.PSSetShader(ps.as_ref(), None);
             ctx.GSSetShader(gs.as_ref(), None);

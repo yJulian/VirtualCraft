@@ -85,7 +85,11 @@ pub fn from_vgpu10(ty: u32, code: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err("shader length token");
     }
     let tokens = &code[..len * 4];
-    let (inputs, outputs) = parse_signatures(&code[len * 4..]).ok_or("shader signatures")?;
+    // Without a signature block (Mesa sends none) the declarations tell.
+    let (inputs, outputs) = match parse_signatures(&code[len * 4..]) {
+        Some(sigs) => sigs,
+        None => declared_signatures(tokens).ok_or("shader declarations")?,
+    };
     let ps = ty == shader_type::PS;
     let chunks: [(&[u8; 4], Vec<u8>); 3] = [
         (b"ISGN", signature_chunk(&inputs, false, ps)),
@@ -113,6 +117,80 @@ fn parse_signatures(sig: &[u8]) -> Option<(Vec<SigEntry>, Vec<SigEntry>)> {
     Some((inputs, outputs))
 }
 
+/// SM4 opcodes (`D3D10_SB_OPCODE_TYPE`) of the declarations that make up
+/// the signatures.
+mod op {
+    pub const CUSTOMDATA: u32 = 53;
+    pub const DCL_INPUT: u32 = 95;
+    pub const DCL_INPUT_SGV: u32 = 96;
+    pub const DCL_INPUT_SIV: u32 = 97;
+    pub const DCL_INPUT_PS_SGV: u32 = 99;
+    pub const DCL_INPUT_PS_SIV: u32 = 100;
+    pub const DCL_OUTPUT: u32 = 101;
+    pub const DCL_OUTPUT_SGV: u32 = 102;
+    pub const DCL_OUTPUT_SIV: u32 = 103;
+
+    /// Operand types
+    pub const OPERAND_INPUT: u32 = 1;
+    pub const OPERAND_OUTPUT: u32 = 2;
+    pub const OPERAND_OUTPUT_DEPTH: u32 = 12;
+}
+
+/// Input and output signatures from the `dcl_input*`/`dcl_output*`
+/// declarations of a token stream (`None` if it is malformed).
+fn declared_signatures(tokens: &[u8]) -> Option<(Vec<SigEntry>, Vec<SigEntry>)> {
+    let words: Vec<u32> = tokens.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    let mut i = 2;
+    while i < words.len() {
+        let t = words[i];
+        let opcode = t & 0x7FF;
+        let len = if opcode == op::CUSTOMDATA { *words.get(i + 1)? as usize } else { ((t >> 24) & 0x7F) as usize };
+        let instr = words.get(i..i.checked_add(len)?)?;
+        if len == 0 {
+            return None;
+        }
+        if (op::DCL_INPUT..=op::DCL_OUTPUT_SIV).contains(&opcode) {
+            let operand = *instr.get(1)?;
+            // An extended operand token follows the operand token.
+            let index_at = if operand >> 31 != 0 { 3 } else { 2 };
+            let kind = (operand >> 12) & 0xFF;
+            let dims = (operand >> 20) & 3;
+            // Four components with a component mask; otherwise all of them.
+            let mask = if operand & 3 == 2 && (operand >> 2) & 3 == 0 { (operand >> 4) & 0xF } else { 0xF };
+            let semantic = match opcode {
+                op::DCL_INPUT_SGV | op::DCL_INPUT_SIV | op::DCL_INPUT_PS_SGV | op::DCL_INPUT_PS_SIV | op::DCL_OUTPUT_SGV | op::DCL_OUTPUT_SIV => {
+                    *instr.last()?
+                }
+                _ => NAME_UNDEFINED,
+            };
+            let entry = match (kind, dims) {
+                // GS inputs are v[vertex][register]: the last index is the register.
+                (op::OPERAND_INPUT | op::OPERAND_OUTPUT, 1 | 2) => {
+                    SigEntry { register: *instr.get(index_at + dims as usize - 1)?, semantic, mask, component_type: 0 }
+                }
+                (op::OPERAND_OUTPUT_DEPTH, _) => SigEntry { register: u32::MAX, semantic, mask: 1, component_type: 0 },
+                // Inputs without a register (primitive id in the GS, ...) are not in signatures.
+                _ => {
+                    i += len;
+                    continue;
+                }
+            };
+            let list = if opcode >= op::DCL_OUTPUT { &mut outputs } else { &mut inputs };
+            // Several declarations of one register (packed components) are one element.
+            match list.iter_mut().find(|e: &&mut SigEntry| e.register == entry.register && e.semantic == entry.semantic) {
+                Some(e) => e.mask |= entry.mask,
+                None => list.push(entry),
+            }
+        }
+        i += len;
+    }
+    for list in [&mut inputs, &mut outputs] {
+        list.sort_by_key(|e| e.register);
+    }
+    Some((inputs, outputs))
+}
+
 /// An `ISGN`/`OSGN` chunk body.
 fn signature_chunk(entries: &[SigEntry], output: bool, pixel_shader: bool) -> Vec<u8> {
     let mut names: Vec<&str> = Vec::new();
@@ -132,6 +210,8 @@ fn signature_chunk(entries: &[SigEntry], output: bool, pixel_shader: bool) -> Ve
         if !names.contains(&name) {
             names.push(name);
         }
+        // Like fxc: pixel shader outputs are identified by name only.
+        let sysval = if matches!(sysval, NAME_TARGET | NAME_DEPTH) { NAME_UNDEFINED } else { sysval };
         let component = match (e.component_type, sysval) {
             // array indices, vertex/primitive/instance id, front face, sample index
             (0, 4..=10) => COMPONENT_UINT32,
@@ -212,8 +292,8 @@ pub fn checksum(dxbc: &[u8]) -> [u8; 16] {
         block[..rest.len()].copy_from_slice(rest);
         block[rest.len()] = 0x80;
         md5_block(&mut state, &block);
-        // The second block keeps bytes 56..60 of the first one.
-        block[..56].fill(0);
+        // The second block holds only the bit counts.
+        block.fill(0);
         tail(&mut block);
         md5_block(&mut state, &block);
     } else {
@@ -306,6 +386,12 @@ mod tests {
         let text = String::from_utf8_lossy(&dxbc);
         assert!(text.contains("SV_Position") && text.contains("SV_Target") && text.contains("SV_Depth"));
         assert!(from_vgpu10(shader_type::VS, &code).is_err());
-        assert!(from_vgpu10(shader_type::PS, &code[..12]).is_err());
+        // Without the signature block the (empty) declarations are used;
+        // a token stream shorter than its length token is an error.
+        assert!(from_vgpu10(shader_type::PS, &code[..8]).is_ok());
+        assert!(from_vgpu10(shader_type::PS, &code[..4]).is_err());
+        let mut short = code[..8].to_vec();
+        short[4] = 3;
+        assert!(from_vgpu10(shader_type::PS, &short).is_err());
     }
 }

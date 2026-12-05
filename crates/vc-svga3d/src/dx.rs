@@ -405,6 +405,18 @@ impl Svga3d {
                     self.write_query(b.u32(0)?, qid, mem)?;
                 }
             }
+            cmd::DX_PRED_COPY_REGION
+            | cmd::DX_PRED_COPY
+            | cmd::DX_PRESENTBLT
+            | cmd::DX_BUFFER_COPY
+            | cmd::DX_SURFACE_COPY_AND_READBACK
+            | cmd::DX_UPDATE_SUBRESOURCE
+            | cmd::DX_BUFFER_UPDATE
+            | cmd::DX_READBACK_SUBRESOURCE
+            | cmd::DX_INVALIDATE_SUBRESOURCE
+            | cmd::DX_TRANSFER_FROM_BUFFER
+            | cmd::DX_PRED_TRANSFER_FROM_BUFFER
+            | cmd::DX_HINT => self.surface_command(id, b, mem)?,
             _ => {
                 let cid = dx_cid.ok_or(CmdError::NoContext)?;
                 let mut ctx = self.contexts.remove(&cid).ok_or(CmdError::NoObject { what: "DX context", id: cid })?;
@@ -429,7 +441,14 @@ impl Svga3d {
         let code = self.mob(mobid)?.read_vec(mem, offset as u64, size as usize)?;
         let container = dxbc::from_vgpu10(ty, &code).map_err(CmdError::Invalid)?;
         let r = self.renderer.as_mut().ok_or(CmdError::Invalid("DX context without 3D support"))?;
-        r.define(cid, shid, DxObject::Shader { stage: ty, dxbc: &container }).map_err(CmdError::Host)?;
+        if let Err(e) = r.define(cid, shid, DxObject::Shader { stage: ty, dxbc: &container }) {
+            // VC_SVGA3D_DUMP=<dir>: keep shaders the host rejects, for analysis.
+            if let Some(dir) = std::env::var_os("VC_SVGA3D_DUMP") {
+                let path = std::path::Path::new(&dir).join(format!("shader-{cid}-{shid}.dxbc"));
+                let _ = std::fs::write(&path, &container);
+            }
+            return Err(CmdError::Host(e));
+        }
         self.context_mut(cid)?.shaders.get_mut(&shid).expect("checked above").dxbc = Some(container);
         Ok(())
     }
@@ -493,6 +512,55 @@ impl Svga3d {
         Ok(())
     }
 
+    /// DX commands that only use surfaces. The guest driver also sends them
+    /// outside DX contexts (e.g. vmwgfx's dirty tracking uploads).
+    fn surface_command(&mut self, id: u32, b: &Body, mem: &dyn GuestMem) -> CmdResult {
+        match id {
+        cmd::DX_PRED_COPY_REGION => {
+            let (dst, dst_sub, src, src_sub) = (b.u32(0)?, b.u32(4)?, b.u32(8)?, b.u32(12)?);
+            let bx = Box3 { x: b.u32(40)?, y: b.u32(44)?, z: b.u32(48)?, w: b.u32(28)?, h: b.u32(32)?, d: b.u32(36)? };
+            self.copy_region((dst, dst_sub, (b.u32(16)?, b.u32(20)?, b.u32(24)?)), (src, src_sub, bx), mem)?;
+        }
+        cmd::DX_PRED_COPY => self.whole_surface_copy(b.u32(4)?, b.u32(0)?, mem)?,
+        cmd::DX_PRESENTBLT => {
+            let (src, src_sub, dst, dst_sub) = (b.u32(0)?, b.u32(4)?, b.u32(8)?, b.u32(12)?);
+            let (sb, db) = (read_box(b, 16)?, read_box(b, 40)?);
+            if (sb.w, sb.h, sb.d) == (db.w, db.h, db.d) {
+                self.copy_region((dst, dst_sub, (db.x, db.y, db.z)), (src, src_sub, sb), mem)?;
+            } else {
+                self.unsupported(id);
+            }
+        }
+        cmd::DX_BUFFER_COPY => {
+            let (dst, src, dst_x, src_x, width) = (b.u32(0)?, b.u32(4)?, b.u32(8)?, b.u32(12)?, b.u32(16)?);
+            let bx = Box3 { x: src_x, y: 0, z: 0, w: width, h: 1, d: 1 };
+            self.copy_region((dst, 0, (dst_x, 0, 0)), (src, 0, bx), mem)?;
+        }
+        cmd::DX_SURFACE_COPY_AND_READBACK => {
+            let (src, dst) = (b.u32(0)?, b.u32(4)?);
+            let bx = Box3 { x: b.u32(32)?, y: b.u32(36)?, z: b.u32(40)?, w: b.u32(20)?, h: b.u32(24)?, d: b.u32(28)? };
+            self.copy_region((dst, 0, (b.u32(8)?, b.u32(12)?, b.u32(16)?)), (src, 0, bx), mem)?;
+            self.readback(dst, 0, None, mem)?;
+        }
+        // Transfers
+        cmd::DX_UPDATE_SUBRESOURCE => {
+            let (sid, sub) = (b.u32(0)?, b.u32(4)?);
+            self.upload(sid, sub, Some(read_box(b, 8)?), mem)?;
+        }
+        cmd::DX_BUFFER_UPDATE => {
+            let (sid, x, w) = (b.u32(0)?, b.u32(4)?, b.u32(8)?);
+            self.upload(sid, 0, Some(Box3 { x, y: 0, z: 0, w, h: 1, d: 1 }), mem)?;
+        }
+        cmd::DX_READBACK_SUBRESOURCE => self.readback(b.u32(0)?, b.u32(4)?, None, mem)?,
+        cmd::DX_TRANSFER_FROM_BUFFER | cmd::DX_PRED_TRANSFER_FROM_BUFFER => self.transfer_from_buffer(b, mem)?,
+
+
+            cmd::DX_INVALIDATE_SUBRESOURCE | cmd::DX_HINT => {}
+            _ => unreachable!("dispatched by execute_dx"),
+        }
+        Ok(())
+    }
+
     fn execute_in_context(&mut self, cid: u32, ctx: &mut DxContext, id: u32, b: &Body, mem: &dyn GuestMem) -> CmdResult {
         let st = &mut ctx.state;
         match id {
@@ -541,6 +609,7 @@ impl Svga3d {
             }
             cmd::DX_SET_TOPOLOGY => {
                 let t = b.u32(0)?;
+                // 6 (triangle fan) is drawn as a list by the renderer.
                 if !(1..=10).contains(&t) {
                     return Err(CmdError::Invalid("topology"));
                 }
@@ -574,7 +643,7 @@ impl Svga3d {
                     .collect::<CmdResult<_>>()?;
                 st.scissors.truncate(proto::MAX_VIEWPORTS);
             }
-            cmd::DX_SET_PREDICATION | cmd::DX_HINT | cmd::DX_INVALIDATE_SUBRESOURCE => {}
+            cmd::DX_SET_PREDICATION => {}
             cmd::DX_SET_SOTARGETS => {
                 if b.records(4, 12)?.any(|r| r.u32(0).is_ok_and(|sid| sid != INVALID_ID)) {
                     self.unsupported(id);
@@ -631,32 +700,6 @@ impl Svga3d {
                 r.clear_depth_stencil(cid, view, (flags >> 1) & 3, depth, stencil as u8).map_err(CmdError::Host)?;
                 self.host_written(sid);
             }
-            cmd::DX_PRED_COPY_REGION => {
-                let (dst, dst_sub, src, src_sub) = (b.u32(0)?, b.u32(4)?, b.u32(8)?, b.u32(12)?);
-                let bx = Box3 { x: b.u32(40)?, y: b.u32(44)?, z: b.u32(48)?, w: b.u32(28)?, h: b.u32(32)?, d: b.u32(36)? };
-                self.copy_region((dst, dst_sub, (b.u32(16)?, b.u32(20)?, b.u32(24)?)), (src, src_sub, bx), mem)?;
-            }
-            cmd::DX_PRED_COPY => self.whole_surface_copy(b.u32(4)?, b.u32(0)?, mem)?,
-            cmd::DX_PRESENTBLT => {
-                let (src, src_sub, dst, dst_sub) = (b.u32(0)?, b.u32(4)?, b.u32(8)?, b.u32(12)?);
-                let (sb, db) = (read_box(b, 16)?, read_box(b, 40)?);
-                if (sb.w, sb.h, sb.d) == (db.w, db.h, db.d) {
-                    self.copy_region((dst, dst_sub, (db.x, db.y, db.z)), (src, src_sub, sb), mem)?;
-                } else {
-                    self.unsupported(id);
-                }
-            }
-            cmd::DX_BUFFER_COPY => {
-                let (dst, src, dst_x, src_x, width) = (b.u32(0)?, b.u32(4)?, b.u32(8)?, b.u32(12)?, b.u32(16)?);
-                let bx = Box3 { x: src_x, y: 0, z: 0, w: width, h: 1, d: 1 };
-                self.copy_region((dst, 0, (dst_x, 0, 0)), (src, 0, bx), mem)?;
-            }
-            cmd::DX_SURFACE_COPY_AND_READBACK => {
-                let (src, dst) = (b.u32(0)?, b.u32(4)?);
-                let bx = Box3 { x: b.u32(32)?, y: b.u32(36)?, z: b.u32(40)?, w: b.u32(20)?, h: b.u32(24)?, d: b.u32(28)? };
-                self.copy_region((dst, 0, (b.u32(8)?, b.u32(12)?, b.u32(16)?)), (src, 0, bx), mem)?;
-                self.readback(dst, 0, None, mem)?;
-            }
             cmd::DX_GENMIPS => {
                 let view = b.u32(0)?;
                 let sid = ctx.sr_views.get(&view).ok_or(CmdError::NoObject { what: "shader resource view", id: view })?.sid;
@@ -664,18 +707,6 @@ impl Svga3d {
                 r.generate_mips(cid, view).map_err(CmdError::Host)?;
                 self.host_written(sid);
             }
-
-            // Transfers
-            cmd::DX_UPDATE_SUBRESOURCE => {
-                let (sid, sub) = (b.u32(0)?, b.u32(4)?);
-                self.upload(sid, sub, Some(read_box(b, 8)?), mem)?;
-            }
-            cmd::DX_BUFFER_UPDATE => {
-                let (sid, x, w) = (b.u32(0)?, b.u32(4)?, b.u32(8)?);
-                self.upload(sid, 0, Some(Box3 { x, y: 0, z: 0, w, h: 1, d: 1 }), mem)?;
-            }
-            cmd::DX_READBACK_SUBRESOURCE => self.readback(b.u32(0)?, b.u32(4)?, None, mem)?,
-            cmd::DX_TRANSFER_FROM_BUFFER | cmd::DX_PRED_TRANSFER_FROM_BUFFER => self.transfer_from_buffer(b, mem)?,
 
             // Views
             cmd::DX_DEFINE_SHADERRESOURCE_VIEW => {

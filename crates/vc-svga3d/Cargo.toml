@@ -22,3 +22,6 @@ serde_json.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = ["Win32_Graphics_Direct3D_Fxc"] }
+
+[[example]]
+name = "dxbc_dump"
