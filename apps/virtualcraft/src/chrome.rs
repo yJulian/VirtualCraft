@@ -28,6 +28,32 @@ pub fn primary_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(Palette::ACCENT)
 }
 
+/// The accent button for the main action, glowing on hover: a soft accent
+/// halo around it and a lighter fill, both faded in and out.
+pub fn glow_button(ui: &mut egui::Ui, text: &str, min_size: Vec2) -> egui::Response {
+    // Hover of the previous frame drives the fade (the fill is chosen before
+    // the button exists).
+    let id = ui.next_auto_id();
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered() && r.enabled());
+    let t = ui.ctx().animate_bool_with_time(id.with("glow"), hovered, 0.18);
+    // A slot below the button for the halo, filled once its rect is known.
+    let halo = ui.painter().add(egui::Shape::Noop);
+    let fill = Palette::ACCENT.lerp_to_gamma(Color32::WHITE, 0.18 * t);
+    let button = egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(fill).min_size(min_size);
+    let resp = ui.add(button);
+    if t > 0.0 {
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: (26.0 * t) as u8,
+            spread: (2.0 * t) as u8,
+            color: Palette::ACCENT.gamma_multiply(0.85 * t),
+        };
+        let radius = ui.visuals().widgets.inactive.corner_radius;
+        ui.painter().set(halo, shadow.as_shape(resp.rect, radius));
+    }
+    resp
+}
+
 /// A button of a toggle group (chips, segmented choices). egui's own
 /// `Button::selected` draws the selected one with square corners, so the
 /// selected look is built here with the theme's rounding.

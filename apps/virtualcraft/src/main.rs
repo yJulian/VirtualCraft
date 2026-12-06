@@ -546,13 +546,14 @@ impl App {
                 // Search and "+ New" at the bottom; the VMs start right at the top.
                 // (Importing a package lives in the File menu, Ctrl+O.)
                 egui::TopBottomPanel::bottom("vm-list-actions")
-                    .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 2 }))
+                    // A little side margin, so the hover outline of the search field is not cut off.
+                    .frame(egui::Frame::new().inner_margin(egui::Margin { left: 2, right: 2, top: 8, bottom: 2 }))
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let new = chrome::primary_button("+ New").min_size(egui::vec2(0.0, 30.0));
-                                if ui.add(new).on_hover_text("Create a virtual machine (Ctrl+N)").clicked() {
+                                let new = chrome::glow_button(ui, "+ New", egui::vec2(0.0, 32.0));
+                                if new.on_hover_text("Create a virtual machine (Ctrl+N)").clicked() {
                                     action = Some(ListAction::New);
                                 }
                                 ui.add(
@@ -560,6 +561,8 @@ impl App {
                                         .hint_text(RichText::new("🔍 Search").color(Color32::from_gray(110)))
                                         .desired_width(ui.available_width())
                                         .background_color(chrome::Palette::PANEL)
+                                        .min_size(egui::vec2(0.0, 32.0))
+                                        .vertical_align(egui::Align::Center)
                                         .margin(egui::vec2(8.0, 6.0)),
                                 );
                             });
@@ -700,7 +703,8 @@ impl App {
             // Power: the one main action first, accent-colored.
             if !active {
                 if ui
-                    .add_enabled(!busy, chrome::primary_button("▶  Start").min_size(egui::vec2(96.0, 30.0)))
+                    .add_enabled_ui(!busy, |ui| chrome::glow_button(ui, "▶  Start", egui::vec2(96.0, 30.0)))
+                    .inner
                     .on_hover_text("Start the VM (double-click in the list does the same)")
                     .clicked()
                 {
@@ -716,7 +720,7 @@ impl App {
                     self.simple_action(ctx, vm.clone(), "Shut down", runtime::shutdown, "shutdown requested");
                 }
                 if paused {
-                    if ui.add(chrome::primary_button("▶  Resume")).clicked() {
+                    if chrome::glow_button(ui, "▶  Resume", egui::vec2(0.0, 30.0)).clicked() {
                         self.simple_action(ctx, vm.clone(), "Resume", runtime::resume, "resumed");
                     }
                 } else if ui.add_enabled(running, egui::Button::new("⏸  Pause")).clicked() {
@@ -1065,7 +1069,7 @@ impl App {
                             ui.label(RichText::new("The VM is powered off").size(18.0).strong());
                             ui.label(RichText::new("Its screen appears here once it runs.").color(chrome::Palette::WEAK));
                             ui.add_space(10.0);
-                            if ui.add(chrome::primary_button("▶  Start").min_size(egui::vec2(120.0, 34.0))).clicked() {
+                            if chrome::glow_button(ui, "▶  Start", egui::vec2(120.0, 34.0)).clicked() {
                                 self.start_vm(ctx, vm.clone(), false);
                             }
                         });
