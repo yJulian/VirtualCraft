@@ -543,26 +543,28 @@ impl App {
             .max_width((ctx.screen_rect().width() * 0.4).max(190.0))
             .frame(egui::Frame::new().fill(chrome::Palette::BG).inner_margin(egui::Margin { left: 10, right: 10, top: 10, bottom: 6 }))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Virtual machines").strong().size(15.0));
-                    ui.label(RichText::new(self.vms.len().to_string()).color(chrome::Palette::WEAK));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(chrome::primary_button("+ New")).on_hover_text("Create a virtual machine (Ctrl+N)").clicked() {
-                            action = Some(ListAction::New);
-                        }
-                        if ui.button("Import").on_hover_text("Import a .vcraft package (Ctrl+O) – or drop it onto the window").clicked() {
-                            action = Some(ListAction::Import);
-                        }
+                // Search and "+ New" at the bottom; the VMs start right at the top.
+                // (Importing a package lives in the File menu, Ctrl+O.)
+                egui::TopBottomPanel::bottom("vm-list-actions")
+                    .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 2 }))
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let new = chrome::primary_button("+ New").min_size(egui::vec2(0.0, 30.0));
+                                if ui.add(new).on_hover_text("Create a virtual machine (Ctrl+N)").clicked() {
+                                    action = Some(ListAction::New);
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.filter)
+                                        .hint_text(RichText::new("🔍 Search").color(Color32::from_gray(110)))
+                                        .desired_width(ui.available_width())
+                                        .background_color(chrome::Palette::PANEL)
+                                        .margin(egui::vec2(8.0, 6.0)),
+                                );
+                            });
+                        });
                     });
-                });
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text(RichText::new("🔍 Search").color(Color32::from_gray(110)))
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::vec2(8.0, 5.0)),
-                );
-                ui.add_space(6.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if self.vms.is_empty() {
                         ui.add_space(30.0);
@@ -659,7 +661,6 @@ impl App {
     fn list_action(&mut self, ctx: &egui::Context, action: ListAction) {
         match action {
             ListAction::New => self.open_create(),
-            ListAction::Import => self.pick_package(ctx),
             ListAction::Select(p) => self.select(p),
             ListAction::Tab(p, tab) => {
                 self.select(p);
@@ -1573,7 +1574,6 @@ fn banner(ui: &mut egui::Ui, color: Color32, icon: &str, text: &str) {
 /// What a click in the VM list asks for (applied after the list is drawn).
 enum ListAction {
     New,
-    Import,
     Select(PathBuf),
     Tab(PathBuf, Tab),
     Show(PathBuf),
