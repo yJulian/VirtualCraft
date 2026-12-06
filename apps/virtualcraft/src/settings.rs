@@ -263,7 +263,7 @@ impl SettingsEditor {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut d.cdrom, "CD/DVD");
                             ui.add_enabled(!d.cdrom, egui::Checkbox::new(&mut d.readonly, "read-only"));
-                            if ui.button("Detach").on_hover_text("The file is kept").clicked() {
+                            if ui.button("Detach").on_hover_text(if d.file.to_string_lossy().contains("unattend") { "Easy-install setup disc (holds the password): detach it once the installation is done. The file is kept in the unattend folder." } else { "The file is kept" }).clicked() {
                                 remove = Some(i);
                             }
                             let reason = if dirty {

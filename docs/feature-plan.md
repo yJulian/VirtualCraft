@@ -142,3 +142,4 @@ Conventions for everyone working on this:
   volume + kernel command line is not needed (Subiquity finds the volume).
 * The generated media is detached automatically after the first successful
   boot to the installed disk.
+* **Status (done)**: wizard card on Windows 11/10 and Ubuntu ISOs; setup disc `<bundle>/unattend/unattend.iso` attached as a read-only second CD (`vc-core/src/unattend.rs`, `iso9660.rs`). Windows edition comes from the key (generic Pro key by default); Ubuntu still asks "Continue with autoinstall?" once (no kernel command line control). Automatic detach was not implemented (no reliable install-done signal): the disc holds the password, so the wizard note and the Detach tooltip in Settings > Disks tell the user to detach it afterwards.
