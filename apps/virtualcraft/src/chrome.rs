@@ -37,19 +37,21 @@ pub fn glow_button(ui: &mut egui::Ui, text: &str, min_size: Vec2) -> egui::Respo
     let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered() && r.enabled());
     let t = ui.ctx().animate_bool_with_time(id.with("glow"), hovered, 0.18);
     // A slot below the button for the halo, filled once its rect is known.
-    let halo = ui.painter().add(egui::Shape::Noop);
-    let fill = Palette::ACCENT.lerp_to_gamma(Color32::WHITE, 0.18 * t);
+    // Its clip reaches past the surrounding panel, so the halo is not cut off.
+    let halo_painter = ui.painter().with_clip_rect(ui.clip_rect().expand(32.0));
+    let halo = halo_painter.add(egui::Shape::Noop);
+    let fill = Palette::ACCENT.lerp_to_gamma(Color32::WHITE, 0.14 * t);
     let button = egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(fill).min_size(min_size);
     let resp = ui.add(button);
     if t > 0.0 {
         let shadow = egui::epaint::Shadow {
             offset: [0, 0],
-            blur: (26.0 * t) as u8,
-            spread: (2.0 * t) as u8,
-            color: Palette::ACCENT.gamma_multiply(0.85 * t),
+            blur: (20.0 * t) as u8,
+            spread: (1.0 * t) as u8,
+            color: Palette::ACCENT.gamma_multiply(0.6 * t),
         };
         let radius = ui.visuals().widgets.inactive.corner_radius;
-        ui.painter().set(halo, shadow.as_shape(resp.rect, radius));
+        halo_painter.set(halo, shadow.as_shape(resp.rect, radius));
     }
     resp
 }
