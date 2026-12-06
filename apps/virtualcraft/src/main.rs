@@ -541,14 +541,13 @@ impl App {
             .min_width(190.0)
             // A narrow window keeps most of its width for the VM.
             .max_width((ctx.screen_rect().width() * 0.4).max(190.0))
-            // Room around "+ New" for its glow (the main area is drawn over the panel's edge).
-            .frame(egui::Frame::new().fill(chrome::Palette::BG).inner_margin(egui::Margin { left: 10, right: 12, top: 10, bottom: 6 }))
+            .frame(egui::Frame::new().fill(chrome::Palette::BG).inner_margin(egui::Margin { left: 10, right: 10, top: 10, bottom: 6 }))
             .show(ctx, |ui| {
                 // Search and "+ New" at the bottom; the VMs start right at the top.
                 // (Importing a package lives in the File menu, Ctrl+O.)
                 egui::TopBottomPanel::bottom("vm-list-actions")
                     // A little side margin, so the hover outline of the search field is not cut off.
-                    .frame(egui::Frame::new().inner_margin(egui::Margin { left: 2, right: 8, top: 10, bottom: 8 }))
+                    .frame(egui::Frame::new().inner_margin(egui::Margin { left: 2, right: 2, top: 8, bottom: 2 }))
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
                         ui.horizontal(|ui| {
