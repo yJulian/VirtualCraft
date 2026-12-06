@@ -208,6 +208,27 @@ impl SettingsEditor {
                 });
 
                 ui.add_space(8.0);
+                ui.heading("USB");
+                ui.checkbox(&mut c.hardware.usb_xhci, "USB 3 (xHCI) controller for pass-through devices (native backend)")
+                    .on_hover_text("Always on while devices are listed below. Devices are passed through with UsbDk from the USB menu above the VM display.");
+                if c.usb.is_empty() {
+                    ui.label(RichText::new("No devices are attached automatically. Use USB > Always in the VM window.").weak());
+                }
+                let mut remove = None;
+                for (i, f) in c.usb.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let serial = f.serial.as_deref().map(|s| format!(" serial {s}")).unwrap_or_default();
+                        ui.label(format!("{:04x}:{:04x}{serial}", f.vendor, f.product));
+                        ui.label(RichText::new(if f.auto_attach { "attach at start" } else { "not attached automatically" }).weak());
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    c.usb.remove(i);
+                }
+                ui.add_space(8.0);
                 ui.heading("Boot");
                 egui::Grid::new("set-boot").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                     ui.label("Kernel (native)");

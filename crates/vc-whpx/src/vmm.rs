@@ -18,7 +18,7 @@ use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
 use crate::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
-use crate::{firmware, keymap, native_disk_format, png};
+use crate::{firmware, keymap, native_disk_format, png, usb_host};
 
 pub struct VmmArgs {
     pub bundle: PathBuf,
@@ -237,6 +237,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         rtc_utc_offset,
         shutdown_ctrl_alt_del: cfg.os != OsType::Windows,
         usb_tablet: cfg.display.mode == DisplayMode::Graphical,
+        usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         windows_guest: cfg.os == OsType::Windows,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
@@ -324,6 +325,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
         }
         *current.lock().unwrap() = Some(vm.clone());
         vm.start()?;
+        spawn_usb_auto_attach(&vm, bundle.root.clone());
         let reason = vm.wait();
         *current.lock().unwrap() = None;
         eprintln!("VM stopped: {reason:?}");
@@ -342,6 +344,35 @@ pub fn run(args: VmmArgs) -> Result<()> {
     }
     let _ = log.lock().unwrap().flush();
     Ok(())
+}
+
+/// Plugs host devices that match the `[[usb]]` auto-attach filters into the
+/// guest (and unplugs them again when they leave); polls every two seconds
+/// and re-reads the filters, so the GUI's changes apply to a running VM.
+fn spawn_usb_auto_attach(vm: &Arc<Vm>, bundle: PathBuf) {
+    if !vm.has_xhci() {
+        return;
+    }
+    let weak = Arc::downgrade(vm);
+    std::thread::spawn(move || {
+        let mut failed = std::collections::HashSet::new();
+        let mut warned = false;
+        while let Some(vm) = weak.upgrade() {
+            let filters = VmBundle::open(&bundle).map(|b| b.config.usb).unwrap_or_default();
+            if filters.iter().any(|f| f.auto_attach) || !vm.usb_attached().is_empty() {
+                match usb_host::auto_attach_pass(&vm, &filters, &mut failed) {
+                    Ok(()) => warned = false,
+                    Err(e) if !warned => {
+                        eprintln!("USB auto-attach: {e:#}");
+                        warned = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            drop(vm);
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
 }
 
 fn spawn_serial_server(listener: TcpListener, clients: Arc<Mutex<Vec<TcpStream>>>, current: CurrentVm) {
@@ -612,6 +643,20 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let path = args.get("path").and_then(Value::as_str).map(Path::new);
             need_vm()?.change_media(drive, path)?;
             Ok(json!({}))
+        }
+        "vc-usb-list" => Ok(usb_host::list_json(&*need_vm()?)),
+        "vc-usb-attach" | "vc-usb-detach" => {
+            let vm = need_vm()?;
+            let id = |k: &str| args.get(k).and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
+            let (Some(vendor), Some(product)) = (id("vendor"), id("product")) else { bail!("vendor/product missing") };
+            let serial = args.get("serial").and_then(Value::as_str);
+            if cmd == "vc-usb-attach" {
+                let port = usb_host::attach_matching(&vm, vendor, product, serial)?;
+                Ok(json!({ "port": port }))
+            } else {
+                usb_host::detach_matching(&vm, vendor, product, serial)?;
+                Ok(json!({}))
+            }
         }
         "vc-snapshot" => {
             let vm = need_vm()?;

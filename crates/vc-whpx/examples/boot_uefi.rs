@@ -205,6 +205,7 @@ fn main() -> anyhow::Result<()> {
             rtc_utc_offset: 0,
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
+            usb_xhci: false,
             windows_guest: false,
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
             // VC_SHARE=<tag>=<dir>[,ro]

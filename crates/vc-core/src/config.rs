@@ -256,6 +256,9 @@ pub struct VmConfig {
     /// Host folders shared with the guest (virtio-fs).
     #[serde(default, rename = "share", skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<SharedFolder>,
+    /// USB devices of the host that are passed through (see [UsbFilter]).
+    #[serde(default, rename = "usb", skip_serializing_if = "Vec::is_empty")]
+    pub usb: Vec<UsbFilter>,
 }
 
 /// A host directory exposed to the guest as a virtio-fs file system.
@@ -285,6 +288,7 @@ impl VmConfig {
             backend: BackendSettings::default(),
             disks: Vec::new(),
             shares: Vec::new(),
+            usb: Vec::new(),
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;
@@ -312,6 +316,27 @@ impl VmConfig {
     }
 }
 
+/// A host USB device that is passed through to the guest: matched by vendor
+/// and product ID (and the serial number, if given).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsbFilter {
+    pub vendor: u16,
+    pub product: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// Attach at VM start and whenever the device is plugged in.
+    #[serde(default)]
+    pub auto_attach: bool,
+}
+
+impl UsbFilter {
+    pub fn matches(&self, vendor: u16, product: u16, serial: Option<&str>) -> bool {
+        self.vendor == vendor
+            && self.product == product
+            && self.serial.as_deref().map_or(true, |s| serial.is_some_and(|d| d.eq_ignore_ascii_case(s)))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hardware {
     pub cpus: u32,
@@ -330,6 +355,9 @@ pub struct Hardware {
     /// TPM 2.0 for the guest (state in `nvram/tpm2.json`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tpm: bool,
+    /// xHCI (USB 3) controller for passthrough devices; implied by [[usb]].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usb_xhci: bool,
 }
 
 fn is_default_gpu(g: &GpuMode) -> bool {
@@ -350,6 +378,7 @@ impl Default for Hardware {
             cpu_model: None,
             gpu: GpuMode::None,
             tpm: false,
+            usb_xhci: false,
         }
     }
 }

@@ -18,6 +18,7 @@ mod jobs;
 mod keymap;
 mod settings;
 mod usage;
+mod usb_menu;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
