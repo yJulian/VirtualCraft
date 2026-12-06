@@ -1,0 +1,143 @@
+# Feature plan (December 2026)
+
+Order agreed with the project owner: **2 → 4 → 5 → 6 → 7 → 8 → 9 → 3 → 1**.
+Principle (see project memory): every feature goes into the **native WHPX
+VMM** first; QEMU/Hyper-V are only fallbacks and may stay unsupported.
+
+Conventions for everyone working on this:
+
+* English for code, comments, UI strings and commit messages; style of the
+  surrounding code (short doc comments that say *why*, `anyhow` errors with
+  context, no new heavy dependencies without a reason).
+* GUI is egui 0.31 (`apps/virtualcraft`). Reuse `chrome::primary_button`,
+  `chrome::danger_button`, `chrome::card_frame`, `chrome::Palette`. The
+  default font has no arrows (→ ←) and few symbols: test glyphs or avoid them.
+* Long work in the GUI runs as a job (`App::spawn`, `jobs::Progress`), never
+  on the UI thread.
+* Everything new in `vm.toml` is `#[serde(default)]` and skipped when
+  default, so old bundles and packages keep loading.
+* `cargo build` and `cargo test` for the touched crates must pass; no new
+  warnings in touched files.
+
+---
+
+## Wave 1 – host-side features (parallel, separate worktrees)
+
+### 2. ISO catalog in the New-VM wizard
+* `vc-core/src/catalog.rs`: a built-in list of well-known installers
+  (Fedora Workstation, Ubuntu Desktop + Server, Debian netinst, Linux Mint,
+  FreeBSD, openSUSE, Alpine) with name, version, template (Linux / BSD),
+  URL, size and SHA-256 (or the URL of the distribution's checksum file).
+  Downloads go to `<library>/ISOs/` with resume (`.part` file + HTTP Range),
+  progress callback, checksum verification and cancel.
+* HTTP: `ureq` (blocking, rustls) – small, fits the job threads.
+* Wizard (`apps/virtualcraft/src/create.rs`): on the installation page of the
+  Linux/BSD templates a "Download" choice next to "Use an ISO file": tiles of
+  the catalog entries; already downloaded images are marked and picked at
+  once. Downloading runs as a job; the ISO field is filled when it is done
+  (the VM can be created right away; it refers to the final path).
+* CLI: `virtualcraft-cli iso list|download <id>`.
+
+### 4. Clone
+* `vc-core/src/clone.rs`: `clone_vm(bundle, name, mode, dest_dir)`:
+  * **Full**: copy the bundle (current disk state flattened: differencing
+    chains merged into a new dynamic VHDX), new VM id, new MAC (derived from
+    the id), no snapshots, no runtime dir, fresh TPM state and UEFI vars
+    copied.
+  * **Linked**: from a snapshot (or the current state, which first takes a
+    snapshot): the clone gets differencing VHDXs whose parents are the
+    source's frozen snapshot files (absolute parent paths). The source must
+    not delete that snapshot while clones depend on it → record the clone in
+    the source's snapshot tree (`dependents`) and refuse deletion.
+* GUI: "Clone …" in the VM context menu and "More …"; small modal: name,
+  full/linked, snapshot to clone from. CLI: `virtualcraft-cli clone`.
+
+### 5. Live usage in the overview
+* VMM (`vc-whpx/src/vmm.rs`): QMP command `vc-stats` returning cumulative
+  counters: per-vCPU run time (WHvGetVirtualProcessorRegisters is not
+  needed: measure time spent in `WHvRunVirtualProcessor` per vCPU thread),
+  disk bytes read/written + ops (counted in the block backends), network
+  bytes/packets rx/tx (NAT + virtio-net/e1000 path), guest memory size.
+* Host side fallback for every backend: process CPU time, working set and
+  I/O counters of the VM process (`GetProcessTimes`,
+  `GetProcessMemoryInfo`, `GetProcessIoCounters`).
+* `vc-core/src/stats.rs`: sampler that turns counters into rates and keeps
+  a ring buffer (last 5 minutes, 1 s steps).
+* GUI: "Usage" card on the overview of a running VM with four sparklines
+  (CPU %, memory, disk MB/s, network MB/s); sampled by a background thread
+  only while the VM is active.
+
+### 7. Disk tools
+* `vc-disk`: VHDX **resize** (grow: update virtual size + BAT; shrink is
+  refused), **compact** (copy allocated, non-zero blocks into a new dynamic
+  VHDX and swap), **convert** RAW ↔ VHDX (dynamic), **flatten** a
+  differencing chain into a standalone image.
+* Settings → Disks: per disk a "Tools" menu (Resize …, Compact, Convert …,
+  Show in folder) – only while the VM is off and the disk has no snapshots
+  depending on it (resize/compact/convert of a disk with snapshots is
+  refused with a clear message). Runs as a job with progress.
+* CLI: `virtualcraft-cli disk resize|compact|convert|info`.
+
+### 8. Display toolbar
+* A slim bar above the VM display (`apps/virtualcraft/src/display.rs`):
+  Ctrl+Alt+Del, a key-combo menu (Ctrl+Alt+F1…F7, Alt+Tab, Win key,
+  PrintScreen), screenshot (PNG via `screendump`, saved to Pictures and
+  copied to the clipboard), scaling (Fit window / 100 % / integer zoom,
+  remembered per VM in the GUI state), full screen, and **change ISO**
+  (insert/eject while running).
+* VMM: QMP `vc-media` (`{"drive": n, "path": "..."|null}`) → ATAPI media
+  change on AHCI and IDE CD-ROMs (UNIT ATTENTION / media changed sense, tray
+  state); also persisted to `vm.toml` (`boot.iso`).
+
+## Wave 2 – device model (parallel worktrees; each touches `vm.rs` and
+`vmm.rs` only through small, separate hunks)
+
+### 6. Network: bridged mode, UDP forwards
+* Port forwards already work natively for TCP: add **UDP** forwards in
+  `nat.rs`, drop the "(QEMU)" labels in the settings, validate duplicate
+  host ports.
+* **Bridged**: `NetworkMode::Bridged { adapter }`. Backend via **Npcap**
+  (`wpcap.dll` loaded dynamically; if missing the settings say so with a
+  link): open the host adapter in promiscuous mode, send the guest's frames
+  with the guest MAC, deliver frames for the guest MAC (and broadcast /
+  multicast) to the NIC model. Wi-Fi adapters: note that many drivers drop
+  foreign MACs (show a warning). `vc-whpx/src/bridge.rs`, adapter list for
+  the GUI from `pcap_findalldevs`.
+
+### 9. Audio and USB
+* **Audio**: Intel HDA controller (ICH6, 8086:2668) + a simple output codec
+  (like QEMU's `hda-output`: one DAC, line out), 44.1/48 kHz 16-bit stereo
+  output via WASAPI shared mode (`windows` crate). Input later. Config
+  `hardware.audio: bool` (default on for graphical VMs created by the
+  wizard). `vc-whpx/src/hda.rs` + `audio_out.rs`.
+* **USB passthrough** (second step, own work package): xHCI controller
+  (needed for USB 2/3 devices; UHCI tablet stays) + host access through
+  **UsbDk** (loaded dynamically, like Npcap). GUI: USB menu in the display
+  toolbar listing host devices, attach/detach at runtime; config keeps
+  "auto-attach" filters (vendor:product).
+
+### 3. Clipboard and shared folders
+* **Shared folders**: virtio-fs device in the VMM (FUSE protocol over a
+  virtqueue, served from a host directory, read-only option). Linux guests
+  mount it with `mount -t virtiofs <tag> /mnt`; Windows guests need the
+  virtio-win viofs driver + WinFsp (documented in `guest/windows`).
+  Config `[[share]] tag, path, readonly`.
+* **Clipboard** (text first): over GuestRPC. Windows: `vc-agent` gets
+  `vc.clipboard.set` / pushes changes with an RPCI `vc.clipboard <text>`;
+  Linux: open-vm-tools copy/paste (CPv4 over the DnD RPC channel) – larger,
+  second step. GUI: toggle in Settings (off / host→guest / both).
+
+## Wave 3
+
+### 1. Unattended installation
+* Wizard: on the Windows and Ubuntu templates a section "Easy install":
+  user name, password, computer name, language/keyboard (default: host),
+  product key optional.
+* Windows: `autounattend.xml` (skip OOBE, local account, bypass the Windows
+  11 TPM/Secure-Boot checks not needed – we have TPM; install vc-agent
+  from a second ISO via `FirstLogonCommands`) on a small generated ISO9660
+  image attached as a second CD (`vc-core/src/iso9660.rs`, writer only).
+* Ubuntu Server/Desktop (24.04+): cloud-init `autoinstall` on a `cidata`
+  volume + kernel command line is not needed (Subiquity finds the volume).
+* The generated media is detached automatically after the first successful
+  boot to the installed disk.
