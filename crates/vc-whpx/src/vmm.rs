@@ -588,6 +588,12 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             }
             Ok(json!({}))
         }
+        "vc-media" => {
+            let drive = args.get("drive").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let path = args.get("path").and_then(Value::as_str).map(Path::new);
+            need_vm()?.change_media(drive, path)?;
+            Ok(json!({}))
+        }
         "vc-snapshot" => {
             let vm = need_vm()?;
             let name = args.get("name").and_then(Value::as_str).unwrap_or_default();

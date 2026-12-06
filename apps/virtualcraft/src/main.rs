@@ -1321,6 +1321,9 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs();
+        if let Some((text, error)) = self.display.as_mut().and_then(|d| d.take_notice()) {
+            self.toast(text, error);
+        }
         self.handle_dropped_files(ctx);
         if self.fullscreen && ctx.input(display::fullscreen_hotkey) {
             self.set_fullscreen(ctx, false);

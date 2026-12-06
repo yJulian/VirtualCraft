@@ -5,6 +5,8 @@
 //! the commands OVMF, Linux and Windows' `cdrom.sys` issue for a read-only
 //! data disc (ISO image, 2048-byte sectors).
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,6 +85,37 @@ const ASC_INVALID_FIELD: u8 = 0x24;
 const SENSE_MEDIUM_ERROR: u8 = 0x03;
 const ASC_READ_ERROR: u8 = 0x11;
 
+const SENSE_NOT_READY: u8 = 0x02;
+const SENSE_UNIT_ATTENTION: u8 = 0x06;
+const ASC_NO_MEDIUM: u8 = 0x3A;
+const ASC_MEDIA_CHANGED: u8 = 0x28;
+
+/// What the host wants the drive to hold next: `Some(None)` is "eject".
+/// The drive applies it before its next command, so the swap never races
+/// with a transfer in flight.
+pub type MediaSlot = Arc<Mutex<Option<Option<Box<dyn DiskImage>>>>>;
+
+/// Stands in for the medium while the tray is empty.
+struct NoMedia;
+
+impl DiskImage for NoMedia {
+    fn size(&self) -> u64 {
+        0
+    }
+    fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
+        anyhow::bail!("no medium")
+    }
+    fn write_at(&mut self, _: u64, _: &[u8]) -> Result<()> {
+        anyhow::bail!("no medium")
+    }
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+}
+
 pub struct AtaDrive {
     kind: DriveKind,
     image: Box<dyn DiskImage>,
@@ -91,6 +124,14 @@ pub struct AtaDrive {
     sense: Sense,
     /// "New media" is reported once via GET EVENT STATUS NOTIFICATION.
     media_event_pending: bool,
+    /// ATAPI: a medium is in the drive.
+    present: bool,
+    /// "Medium removed" is reported once via GET EVENT STATUS NOTIFICATION.
+    removal_pending: bool,
+    /// The next command (other than INQUIRY/REQUEST SENSE/GESN) fails with
+    /// UNIT ATTENTION "medium may have changed".
+    unit_attention: bool,
+    media: MediaSlot,
 }
 
 /// Reads `len` bytes the host transfers for a write command.
@@ -109,6 +150,38 @@ impl AtaDrive {
             model: model.into(),
             sense: Sense::default(),
             media_event_pending: true,
+            present: true,
+            removal_pending: false,
+            unit_attention: false,
+            media: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Where the host hands in a new medium (or an eject) at runtime.
+    pub fn media_slot(&self) -> MediaSlot {
+        self.media.clone()
+    }
+
+    fn apply_media_change(&mut self) {
+        let Some(new) = self.media.lock().unwrap().take() else { return };
+        match new {
+            Some(image) => {
+                self.image = image;
+                self.present = true;
+                self.media_event_pending = true;
+                self.removal_pending = false;
+                self.unit_attention = true;
+            }
+            None => self.eject(),
+        }
+    }
+
+    fn eject(&mut self) {
+        if self.present {
+            self.image = Box::new(NoMedia);
+            self.present = false;
+            self.removal_pending = true;
+            self.media_event_pending = false;
         }
     }
 
@@ -266,6 +339,7 @@ impl AtaDrive {
     // -----------------------------------------------------------------
 
     fn atapi_command(&mut self, cmd: &AtaCommand, packet: &[u8], fetch: FetchData) -> Completion {
+        self.apply_media_change();
         match cmd.command {
             0xA1 => Completion::data(self.identify_packet(), true),
             0xA0 => {
@@ -344,7 +418,21 @@ impl AtaDrive {
         c[..cdb.len().min(16)].copy_from_slice(&cdb[..cdb.len().min(16)]);
         let be16 = |o: usize| u16::from_be_bytes([c[o], c[o + 1]]) as usize;
         let be32 = |o: usize| u32::from_be_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]) as u64;
+        if self.unit_attention && !matches!(c[0], 0x03 | 0x12 | 0x4A) {
+            self.unit_attention = false;
+            return self.check(SENSE_UNIT_ATTENTION, ASC_MEDIA_CHANGED);
+        }
+        // Commands that read the medium (TEST UNIT READY, READ CAPACITY, READ,
+        // READ CD, sub-channel, TOC, disc/track information, DVD structure).
+        if !self.present && matches!(c[0], 0x00 | 0x25 | 0x28 | 0xA8 | 0xBE | 0x42 | 0x43 | 0x51 | 0x52 | 0xAD) {
+            return self.check(SENSE_NOT_READY, ASC_NO_MEDIUM);
+        }
         match c[0] {
+            // START STOP UNIT: "eject" (LoEj set, Start clear) opens the tray
+            0x1B if c[4] & 3 == 2 => {
+                self.eject();
+                self.good(Vec::new(), 0)
+            }
             // TEST UNIT READY, PREVENT/ALLOW MEDIUM REMOVAL, START STOP UNIT,
             // SEEK, SET CD SPEED, VERIFY
             0x00 | 0x1E | 0x1B | 0x2B | 0xBB | 0x2F => self.good(Vec::new(), 0),
@@ -568,7 +656,11 @@ impl AtaDrive {
         let start = u16::from_be_bytes([c[2], c[3]]);
         let alloc = u16::from_be_bytes([c[7], c[8]]) as usize;
         let dvd = self.is_dvd();
-        let profile: u16 = if dvd { 0x0010 } else { 0x0008 };
+        let profile: u16 = match (self.present, dvd) {
+            (false, _) => 0,
+            (true, true) => 0x0010,
+            (true, false) => 0x0008,
+        };
         // (feature code, current, payload)
         let features: Vec<(u16, bool, Vec<u8>)> = vec![
             (0x0000, true, vec![0x00, 0x10, dvd as u8, 0, 0x00, 0x08, !dvd as u8, 0]),
@@ -615,8 +707,15 @@ impl AtaDrive {
             return self.check(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD);
         }
         let d = if c[4] & 0x10 != 0 {
-            let event = if std::mem::take(&mut self.media_event_pending) { 2 } else { 0 };
-            vec![0, 6, 0x04, 0x10, event, 0x02, 0, 0]
+            let event = if std::mem::take(&mut self.media_event_pending) {
+                2 // new media
+            } else if std::mem::take(&mut self.removal_pending) {
+                3 // media removal
+            } else {
+                0
+            };
+            // Byte 5: bit 1 = medium present, bit 0 = tray open.
+            vec![0, 6, 0x04, 0x10, event, if self.present { 0x02 } else { 0x01 }, 0, 0]
         } else {
             vec![0, 2, 0x80, 0x10]
         };
@@ -713,6 +812,36 @@ mod tests {
         let c = d.execute(&cmd, &[], &mut |_| unreachable!());
         assert_eq!(c.data.len(), 1024);
         assert!(c.data[..512].iter().all(|&b| b == 0xAB) && c.data[512..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn atapi_media_change() {
+        let mut d = AtaDrive::new(DriveKind::Cdrom, Box::new(Mem(vec![0; 10 * 2048])), "CD".into());
+        let slot = d.media_slot();
+        let pkt = AtaCommand { command: 0xA0, features: 1, ..Default::default() };
+        let mut run = |d: &mut AtaDrive, cdb: [u8; 12]| d.execute(&pkt, &cdb, &mut |_| Vec::new());
+        let sense = |d: &mut AtaDrive| {
+            let c = d.execute(&pkt, &[0x03, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0], &mut |_| Vec::new());
+            (c.data[2], c.data[12])
+        };
+        let mut tur = [0u8; 12];
+        let gesn = [0x4A, 1, 0, 0, 0x10, 0, 0, 0, 8, 0, 0, 0];
+
+        // Eject: not ready, medium not present; the removal is reported once.
+        *slot.lock().unwrap() = Some(None);
+        assert_eq!(run(&mut d, tur).status & STATUS_ERR, STATUS_ERR);
+        assert_eq!(sense(&mut d), (SENSE_NOT_READY, ASC_NO_MEDIUM));
+        assert_eq!(run(&mut d, gesn).data[4..6], [3, 0x01]);
+        assert_eq!(run(&mut d, gesn).data[4..6], [0, 0x01]);
+
+        // Insert: new media event, one UNIT ATTENTION, then it works.
+        *slot.lock().unwrap() = Some(Some(Box::new(Mem(vec![0; 4 * 2048]))));
+        assert_eq!(run(&mut d, gesn).data[4..6], [2, 0x02]);
+        assert_eq!(run(&mut d, tur).status & STATUS_ERR, STATUS_ERR);
+        assert_eq!(sense(&mut d), (SENSE_UNIT_ATTENTION, ASC_MEDIA_CHANGED));
+        assert_eq!(run(&mut d, tur).status & STATUS_ERR, 0);
+        tur[0] = 0x25;
+        assert_eq!(run(&mut d, tur).data, vec![0, 0, 0, 3, 0, 0, 8, 0]);
     }
 
     #[test]

@@ -115,6 +115,10 @@ pub fn scancode(qcode: &str) -> Option<(bool, u8)> {
 
 /// Scancode bytes for a key press or release.
 pub fn encode(qcode: &str, down: bool) -> Option<Vec<u8>> {
+    // PrintScreen is a two-code sequence (fake shift + print).
+    if qcode == "print" {
+        return Some(if down { vec![0xE0, 0x2A, 0xE0, 0x37] } else { vec![0xE0, 0xB7, 0xE0, 0xAA] });
+    }
     let (extended, make) = scancode(qcode)?;
     let code = if down { make } else { make | 0x80 };
     Some(if extended { vec![0xE0, code] } else { vec![code] })
