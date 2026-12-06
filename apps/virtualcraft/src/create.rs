@@ -1,13 +1,20 @@
-//! "New VM" dialog.
+//! "New VM" wizard: pick a system from tiles, then step through the
+//! installation medium, hardware and storage to a summary.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use eframe::egui::{self, RichText};
-use vc_backends::Backends;
-use vc_core::{
-    BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, NetworkMode, OsType, VmBundle, VmConfig,
+use eframe::egui::{
+    self, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Modifiers, Painter, Pos2, Rect, RichText, Sense,
+    Shape, Stroke, StrokeKind, UiBuilder, Vec2,
 };
+use vc_backends::Backends;
+use vc_core::units::format_size;
+use vc_core::{
+    BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, NetworkMode, OsType, VideoAdapter, VmBundle, VmConfig,
+};
+
+use crate::chrome::{self, Palette};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BootMode {
@@ -33,6 +40,9 @@ pub struct CreateRequest {
     pub cpus: u32,
     pub memory_mib: u64,
     pub headless: bool,
+    pub adapter: VideoAdapter,
+    pub accel3d: bool,
+    pub tpm: bool,
     pub disk: DiskChoice,
     pub disk_size_gib: u64,
     pub disk_format: DiskFormat,
@@ -49,39 +59,179 @@ pub struct CreateRequest {
     pub location: String,
 }
 
-pub struct CreateDialog {
-    pub req: CreateRequest,
-    pub error: Option<String>,
+/// The starting points offered as tiles on the first page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Template {
+    Windows11,
+    Windows10,
+    WindowsLegacy,
+    Linux,
+    LinuxKernel,
+    Other,
+    ExistingDisk,
 }
 
-fn path_field(ui: &mut egui::Ui, value: &mut String, filter: Option<(&str, &[&str])>) {
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(value).desired_width(300.0));
-        if ui.button("…").clicked() {
-            let mut d = rfd::FileDialog::new();
-            if let Some((name, ext)) = filter {
-                d = d.add_filter(name, ext).add_filter("All files", &["*"]);
-            }
-            if let Some(p) = d.pick_file() {
-                *value = p.display().to_string();
-            }
+impl Template {
+    fn title(self) -> &'static str {
+        match self {
+            Template::Windows11 => "Windows 11",
+            Template::Windows10 => "Windows 10",
+            Template::WindowsLegacy => "Windows XP / 7",
+            Template::Linux => "Linux",
+            Template::LinuxKernel => "Linux kernel",
+            Template::Other => "BSD & others",
+            Template::ExistingDisk => "Existing disk",
         }
-    });
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Template::Windows11 => "UEFI, Secure Boot, TPM 2.0",
+            Template::Windows10 => "UEFI, 4 GiB, 64 GiB disk",
+            Template::WindowsLegacy => "BIOS, IDE disk, legacy VGA",
+            Template::Linux => "Install from an ISO image",
+            Template::LinuxKernel => "Direct boot, native, console",
+            Template::Other => "Any system from an ISO",
+            Template::ExistingDisk => "VHDX, QCOW2, VMDK, VDI …",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Template::Windows11 => Icon::Windows(Color32::from_rgb(0x4C, 0xB4, 0xF6)),
+            Template::Windows10 => Icon::Windows(Color32::from_rgb(0x1E, 0x7F, 0xD8)),
+            Template::WindowsLegacy => Icon::WindowsClassic,
+            Template::Linux => Icon::Penguin,
+            Template::LinuxKernel => Icon::Terminal,
+            Template::Other => Icon::Disc,
+            Template::ExistingDisk => Icon::Drive,
+        }
+    }
+
+    fn default_name(self) -> &'static str {
+        match self {
+            Template::Windows11 => "Windows 11",
+            Template::Windows10 => "Windows 10",
+            Template::WindowsLegacy => "Windows XP",
+            Template::Linux | Template::LinuxKernel => "Linux",
+            Template::Other | Template::ExistingDisk => "New VM",
+        }
+    }
+
+    fn uses_iso(self) -> bool {
+        !matches!(self, Template::LinuxKernel | Template::ExistingDisk)
+    }
+
+    /// Sets the defaults of this template; the chosen files stay.
+    fn apply(self, r: &mut CreateRequest, host_cpus: u32) {
+        r.backend = BackendKind::Auto;
+        r.gpu = GpuMode::None;
+        r.network = NetworkMode::User;
+        r.disk_format = DiskFormat::Vhdx;
+        r.adapter = VideoAdapter::Std;
+        r.accel3d = false;
+        r.mode = BootMode::Firmware;
+        r.firmware = Firmware::Uefi;
+        r.headless = false;
+        r.tpm = false;
+        r.disk = DiskChoice::New;
+        let (os, cpus, mem, disk) = match self {
+            Template::Windows11 => {
+                r.tpm = true;
+                (OsType::Windows, 4, 8192, 64)
+            }
+            Template::Windows10 => {
+                r.tpm = true;
+                (OsType::Windows, 2, 4096, 64)
+            }
+            Template::WindowsLegacy => {
+                r.firmware = Firmware::Bios;
+                (OsType::Windows, 1, 1024, 20)
+            }
+            Template::Linux => (OsType::Linux, 2, 4096, 32),
+            Template::LinuxKernel => {
+                r.mode = BootMode::Kernel;
+                r.headless = true;
+                (OsType::Linux, 2, 2048, 16)
+            }
+            Template::Other => (OsType::Other, 2, 2048, 32),
+            Template::ExistingDisk => {
+                r.disk = DiskChoice::Existing;
+                (OsType::Linux, 2, 4096, 32)
+            }
+        };
+        r.os = os;
+        r.cpus = cpus.min(host_cpus);
+        r.memory_mib = mem;
+        r.disk_size_gib = disk;
+    }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    System,
+    Media,
+    Hardware,
+    Storage,
+    Summary,
+}
+
+impl Step {
+    fn title(self) -> &'static str {
+        match self {
+            Step::System => "System",
+            Step::Media => "Installation",
+            Step::Hardware => "Hardware",
+            Step::Storage => "Storage",
+            Step::Summary => "Summary",
+        }
+    }
+}
+
+/// What the dialog wants from the app.
+pub enum Outcome {
+    Cancel,
+    Create(Box<CreateRequest>),
+}
+
+pub struct CreateDialog {
+    req: CreateRequest,
+    template: Option<Template>,
+    step: Step,
+    /// Index of the furthest step visited (all up to it are clickable).
+    reached: usize,
+    /// The user typed a name: keep it.
+    name_edited: bool,
+    existing_names: Vec<String>,
+    host_cpus: u32,
+    error: Option<String>,
+}
+
+const WIDTH: f32 = 900.0;
+const HEIGHT: f32 = 600.0;
+const NAV_WIDTH: f32 = 220.0;
+const ERROR: Color32 = Color32::from_rgb(235, 110, 100);
+const GOOD: Color32 = Color32::from_rgb(110, 190, 120);
+const WEAK: Color32 = Color32::from_gray(140);
+const DISK_IMAGES: &[&str] = &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi"];
 
 impl CreateDialog {
-    pub fn new(vm_dir: &Path) -> Self {
+    pub fn new(vm_dir: &Path, existing_names: Vec<String>) -> Self {
+        let host_cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
         CreateDialog {
             req: CreateRequest {
                 name: "New VM".into(),
                 os: OsType::Linux,
-                mode: BootMode::Kernel,
+                mode: BootMode::Firmware,
                 backend: BackendKind::Auto,
                 cpus: 2,
                 memory_mib: 2048,
-                headless: true,
+                headless: false,
+                adapter: VideoAdapter::Std,
+                accel3d: false,
+                tpm: false,
                 disk: DiskChoice::New,
-                disk_size_gib: 16,
+                disk_size_gib: 32,
                 disk_format: DiskFormat::Vhdx,
                 existing: String::new(),
                 copy_existing: false,
@@ -95,181 +245,936 @@ impl CreateDialog {
                 network: NetworkMode::User,
                 location: vm_dir.display().to_string(),
             },
+            template: None,
+            step: Step::System,
+            reached: 0,
+            name_edited: false,
+            existing_names,
+            host_cpus,
             error: None,
         }
     }
 
-    /// Shows the dialog; returns a request when the user clicked "Create".
-    pub fn show(&mut self, ctx: &egui::Context, open: &mut bool) -> Option<CreateRequest> {
-        let mut result = None;
-        let r = &mut self.req;
-        egui::Window::new("New virtual machine")
-            .collapsible(false)
-            .resizable(false)
-            .default_width(560.0)
-            .open(open)
-            .show(ctx, |ui| {
-                egui::Grid::new("create-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut r.name);
-                    ui.end_row();
+    fn steps(&self) -> Vec<Step> {
+        let mut s = vec![Step::System, Step::Media, Step::Hardware];
+        if self.template != Some(Template::ExistingDisk) {
+            s.push(Step::Storage);
+        }
+        s.push(Step::Summary);
+        s
+    }
 
-                    ui.label("Guest OS");
-                    let before = r.os;
-                    egui::ComboBox::from_id_salt("create-os").selected_text(r.os.label()).show_ui(ui, |ui| {
-                        for os in OsType::ALL {
-                            ui.selectable_value(&mut r.os, *os, os.label());
-                        }
-                    });
-                    if r.os != before && r.os == OsType::Windows {
-                        r.mode = BootMode::Firmware;
-                        r.memory_mib = r.memory_mib.max(4096);
-                        r.firmware = Firmware::Uefi;
-                        r.headless = false;
-                        r.disk_size_gib = r.disk_size_gib.max(64);
-                    }
-                    ui.end_row();
+    fn index(&self) -> usize {
+        self.steps().iter().position(|s| *s == self.step).unwrap_or(0)
+    }
 
-                    ui.label("Start");
-                    ui.vertical(|ui| {
-                        ui.radio_value(&mut r.mode, BootMode::Kernel, "Boot a Linux kernel directly – native on WHPX, without QEMU");
-                        ui.radio_value(&mut r.mode, BootMode::Firmware, "UEFI/BIOS: install from an ISO or boot an existing disk");
-                    });
-                    ui.end_row();
+    fn unique_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.existing_names.iter().any(|e| e.eq_ignore_ascii_case(n));
+        if !taken(base) {
+            return base.to_string();
+        }
+        (2..).map(|i| format!("{base} ({i})")).find(|n| !taken(n)).unwrap()
+    }
 
-                    ui.label("Backend");
-                    egui::ComboBox::from_id_salt("create-backend").selected_text(r.backend.label()).show_ui(ui, |ui| {
-                        for b in BackendKind::ALL {
-                            ui.selectable_value(&mut r.backend, *b, b.label());
-                        }
-                    });
-                    ui.end_row();
+    fn select_template(&mut self, t: Template) {
+        if self.template == Some(t) {
+            return;
+        }
+        t.apply(&mut self.req, self.host_cpus);
+        self.template = Some(t);
+        self.reached = 0;
+        self.error = None;
+        if !self.name_edited {
+            self.req.name = self.unique_name(t.default_name());
+            self.name_from_iso();
+        }
+    }
 
-                    ui.label("CPUs");
-                    ui.add(egui::Slider::new(&mut r.cpus, 1..=32));
-                    ui.end_row();
+    /// "Fedora-Workstation-Live-x86_64-45.iso" names a Linux/BSD VM "Fedora".
+    fn name_from_iso(&mut self) {
+        if self.name_edited || !matches!(self.template, Some(Template::Linux | Template::Other)) {
+            return;
+        }
+        let Some(stem) = opt_path(&self.req.iso).and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())) else {
+            return;
+        };
+        let first = stem.split(['-', '_', ' ', '.']).next().unwrap_or_default();
+        if first.len() >= 3 && first.chars().all(|c| c.is_ascii_alphabetic()) {
+            let mut c = first.chars();
+            let name: String = c.next().unwrap().to_uppercase().chain(c).collect();
+            self.req.name = self.unique_name(&name);
+        }
+    }
 
-                    ui.label("Memory");
-                    ui.add(egui::DragValue::new(&mut r.memory_mib).range(64..=262_144).speed(64).suffix(" MiB"));
-                    ui.end_row();
+    /// A file dropped onto the window while the dialog is open: ISO images,
+    /// disk images and (for direct boot) kernels land in the right field.
+    pub fn drop_file(&mut self, path: &Path) -> bool {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let text = path.display().to_string();
+        if ext == "iso" {
+            if self.template.is_none_or(|t| !t.uses_iso()) {
+                self.select_template(Template::Linux);
+            }
+            self.req.iso = text;
+            self.name_from_iso();
+        } else if DISK_IMAGES.contains(&ext.as_str()) {
+            if self.template.is_none() {
+                self.select_template(Template::ExistingDisk);
+            }
+            self.req.existing = text;
+            self.req.disk = DiskChoice::Existing;
+        } else if self.template == Some(Template::LinuxKernel) {
+            let initrd = path.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("initr"));
+            if self.req.kernel.is_empty() && !initrd {
+                self.req.kernel = text;
+            } else {
+                self.req.initrd = text;
+            }
+        } else {
+            return false;
+        }
+        self.error = None;
+        true
+    }
 
-                    ui.label("Display");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut r.headless, false, "Graphical");
-                        ui.radio_value(&mut r.headless, true, "Console only (CLI)");
-                    });
-                    ui.end_row();
-
-                    if r.mode == BootMode::Kernel {
-                        ui.label("Kernel (bzImage)");
-                        path_field(ui, &mut r.kernel, None);
-                        ui.end_row();
-                        ui.label("Initrd (optional)");
-                        path_field(ui, &mut r.initrd, None);
-                        ui.end_row();
-                        ui.label("Kernel parameters");
-                        ui.add(egui::TextEdit::singleline(&mut r.cmdline).desired_width(330.0));
-                        ui.end_row();
-                        ui.label("");
-                        ui.checkbox(&mut r.copy_boot, "Copy kernel/initrd into the VM bundle (portable)");
-                        ui.end_row();
-                    } else {
-                        ui.label("ISO image");
-                        path_field(ui, &mut r.iso, Some(("ISO image", &["iso", "img"])));
-                        ui.end_row();
-                        ui.label("Firmware");
-                        ui.horizontal(|ui| {
-                            for f in Firmware::ALL {
-                                ui.radio_value(&mut r.firmware, *f, f.label());
-                            }
-                        });
-                        ui.end_row();
-                        ui.label("GPU");
-                        let mut gpu = r.gpu == GpuMode::Partition;
-                        if ui.checkbox(&mut gpu, "Share host GPU (GPU partitioning, runs on Hyper-V)").changed() {
-                            r.gpu = if gpu { GpuMode::Partition } else { GpuMode::None };
-                            if gpu {
-                                r.backend = BackendKind::HyperV;
-                                r.firmware = Firmware::Uefi;
-                                r.disk_format = DiskFormat::Vhdx;
-                            } else if r.backend == BackendKind::HyperV {
-                                r.backend = BackendKind::Auto;
-                            }
-                        }
-                        ui.end_row();
-                    }
-
-                    ui.label("Network");
-                    egui::ComboBox::from_id_salt("create-net").selected_text(r.network.label()).show_ui(ui, |ui| {
-                        for n in NetworkMode::ALL {
-                            ui.selectable_value(&mut r.network, *n, n.label());
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Disk");
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut r.disk, DiskChoice::New, "New");
-                            ui.radio_value(&mut r.disk, DiskChoice::Existing, "Existing image");
-                            ui.radio_value(&mut r.disk, DiskChoice::None, "None");
-                        });
-                        match r.disk {
-                            DiskChoice::New => {
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::DragValue::new(&mut r.disk_size_gib).range(1..=65_536).suffix(" GiB"));
-                                    egui::ComboBox::from_id_salt("create-fmt").selected_text(r.disk_format.label()).show_ui(ui, |ui| {
-                                        for f in DiskFormat::ALL {
-                                            ui.selectable_value(&mut r.disk_format, *f, f.label());
-                                        }
-                                    });
-                                });
-                            }
-                            DiskChoice::Existing => {
-                                path_field(ui, &mut r.existing, Some(("Disk images", &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi"])));
-                                ui.checkbox(&mut r.copy_existing, "Copy image into the VM bundle (portable)");
-                            }
-                            DiskChoice::None => {}
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Location");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut r.location).desired_width(300.0));
-                        if ui.button("…").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                r.location = p.display().to_string();
-                            }
-                        }
-                    });
-                    ui.end_row();
-                });
-
-                ui.add_space(6.0);
-                let hint = match r.mode {
-                    BootMode::Kernel => "Runs natively on the Windows Hypervisor Platform. Disks (VHDX/RAW) appear as /dev/vda…, console on ttyS0, networking via NAT (DHCP, guest 10.0.2.15).",
-                    BootMode::Firmware if r.backend == BackendKind::HyperV => "Runs as a Hyper-V VM (generation 2): Windows guests with Secure Boot and TPM, optionally with a shared host GPU. Networking via the “Default Switch”.",
-                    BootMode::Firmware => "The VM runs natively (built-in OVMF or SeaBIOS firmware, ISO as DVD drive, NAT networking) – for Linux and Windows. Choose BIOS for systems from before UEFI such as Windows XP (IDE disks and legacy VGA).",
-                };
-                ui.label(RichText::new(hint).weak());
-                if let Some(e) = &self.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 80, 80), e);
+    fn validate(&self, step: Step) -> Result<(), String> {
+        let r = &self.req;
+        match step {
+            Step::System => {
+                if self.template.is_none() {
+                    return Err("Choose a system to continue".into());
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Create").strong()).clicked() {
-                        result = Some(r.clone());
+            }
+            Step::Media => match self.template {
+                Some(Template::LinuxKernel) => {
+                    check_file(&r.kernel, "the Linux kernel", true)?;
+                    check_file(&r.initrd, "the initrd", false)?;
+                }
+                Some(Template::ExistingDisk) => check_file(&r.existing, "the disk image", true)?,
+                _ => check_file(&r.iso, "the ISO image", false)?,
+            },
+            Step::Hardware => {}
+            Step::Storage => {
+                if r.disk == DiskChoice::Existing {
+                    check_file(&r.existing, "the disk image", true)?;
+                }
+            }
+            Step::Summary => {
+                if r.name.trim().is_empty() {
+                    return Err("Enter a name for the VM".into());
+                }
+                if r.location.trim().is_empty() {
+                    return Err("Choose where the VM is stored".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn go_to(&mut self, step: Step) {
+        self.step = step;
+        self.error = None;
+    }
+
+    fn advance(&mut self, outcome: &mut Option<Outcome>) {
+        if let Err(e) = self.validate(self.step) {
+            self.error = Some(e);
+            return;
+        }
+        self.error = None;
+        let steps = self.steps();
+        let i = self.index();
+        if i + 1 < steps.len() {
+            self.step = steps[i + 1];
+            self.reached = self.reached.max(i + 1);
+            return;
+        }
+        for s in steps {
+            if let Err(e) = self.validate(s) {
+                self.step = s;
+                self.error = Some(e);
+                return;
+            }
+        }
+        *outcome = Some(Outcome::Create(Box::new(self.req.clone())));
+    }
+
+    fn back(&mut self) {
+        let i = self.index();
+        if i > 0 {
+            let s = self.steps()[i - 1];
+            self.go_to(s);
+        }
+    }
+
+    /// Shows the wizard; returns what the user decided, if anything.
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<Outcome> {
+        let mut outcome = None;
+        let frame = egui::Frame::new()
+            .fill(Palette::PANEL)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(12.0);
+        let resp = egui::Modal::new(egui::Id::new("create-vm"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(WIDTH, HEIGHT), Sense::hover());
+                let nav = Rect::from_min_size(rect.min, Vec2::new(NAV_WIDTH, HEIGHT));
+                let body = Rect::from_min_max(Pos2::new(nav.max.x, rect.min.y), rect.max);
+                let corners = egui::CornerRadius { nw: 12, sw: 12, ne: 0, se: 0 };
+                ui.painter().rect_filled(nav, corners, Palette::TITLE);
+                ui.painter().vline(nav.max.x, nav.y_range(), Stroke::new(1.0_f32, Palette::BORDER));
+
+                let mut nav_ui =
+                    ui.new_child(UiBuilder::new().max_rect(nav.shrink2(Vec2::new(12.0, 18.0))).layout(Layout::top_down(Align::Min)));
+                self.nav(&mut nav_ui);
+                let mut body_ui =
+                    ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(28.0, 22.0))).layout(Layout::top_down(Align::Min)));
+                self.body(&mut body_ui, &mut outcome);
+            });
+        if resp.is_top_modal && !resp.any_popup_open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                outcome = Some(Outcome::Cancel);
+            } else if outcome.is_none()
+                && self.template.is_some()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+            {
+                self.advance(&mut outcome);
+            }
+        }
+        outcome
+    }
+
+    // ------------------------------------------------------------- frame
+
+    fn nav(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            chrome::logo(ui, 22.0);
+            ui.label(RichText::new("New virtual machine").strong().size(14.5));
+        });
+        ui.add_space(22.0);
+        let steps = self.steps();
+        let cur = self.index();
+        let mut go = None;
+        for (i, s) in steps.iter().enumerate() {
+            let reachable = i <= self.reached && self.template.is_some();
+            let sense = if reachable { Sense::click() } else { Sense::hover() };
+            let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), sense);
+            if reachable && i != cur {
+                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            }
+            let p = ui.painter().with_clip_rect(rect);
+            if i == cur {
+                p.rect_filled(rect, 8.0, Palette::ACCENT.gamma_multiply(0.16));
+            } else if resp.hovered() && reachable {
+                p.rect_filled(rect, 8.0, Color32::from_white_alpha(8));
+            }
+            let c = Pos2::new(rect.min.x + 20.0, rect.center().y);
+            let done = i != cur && i <= self.reached && self.template.is_some() && self.validate(*s).is_ok();
+            let (mark, mark_color) = if i == cur {
+                p.circle_filled(c, 12.0, Palette::ACCENT);
+                ((i + 1).to_string(), Color32::WHITE)
+            } else if done {
+                p.circle_filled(c, 12.0, Palette::ACCENT.gamma_multiply(0.25));
+                ("✔".to_string(), Palette::ACCENT)
+            } else {
+                p.circle_stroke(c, 11.5, Stroke::new(1.0_f32, Color32::from_gray(90)));
+                ((i + 1).to_string(), Color32::from_gray(140))
+            };
+            p.text(c, Align2::CENTER_CENTER, mark, FontId::proportional(12.0), mark_color);
+            let tx = rect.min.x + 42.0;
+            let title_color = if i == cur || reachable { Palette::TEXT } else { Color32::from_gray(130) };
+            let summary = self.step_summary(*s);
+            let ty = if summary.is_empty() { c.y } else { c.y - 8.0 };
+            p.text(Pos2::new(tx, ty), Align2::LEFT_CENTER, s.title(), FontId::proportional(14.0), title_color);
+            p.text(Pos2::new(tx, c.y + 9.0), Align2::LEFT_CENTER, summary, FontId::proportional(11.5), WEAK);
+            if resp.clicked() && reachable {
+                go = Some(*s);
+            }
+            ui.add_space(2.0);
+        }
+        if let Some(s) = go {
+            self.go_to(s);
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.label(RichText::new("Enter: next · Esc: cancel\nDrop an ISO or disk image\nonto the window to use it.").small().color(WEAK));
+        });
+    }
+
+    /// One line under each step in the navigation.
+    fn step_summary(&self, step: Step) -> String {
+        let r = &self.req;
+        let Some(t) = self.template else {
+            return if step == Step::System { "Choose a system".into() } else { String::new() };
+        };
+        match step {
+            Step::System => t.title().into(),
+            Step::Media => match t {
+                Template::LinuxKernel => file_name(&r.kernel).unwrap_or_else(|| "Kernel and initrd".into()),
+                Template::ExistingDisk => file_name(&r.existing).unwrap_or_else(|| "Disk image".into()),
+                _ => file_name(&r.iso).unwrap_or_else(|| "No ISO (attach later)".into()),
+            },
+            Step::Hardware => format!("{} vCPU · {}", r.cpus, format_size(r.memory_mib << 20)),
+            Step::Storage => match r.disk {
+                DiskChoice::New => format!("New {} GiB {}", r.disk_size_gib, r.disk_format.id().to_uppercase()),
+                DiskChoice::Existing => file_name(&r.existing).unwrap_or_else(|| "Existing image".into()),
+                DiskChoice::None => "No disk".into(),
+            },
+            Step::Summary => r.name.clone(),
+        }
+    }
+
+    fn heading(&self) -> (&'static str, &'static str) {
+        match self.step {
+            Step::System => ("What do you want to run?", "Pick a starting point – everything can still be changed in the next steps."),
+            Step::Media => match self.template {
+                Some(Template::LinuxKernel) => {
+                    ("Kernel and initrd", "The kernel boots directly on the Windows Hypervisor Platform – no firmware, no QEMU.")
+                }
+                Some(Template::ExistingDisk) => ("Disk image", "Boot a system that is already installed on a disk image."),
+                _ => ("Installation medium", "The ISO image is attached as a DVD drive and booted first."),
+            },
+            Step::Hardware => ("Hardware", "Processors, memory, display and network of the VM."),
+            Step::Storage => ("Storage", "The hard disk the system is installed to."),
+            Step::Summary => ("Ready to create", "Give the VM a name and check the configuration."),
+        }
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, outcome: &mut Option<Outcome>) {
+        let full = ui.max_rect();
+        let header = Rect::from_min_size(full.min, Vec2::new(full.width(), 62.0));
+        let footer = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - 36.0), full.max);
+        let content = Rect::from_min_max(Pos2::new(full.min.x, header.max.y), Pos2::new(full.max.x, footer.min.y - 14.0));
+
+        let (title, sub) = self.heading();
+        let mut h = ui.new_child(UiBuilder::new().max_rect(header).layout(Layout::top_down(Align::Min)));
+        h.label(RichText::new(title).size(21.0).strong());
+        h.label(RichText::new(sub).color(WEAK));
+
+        let mut c = ui.new_child(UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
+        let mut next = false;
+        egui::ScrollArea::vertical().id_salt(self.step.title()).auto_shrink([false, false]).show(&mut c, |ui| {
+            ui.set_width(ui.available_width() - 8.0);
+            match self.step {
+                Step::System => next = self.page_system(ui),
+                Step::Media => self.page_media(ui),
+                Step::Hardware => self.page_hardware(ui),
+                Step::Storage => self.page_storage(ui),
+                Step::Summary => self.page_summary(ui),
+            }
+        });
+        if next {
+            self.advance(outcome);
+        }
+
+        ui.painter().hline(
+            (full.min.x - 28.0)..=(full.max.x + 28.0),
+            footer.min.y - 8.0,
+            Stroke::new(1.0_f32, Palette::BORDER),
+        );
+        let mut f = ui.new_child(UiBuilder::new().max_rect(footer).layout(Layout::left_to_right(Align::Center)));
+        if f.add(egui::Button::new("Cancel").min_size(Vec2::new(90.0, 32.0))).clicked() {
+            *outcome = Some(Outcome::Cancel);
+        }
+        f.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let last = self.index() + 1 == self.steps().len();
+            let label = if last { "Create VM" } else { "Next" };
+            if ui.add_enabled(self.template.is_some(), primary_button(label)).clicked() {
+                self.advance(outcome);
+            }
+            if self.index() > 0 && ui.add(egui::Button::new("Back").min_size(Vec2::new(90.0, 32.0))).clicked() {
+                self.back();
+            }
+            if let Some(e) = &self.error {
+                ui.add(egui::Label::new(RichText::new(format!("⚠ {e}")).color(ERROR)).truncate());
+            }
+        });
+    }
+
+    // ------------------------------------------------------------- pages
+
+    /// Returns true on a double-click (choose and continue).
+    fn page_system(&mut self, ui: &mut egui::Ui) -> bool {
+        let groups: [(&str, &[Template]); 3] = [
+            ("Windows", &[Template::Windows11, Template::Windows10, Template::WindowsLegacy]),
+            ("Linux, BSD and others", &[Template::Linux, Template::LinuxKernel, Template::Other]),
+            ("Already installed", &[Template::ExistingDisk]),
+        ];
+        let mut next = false;
+        for (title, list) in groups {
+            section(ui, title);
+            let w = (ui.available_width() - 2.0 * 10.0) / 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for t in list {
+                    let r = tile(ui, Vec2::new(w, 76.0), self.template == Some(*t), t.icon(), t.title(), t.subtitle());
+                    if r.clicked() {
+                        self.select_template(*t);
+                    }
+                    if r.double_clicked() {
+                        next = true;
+                    }
+                }
+            });
+        }
+        next
+    }
+
+    fn page_media(&mut self, ui: &mut egui::Ui) {
+        let Some(t) = self.template else { return };
+        let r = &mut self.req;
+        match t {
+            Template::LinuxKernel => {
+                card(ui, Icon::Terminal, |ui| {
+                    field_label(ui, "Kernel (bzImage)");
+                    file_field(ui, &mut r.kernel, None, "Path to the kernel");
+                    ui.add_space(6.0);
+                    field_label(ui, "Initrd (optional)");
+                    file_field(ui, &mut r.initrd, None, "Path to the initial ramdisk");
+                    ui.add_space(6.0);
+                    field_label(ui, "Kernel parameters");
+                    ui.add(egui::TextEdit::singleline(&mut r.cmdline).desired_width(f32::INFINITY));
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut r.copy_boot, "Copy kernel and initrd into the VM (portable)");
+                });
+                note(ui, "Disks appear as /dev/vda …, the console is on ttyS0 and the network is NAT with DHCP (guest 10.0.2.15).");
+            }
+            Template::ExistingDisk => {
+                card(ui, Icon::Drive, |ui| {
+                    field_label(ui, "Disk image");
+                    file_field(ui, &mut r.existing, Some(("Disk images", DISK_IMAGES)), "VHDX, QCOW2, RAW, VMDK, VDI or VHD");
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut r.copy_existing, "Copy the image into the VM (portable; the original stays untouched)");
+                });
+                section(ui, "Installed system");
+                let before = r.os;
+                segmented(
+                    ui,
+                    &mut r.os,
+                    &[(OsType::Linux, "Linux"), (OsType::Windows, "Windows"), (OsType::Bsd, "BSD"), (OsType::Other, "Other")],
+                );
+                if r.os != before && r.os == OsType::Windows {
+                    r.memory_mib = r.memory_mib.max(4096);
+                }
+                section(ui, "Firmware");
+                segmented(ui, &mut r.firmware, &[(Firmware::Uefi, "UEFI"), (Firmware::Bios, "BIOS (legacy)")]);
+                note(ui, "Choose BIOS for systems installed before UEFI, e.g. Windows XP or old Linux images.");
+            }
+            _ => {
+                let changed = card(ui, Icon::Disc, |ui| {
+                    field_label(ui, "ISO image");
+                    let c = file_field(ui, &mut r.iso, Some(("ISO image", &["iso", "img"])), "Path to the .iso file");
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Leave it empty to attach an image later (Settings > Boot).").small().color(WEAK));
+                    c
+                });
+                if t == Template::Other {
+                    section(ui, "System");
+                    segmented(ui, &mut r.os, &[(OsType::Bsd, "BSD"), (OsType::Linux, "Linux"), (OsType::Other, "Other")]);
+                }
+                if matches!(t, Template::Linux | Template::Other) {
+                    section(ui, "Firmware");
+                    segmented(ui, &mut r.firmware, &[(Firmware::Uefi, "UEFI"), (Firmware::Bios, "BIOS (legacy)")]);
+                }
+                match t {
+                    Template::Windows11 => note(ui, "UEFI and a TPM 2.0 are enabled, as Windows 11 setup requires them."),
+                    Template::WindowsLegacy => note(
+                        ui,
+                        "BIOS firmware with an IDE disk and standard VGA – for Windows XP, Vista and 7 installation media.",
+                    ),
+                    _ => {}
+                }
+                if changed {
+                    self.name_from_iso();
+                }
+            }
+        }
+    }
+
+    fn page_hardware(&mut self, ui: &mut egui::Ui) {
+        let host = self.host_cpus;
+        let r = &mut self.req;
+
+        section(ui, "Processors");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 260.0;
+            let max = host.max(r.cpus);
+            ui.add(egui::Slider::new(&mut r.cpus, 1..=max).suffix(" vCPU"));
+            ui.label(RichText::new(format!("of {host} host threads")).color(WEAK));
+        });
+
+        section(ui, "Memory");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for mib in [512, 1024, 2048, 4096, 8192, 16384] {
+                let label = if mib < 1024 { format!("{mib} MiB") } else { format!("{} GiB", mib / 1024) };
+                if ui.add(egui::Button::new(label).selected(r.memory_mib == mib).min_size(Vec2::new(64.0, 28.0))).clicked() {
+                    r.memory_mib = mib;
+                }
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new("or").color(WEAK));
+            ui.add(egui::DragValue::new(&mut r.memory_mib).range(64..=262_144).speed(64).suffix(" MiB"));
+        });
+
+        section(ui, "Display");
+        let w = (ui.available_width() - 10.0) / 2.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if tile(ui, Vec2::new(w, 62.0), !r.headless, Icon::Monitor, "Graphical", "Screen, keyboard and mouse").clicked() {
+                r.headless = false;
+            }
+            if tile(ui, Vec2::new(w, 62.0), r.headless, Icon::Terminal, "Console only", "Serial console (CLI)").clicked() {
+                r.headless = true;
+            }
+        });
+        if !r.headless {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Graphics adapter");
+                segmented(ui, &mut r.adapter, &[(VideoAdapter::Std, "Standard VGA"), (VideoAdapter::Vmware, "VMware SVGA")]);
+            });
+            ui.add_enabled_ui(r.adapter == VideoAdapter::Vmware, |ui| {
+                ui.checkbox(&mut r.accel3d, "3D acceleration on the host GPU (experimental)")
+                    .on_disabled_hover_text("Needs the VMware SVGA adapter");
+            });
+            if r.adapter != VideoAdapter::Vmware {
+                r.accel3d = false;
+            }
+        }
+
+        section(ui, "Security");
+        ui.checkbox(&mut r.tpm, "TPM 2.0 (state kept in the VM)");
+
+        section(ui, "Network");
+        ui.horizontal(|ui| {
+            segmented(ui, &mut r.network, &[(NetworkMode::User, "NAT"), (NetworkMode::None, "No network")]);
+            if r.network == NetworkMode::User {
+                ui.label(RichText::new("Internet through the host, DHCP").color(WEAK));
+            }
+        });
+
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new("Advanced").id_salt("create-advanced").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Backend");
+                egui::ComboBox::from_id_salt("create-backend").selected_text(r.backend.label()).show_ui(ui, |ui| {
+                    for b in BackendKind::ALL {
+                        ui.selectable_value(&mut r.backend, *b, b.label());
                     }
                 });
             });
-        result
+            ui.label(RichText::new("Automatic runs the VM natively on WHPX whenever it can.").small().color(WEAK));
+            if r.mode == BootMode::Firmware {
+                ui.add_space(4.0);
+                let mut gpu = r.gpu == GpuMode::Partition;
+                if ui.checkbox(&mut gpu, "Share the host GPU (GPU partitioning, runs on Hyper-V)").changed() {
+                    r.gpu = if gpu { GpuMode::Partition } else { GpuMode::None };
+                    if gpu {
+                        r.backend = BackendKind::HyperV;
+                        r.firmware = Firmware::Uefi;
+                        r.disk_format = DiskFormat::Vhdx;
+                    } else if r.backend == BackendKind::HyperV {
+                        r.backend = BackendKind::Auto;
+                    }
+                }
+            }
+        });
+    }
+
+    fn page_storage(&mut self, ui: &mut egui::Ui) {
+        let r = &mut self.req;
+        let w = (ui.available_width() - 2.0 * 10.0) / 3.0;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (choice, icon, title, sub) in [
+                (DiskChoice::New, Icon::Drive, "New disk", "Empty disk to install to"),
+                (DiskChoice::Existing, Icon::Drive, "Existing image", "Use a disk image file"),
+                (DiskChoice::None, Icon::NoDisk, "No disk", "e.g. a live system"),
+            ] {
+                if tile(ui, Vec2::new(w, 66.0), r.disk == choice, icon, title, sub).clicked() {
+                    r.disk = choice;
+                }
+            }
+        });
+        match r.disk {
+            DiskChoice::New => {
+                section(ui, "Size");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for gib in [16, 32, 64, 128, 256] {
+                        if ui
+                            .add(egui::Button::new(format!("{gib} GiB")).selected(r.disk_size_gib == gib).min_size(Vec2::new(64.0, 28.0)))
+                            .clicked()
+                        {
+                            r.disk_size_gib = gib;
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("or").color(WEAK));
+                    ui.add(egui::DragValue::new(&mut r.disk_size_gib).range(1..=65_536).suffix(" GiB"));
+                });
+                section(ui, "Format");
+                ui.add_enabled_ui(r.gpu != GpuMode::Partition, |ui| {
+                    egui::ComboBox::from_id_salt("create-fmt").selected_text(r.disk_format.label()).show_ui(ui, |ui| {
+                        for f in DiskFormat::ALL {
+                            ui.selectable_value(&mut r.disk_format, *f, f.label());
+                        }
+                    });
+                });
+                note(ui, "VHDX is the native format: it supports snapshots and runs on every backend.");
+            }
+            DiskChoice::Existing => {
+                section(ui, "Disk image");
+                file_field(ui, &mut r.existing, Some(("Disk images", DISK_IMAGES)), "VHDX, QCOW2, RAW, VMDK, VDI or VHD");
+                ui.checkbox(&mut r.copy_existing, "Copy the image into the VM (portable; the original stays untouched)");
+            }
+            DiskChoice::None => {
+                note(ui, "The VM starts without a hard disk. Disks can be added later under Settings > Disks.");
+            }
+        }
+    }
+
+    fn page_summary(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Name");
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.req.name)
+                .font(FontId::proportional(17.0))
+                .desired_width(f32::INFINITY)
+                .margin(Vec2::new(8.0, 6.0)),
+        );
+        if resp.changed() {
+            self.name_edited = true;
+        }
+        section(ui, "Location");
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 90.0).max(120.0);
+            ui.add(egui::TextEdit::singleline(&mut self.req.location).desired_width(w));
+            if ui.button("Browse …").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_directory(&self.req.location).pick_folder() {
+                    self.req.location = p.display().to_string();
+                }
+            }
+        });
+
+        section(ui, "Configuration");
+        let r = &self.req;
+        let t = self.template.unwrap_or(Template::Other);
+        let media = match t {
+            Template::LinuxKernel => {
+                let mut s = file_name(&r.kernel).unwrap_or_default();
+                if let Some(i) = file_name(&r.initrd) {
+                    s += &format!(" + {i}");
+                }
+                s
+            }
+            Template::ExistingDisk => file_name(&r.existing).unwrap_or_default(),
+            _ => file_name(&r.iso).unwrap_or_else(|| "none – attach later".into()),
+        };
+        let firmware = if r.mode == BootMode::Kernel { "direct kernel boot".to_string() } else { r.firmware.label().to_string() };
+        let mut hw = format!("{} vCPU · {}", r.cpus, format_size(r.memory_mib << 20));
+        if r.tpm {
+            hw += " · TPM 2.0";
+        }
+        let display = if r.headless {
+            "Console only".to_string()
+        } else {
+            format!("{}{}", r.adapter.label(), if r.accel3d { " with 3D" } else { "" })
+        };
+        let storage = match r.disk {
+            DiskChoice::New => format!("New {} GiB disk ({})", r.disk_size_gib, r.disk_format.label()),
+            DiskChoice::Existing => format!(
+                "{}{}",
+                file_name(&r.existing).unwrap_or_default(),
+                if r.copy_existing { " (copied)" } else { "" }
+            ),
+            DiskChoice::None => "No disk".into(),
+        };
+        let storage_step = if t == Template::ExistingDisk { Step::Media } else { Step::Storage };
+        let rows: Vec<(&str, String, Step)> = vec![
+            ("System", format!("{} ({})", t.title(), r.os.label()), Step::System),
+            ("Boot", firmware, Step::Media),
+            (if t == Template::LinuxKernel { "Kernel" } else if t == Template::ExistingDisk { "Disk image" } else { "ISO image" }, media, Step::Media),
+            ("Hardware", hw, Step::Hardware),
+            ("Display", display, Step::Hardware),
+            ("Network", r.network.label().into(), Step::Hardware),
+            ("Backend", r.backend.label().into(), Step::Hardware),
+            ("Storage", storage, storage_step),
+        ];
+        let mut go = None;
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (k, v, step) in rows {
+                    ui.horizontal(|ui| {
+                        let h = ui.spacing().interact_size.y;
+                        ui.allocate_ui_with_layout(Vec2::new(100.0, h), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(100.0);
+                            ui.label(RichText::new(k).color(WEAK));
+                        });
+                        let w = (ui.available_width() - 70.0).max(50.0);
+                        ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_width(w);
+                            ui.add(egui::Label::new(v).truncate());
+                        });
+                        if ui.link(RichText::new("Change").color(Palette::ACCENT)).clicked() {
+                            go = Some(step);
+                        }
+                    });
+                }
+            });
+        if let Some(s) = go {
+            self.go_to(s);
+        }
     }
 }
+
+// ----------------------------------------------------------------- widgets
+
+fn primary_button(label: &str) -> egui::Button<'_> {
+    chrome::primary_button(label).min_size(Vec2::new(120.0, 32.0))
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(title).strong().size(13.5));
+    ui.add_space(2.0);
+}
+
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).color(WEAK).small());
+}
+
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new("ℹ").color(Palette::ACCENT));
+        ui.add(egui::Label::new(RichText::new(text).color(WEAK)).wrap());
+    });
+}
+
+/// A row of toggle buttons for one value.
+fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (v, label) in options {
+            if ui.add(egui::Button::new(*label).selected(*value == *v).min_size(Vec2::new(72.0, 28.0))).clicked() {
+                *value = *v;
+            }
+        }
+    });
+}
+
+/// A framed block with an icon on the left.
+fn card<R>(ui: &mut egui::Ui, icon: Icon, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+        .corner_radius(10.0)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                paint_icon(ui.painter(), rect, icon);
+                ui.add_space(8.0);
+                ui.vertical(add).inner
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Path text field with a browse button and a line saying whether the file exists.
+fn file_field(ui: &mut egui::Ui, value: &mut String, filter: Option<(&str, &[&str])>, hint: &str) -> bool {
+    let mut changed = false;
+    let h = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), h), Layout::right_to_left(Align::Center), |ui| {
+        let browse = ui.button("Browse …");
+        let hint = RichText::new(hint).color(Color32::from_gray(110));
+        changed |= ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(ui.available_width())).changed();
+        if browse.clicked() {
+            let mut d = rfd::FileDialog::new();
+            if let Some((name, ext)) = filter {
+                d = d.add_filter(name, ext).add_filter("All files", &["*"]);
+            }
+            if let Some(dir) = opt_path(value).and_then(|p| p.parent().map(Path::to_path_buf)) {
+                d = d.set_directory(dir);
+            }
+            if let Some(p) = d.pick_file() {
+                *value = p.display().to_string();
+                changed = true;
+            }
+        }
+    });
+    if let Some(p) = opt_path(value) {
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() => ui.label(RichText::new(format!("✔ {}", format_size(m.len()))).small().color(GOOD)),
+            _ => ui.label(RichText::new("File not found").small().color(ERROR)),
+        };
+    }
+    changed
+}
+
+/// A selectable tile with icon, title and a line of text.
+fn tile(ui: &mut egui::Ui, size: Vec2, selected: bool, icon: Icon, title: &str, subtitle: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter().clone();
+    let (fill, stroke) = if selected {
+        (Palette::ACCENT.gamma_multiply(0.16), Stroke::new(1.5_f32, Palette::ACCENT))
+    } else if resp.hovered() {
+        (Color32::from_rgb(0x2E, 0x32, 0x3A), Stroke::new(1.0_f32, Palette::ACCENT.gamma_multiply(0.5)))
+    } else {
+        (ui.visuals().faint_bg_color, Stroke::new(1.0_f32, Palette::BORDER))
+    };
+    p.rect(rect, 10.0, fill, stroke, StrokeKind::Inside);
+    let icon_size = (size.y - 30.0).clamp(26.0, 38.0);
+    let icon_rect = Rect::from_min_size(Pos2::new(rect.min.x + 14.0, rect.center().y - icon_size / 2.0), Vec2::splat(icon_size));
+    paint_icon(&p, icon_rect, icon);
+    let text = Rect::from_min_max(Pos2::new(icon_rect.max.x + 12.0, rect.min.y + 6.0), Pos2::new(rect.max.x - 22.0, rect.max.y - 6.0));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
+    child.style_mut().interaction.selectable_labels = false;
+    child.spacing_mut().item_spacing.y = 1.0;
+    child.add_space((text.height() - 36.0).max(0.0) / 2.0);
+    child.add(egui::Label::new(RichText::new(title).strong().size(14.5)).truncate());
+    child.add(egui::Label::new(RichText::new(subtitle).small().color(WEAK)).truncate());
+    if selected {
+        let c = Pos2::new(rect.max.x - 14.0, rect.min.y + 14.0);
+        p.circle_filled(c, 8.0, Palette::ACCENT);
+        p.text(c, Align2::CENTER_CENTER, "✔", FontId::proportional(10.0), Color32::WHITE);
+    }
+    resp
+}
+
+// ----------------------------------------------------------------- icons
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Windows(Color32),
+    WindowsClassic,
+    Penguin,
+    Terminal,
+    Monitor,
+    Disc,
+    Drive,
+    NoDisk,
+}
+
+fn paint_icon(p: &Painter, rect: Rect, icon: Icon) {
+    let s = rect.width();
+    let c = rect.center();
+    let line = Stroke::new((s / 20.0).max(1.5), Palette::TEXT);
+    match icon {
+        Icon::Windows(color) => {
+            let gap = s * 0.07;
+            let h = (s * 0.84 - gap) / 2.0;
+            let o = c - Vec2::splat(h + gap / 2.0);
+            for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let min = o + Vec2::new(i * (h + gap), j * (h + gap));
+                p.rect_filled(Rect::from_min_size(min, Vec2::splat(h)), 2.0, color);
+            }
+        }
+        Icon::WindowsClassic => {
+            let colors = [
+                Color32::from_rgb(0xF2, 0x50, 0x22),
+                Color32::from_rgb(0x7F, 0xBA, 0x00),
+                Color32::from_rgb(0x00, 0xA4, 0xEF),
+                Color32::from_rgb(0xFF, 0xB9, 0x00),
+            ];
+            let gap = s * 0.07;
+            let h = (s * 0.84 - gap) / 2.0;
+            let o = c - Vec2::splat(h + gap / 2.0);
+            for (k, (i, j)) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
+                let min = o + Vec2::new(i * (h + gap), j * (h + gap));
+                p.rect_filled(Rect::from_min_size(min, Vec2::splat(h)), 4.0, colors[k]);
+            }
+        }
+        Icon::Penguin => {
+            let dark = Color32::from_gray(28);
+            let belly = Color32::from_rgb(0xF2, 0xEE, 0xE4);
+            let orange = Color32::from_rgb(0xF5, 0xB0, 0x1A);
+            // feet behind the body
+            p.add(Shape::ellipse_filled(c + Vec2::new(-s * 0.17, s * 0.42), Vec2::new(s * 0.15, s * 0.07), orange));
+            p.add(Shape::ellipse_filled(c + Vec2::new(s * 0.17, s * 0.42), Vec2::new(s * 0.15, s * 0.07), orange));
+            p.add(Shape::ellipse_filled(c + Vec2::new(0.0, s * 0.06), Vec2::new(s * 0.32, s * 0.38), Color32::from_gray(160)));
+            p.add(Shape::ellipse_filled(c + Vec2::new(0.0, s * 0.06), Vec2::new(s * 0.30, s * 0.36), dark));
+            p.add(Shape::ellipse_filled(c + Vec2::new(0.0, s * 0.16), Vec2::new(s * 0.20, s * 0.24), belly));
+            for dx in [-0.08, 0.08] {
+                let e = c + Vec2::new(s * dx, -s * 0.13);
+                p.circle_filled(e, s * 0.055, Color32::WHITE);
+                p.circle_filled(e + Vec2::new(0.0, s * 0.01), s * 0.025, dark);
+            }
+            let b = c + Vec2::new(0.0, -s * 0.03);
+            p.add(Shape::convex_polygon(
+                vec![b + Vec2::new(-s * 0.08, -s * 0.03), b + Vec2::new(s * 0.08, -s * 0.03), b + Vec2::new(0.0, s * 0.06)],
+                orange,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Terminal => {
+            let r = Rect::from_center_size(c, Vec2::new(s * 0.92, s * 0.72));
+            p.rect(r, 4.0, Color32::from_gray(22), Stroke::new(1.5_f32, Color32::from_gray(150)), StrokeKind::Inside);
+            let g = Stroke::new((s / 14.0).max(1.5), GOOD);
+            let a = r.min + Vec2::new(r.width() * 0.18, r.height() * 0.3);
+            p.line_segment([a, a + Vec2::new(s * 0.14, s * 0.11)], g);
+            p.line_segment([a + Vec2::new(s * 0.14, s * 0.11), a + Vec2::new(0.0, s * 0.22)], g);
+            let u = a + Vec2::new(s * 0.24, s * 0.24);
+            p.line_segment([u, u + Vec2::new(s * 0.22, 0.0)], g);
+        }
+        Icon::Monitor => {
+            let screen = Rect::from_center_size(c - Vec2::new(0.0, s * 0.08), Vec2::new(s * 0.92, s * 0.6));
+            p.rect(screen, 4.0, Palette::ACCENT.gamma_multiply(0.35), line, StrokeKind::Inside);
+            let foot = screen.center_bottom();
+            p.line_segment([foot, foot + Vec2::new(0.0, s * 0.14)], line);
+            p.line_segment([foot + Vec2::new(-s * 0.18, s * 0.16), foot + Vec2::new(s * 0.18, s * 0.16)], line);
+        }
+        Icon::Disc => {
+            p.circle_filled(c, s * 0.46, Color32::from_rgb(0x9A, 0xA6, 0xB8));
+            p.circle_filled(c + Vec2::new(-s * 0.1, -s * 0.1), s * 0.26, Color32::from_rgb(0xC8, 0xD2, 0xE0));
+            p.circle_filled(c, s * 0.16, Color32::from_gray(70));
+            p.circle_filled(c, s * 0.07, Palette::PANEL);
+        }
+        Icon::Drive | Icon::NoDisk => {
+            let body = Rect::from_center_size(c, Vec2::new(s * 0.92, s * 0.6));
+            let color = if matches!(icon, Icon::NoDisk) { Color32::from_gray(110) } else { Palette::TEXT };
+            p.rect(body, 5.0, Color32::from_gray(45), Stroke::new(1.5_f32, color), StrokeKind::Inside);
+            let y = body.min.y + body.height() * 0.6;
+            p.line_segment([Pos2::new(body.min.x, y), Pos2::new(body.max.x, y)], Stroke::new(1.0_f32, color));
+            let led = if matches!(icon, Icon::NoDisk) { Color32::from_gray(90) } else { GOOD };
+            p.circle_filled(Pos2::new(body.max.x - s * 0.14, body.max.y - body.height() * 0.2), s * 0.045, led);
+            if matches!(icon, Icon::NoDisk) {
+                let r = rect.shrink(s * 0.08);
+                p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(2.0_f32, ERROR));
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- creation
 
 fn opt_path(s: &str) -> Option<PathBuf> {
     let t = s.trim().trim_matches('"');
     (!t.is_empty()).then(|| PathBuf::from(t))
+}
+
+fn file_name(s: &str) -> Option<String> {
+    opt_path(s).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+fn check_file(s: &str, what: &str, required: bool) -> Result<(), String> {
+    match opt_path(s) {
+        None if required => Err(format!("Choose {what}")),
+        None => Ok(()),
+        Some(p) if p.is_file() => Ok(()),
+        Some(p) => Err(format!("{} not found", p.display())),
+    }
 }
 
 fn copy_into(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
@@ -292,7 +1197,10 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
     let mut cfg = VmConfig::new(req.name.trim(), req.os);
     cfg.hardware.cpus = req.cpus;
     cfg.hardware.memory_mib = req.memory_mib;
+    cfg.hardware.tpm = req.tpm;
     cfg.display.mode = if req.headless { DisplayMode::Headless } else { DisplayMode::Graphical };
+    cfg.display.adapter = req.adapter;
+    cfg.display.accel3d = req.accel3d && req.adapter == VideoAdapter::Vmware;
     // "Auto" picks the native backend whenever it can run the VM.
     cfg.backend.kind = req.backend;
     cfg.network.mode = req.network;
@@ -303,7 +1211,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
         BootMode::Firmware => {
             cfg.hardware.firmware = req.firmware;
             cfg.hardware.gpu = req.gpu;
-            cfg.boot.iso = opt_path(&req.iso).map(|p| std::path::absolute(p)).transpose()?;
+            cfg.boot.iso = opt_path(&req.iso).map(std::path::absolute).transpose()?;
             if cfg.boot.iso.is_some() {
                 cfg.boot.order = vc_core::BootOrder::CdromFirst;
             }

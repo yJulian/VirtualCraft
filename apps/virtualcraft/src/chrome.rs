@@ -19,6 +19,27 @@ impl Palette {
     pub const ACCENT: Color32 = Color32::from_rgb(0x4C, 0x8D, 0xF6);
     pub const TEXT: Color32 = Color32::from_rgb(0xDD, 0xE1, 0xE8);
     pub const CLOSE: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
+    pub const DANGER: Color32 = Color32::from_rgb(0xC8, 0x45, 0x3C);
+    pub const WEAK: Color32 = Color32::from_gray(140);
+}
+
+/// The accent-colored button for the main action of a view or dialog.
+pub fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(Palette::ACCENT)
+}
+
+/// A red button for destructive actions.
+pub fn danger_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(Palette::DANGER)
+}
+
+/// A rounded card with the faint background.
+pub fn card_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(16, 12))
 }
 
 /// Dark theme with rounded widgets and the accent color.
@@ -105,7 +126,7 @@ pub fn title_bar(
 }
 
 /// VirtualCraft mark: a cube outline in the accent color.
-fn logo(ui: &mut egui::Ui, size: f32) {
+pub fn logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = ui.painter();
     let c = rect.center();

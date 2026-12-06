@@ -14,7 +14,6 @@ pub enum SettingsAction {
 }
 
 pub struct SettingsEditor {
-    pub root: PathBuf,
     cfg: VmConfig,
     original: VmConfig,
     new_disk_gib: u64,
@@ -59,7 +58,6 @@ macro_rules! combo {
 impl SettingsEditor {
     pub fn new(vm: &VmBundle) -> Self {
         SettingsEditor {
-            root: vm.root.clone(),
             cfg: vm.config.clone(),
             original: vm.config.clone(),
             new_disk_gib: 16,
@@ -81,6 +79,24 @@ impl SettingsEditor {
         if running {
             ui.label(RichText::new("The VM is running – settings can only be changed while it is powered off.").weak());
         }
+        // Save and Discard stay visible at the bottom, however far the page scrolls.
+        let dirty = self.cfg != self.original;
+        egui::TopBottomPanel::bottom("settings-actions")
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 }))
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let save = crate::chrome::primary_button("Save").min_size(egui::vec2(90.0, 30.0));
+                    if ui.add_enabled(editable && dirty, save).clicked() {
+                        action = Some(SettingsAction::Save(self.cfg.clone()));
+                    }
+                    if ui.add_enabled(dirty, egui::Button::new("Discard").min_size(egui::vec2(90.0, 30.0))).clicked() {
+                        self.cfg = self.original.clone();
+                    }
+                    if dirty {
+                        ui.label(RichText::new("Unsaved changes").color(egui::Color32::from_rgb(230, 180, 60)));
+                    }
+                });
+            });
         let c = &mut self.cfg;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_enabled_ui(editable, |ui| {
@@ -225,7 +241,7 @@ impl SettingsEditor {
                                 combo!(ui, format!("set-fwd-proto-{i}"), f.protocol, Protocol);
                                 ui.label("Host");
                                 ui.add(egui::DragValue::new(&mut f.host_port).range(1..=65535));
-                                ui.label("→ Guest");
+                                ui.label("to guest");
                                 ui.add(egui::DragValue::new(&mut f.guest_port).range(1..=65535));
                                 if ui.button("✖").clicked() {
                                     remove = Some(i);
@@ -242,17 +258,7 @@ impl SettingsEditor {
                     ui.end_row();
                 });
             });
-
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let dirty = *c != self.original;
-                if ui.add_enabled(editable && dirty, egui::Button::new(RichText::new("Save").strong())).clicked() {
-                    action = Some(SettingsAction::Save(c.clone()));
-                }
-                if ui.add_enabled(dirty, egui::Button::new("Discard")).clicked() {
-                    *c = self.original.clone();
-                }
-            });
         });
         action
     }

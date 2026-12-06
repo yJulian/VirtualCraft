@@ -135,7 +135,8 @@ struct App {
     tab: Tab,
     poller: StatusPoller,
     create: Option<CreateDialog>,
-    settings: Option<SettingsEditor>,
+    /// Settings editors by bundle; an unsaved one survives switching VMs.
+    settings: HashMap<PathBuf, SettingsEditor>,
     display: Option<DisplayView>,
     consoles: HashMap<PathBuf, ConsoleView>,
     jobs: Vec<Job>,
@@ -167,7 +168,7 @@ impl App {
             tab: Tab::Overview,
             poller: StatusPoller::new(&cc.egui_ctx),
             create: None,
-            settings: None,
+            settings: HashMap::new(),
             display: None,
             consoles: HashMap::new(),
             jobs: Vec::new(),
@@ -225,6 +226,26 @@ impl App {
             .collect();
         self.poller
             .set_bundles(self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().cloned()).collect());
+    }
+
+    fn open_create(&mut self) {
+        let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
+        self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names));
+    }
+
+    fn pick_package(&mut self, ctx: &egui::Context) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("VirtualCraft package", &[PACKAGE_EXTENSION]).pick_file() {
+            self.import_package(ctx, p);
+        }
+    }
+
+    fn select(&mut self, path: PathBuf) {
+        if self.selected.as_ref() != Some(&path) {
+            self.selected = Some(path);
+            self.display = None;
+            // Unsaved settings of other VMs stay as drafts; clean ones are re-read.
+            self.settings.retain(|_, s| s.is_dirty());
+        }
     }
 
     fn selected_bundle(&self) -> Option<VmBundle> {
@@ -340,6 +361,9 @@ impl App {
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for p in dropped {
+            if self.create.as_mut().is_some_and(|d| d.drop_file(&p)) {
+                continue;
+            }
             if p.extension().is_some_and(|e| e == PACKAGE_EXTENSION) {
                 self.import_package(ctx, p);
             } else if p.is_dir() || p.file_name().is_some_and(|n| n == "vm.toml") {
@@ -378,8 +402,8 @@ impl App {
         {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("New VM …").clicked() {
-                        self.create = Some(CreateDialog::new(&self.lib.vm_dir()));
+                    if ui.add(egui::Button::new("New VM …").shortcut_text("Ctrl+N")).clicked() {
+                        self.open_create();
                         ui.close_menu();
                     }
                     if ui.button("Open VM bundle (.vcvm) …").clicked() {
@@ -388,11 +412,9 @@ impl App {
                             self.open_bundle(&p);
                         }
                     }
-                    if ui.button("Import package (.vcraft) …").clicked() {
+                    if ui.add(egui::Button::new("Import package (.vcraft) …").shortcut_text("Ctrl+O")).clicked() {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new().add_filter("VirtualCraft package", &[PACKAGE_EXTENSION]).pick_file() {
-                            self.import_package(ctx, p);
-                        }
+                        self.pick_package(ctx);
                     }
                     ui.separator();
                     if ui.button("Open VM folder").clicked() {
@@ -433,185 +455,353 @@ impl App {
     }
 
     fn vm_list(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("vm-list").resizable(true).default_width(270.0).min_width(220.0).show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading("Virtual machines");
-            });
-            ui.horizontal(|ui| {
-                if ui.button("+ New").clicked() {
-                    self.create = Some(CreateDialog::new(&self.lib.vm_dir()));
-                }
-                if ui.button("Import").on_hover_text("Import a .vcraft package (or drag a file into the window)").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("VirtualCraft package", &[PACKAGE_EXTENSION]).pick_file() {
-                        self.import_package(ctx, p);
-                    }
-                }
-            });
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search …").desired_width(f32::INFINITY));
-            ui.separator();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                if self.vms.is_empty() {
-                    ui.add_space(20.0);
-                    ui.label(RichText::new("No VMs yet.\nCreate one with “+ New”\nor drag a .vcraft package in.").weak());
-                }
-                let filter = self.filter.to_lowercase();
-                let mut clicked = None;
-                for e in &self.vms {
-                    let (name, sub, state) = match &e.bundle {
-                        Ok(b) => {
-                            let st = self.poller.state(&b.root);
-                            (
-                                b.config.name.clone(),
-                                format!("{} · {} vCPU · {}", b.config.os.label(), b.config.hardware.cpus, format_size(b.config.hardware.memory_mib << 20)),
-                                Some(st),
-                            )
+        let mut action = None;
+        egui::SidePanel::left("vm-list")
+            .resizable(true)
+            .default_width(280.0)
+            .min_width(230.0)
+            .frame(egui::Frame::new().fill(chrome::Palette::BG).inner_margin(egui::Margin { left: 10, right: 10, top: 10, bottom: 6 }))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Virtual machines").strong().size(15.0));
+                    ui.label(RichText::new(self.vms.len().to_string()).color(chrome::Palette::WEAK));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(chrome::primary_button("+ New")).on_hover_text("Create a virtual machine (Ctrl+N)").clicked() {
+                            action = Some(ListAction::New);
                         }
-                        Err(_) => (e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "Bundle not found".into(), None),
-                    };
-                    if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
-                        continue;
+                        if ui.button("Import").on_hover_text("Import a .vcraft package (Ctrl+O) – or drop it onto the window").clicked() {
+                            action = Some(ListAction::Import);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text(RichText::new("🔍 Search").color(Color32::from_gray(110)))
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::vec2(8.0, 5.0)),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if self.vms.is_empty() {
+                        ui.add_space(30.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("No virtual machines yet").strong());
+                            ui.label(RichText::new("Create one, or drop a .vcraft\npackage onto the window.").color(chrome::Palette::WEAK));
+                            ui.add_space(8.0);
+                            if ui.add(chrome::primary_button("Create a VM")).clicked() {
+                                action = Some(ListAction::New);
+                            }
+                        });
                     }
-                    let selected = self.selected.as_ref() == Some(&e.path);
-                    let resp = egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .corner_radius(6.0)
-                        .fill(if selected { ui.visuals().selection.bg_fill.gamma_multiply(0.6) } else { Color32::TRANSPARENT })
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                status_dot(ui, state.as_ref(), 16.0);
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(&name).strong());
-                                    ui.label(RichText::new(sub).small().weak());
-                                });
+                    let filter = self.filter.to_lowercase();
+                    let mut shown = 0;
+                    for e in &self.vms {
+                        let (name, state) = match &e.bundle {
+                            Ok(b) => (b.config.name.clone(), Some(self.poller.state(&b.root))),
+                            Err(_) => (e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), None),
+                        };
+                        if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+                            continue;
+                        }
+                        shown += 1;
+                        let selected = self.selected.as_ref() == Some(&e.path);
+                        let resp = vm_row(ui, e, &name, state.as_ref(), selected, self.settings.get(&e.path).is_some_and(|s| s.is_dirty()));
+                        if resp.clicked() {
+                            action = Some(ListAction::Select(e.path.clone()));
+                        }
+                        let Ok(b) = &e.bundle else {
+                            resp.context_menu(|ui| {
+                                if ui.button("Remove from list").clicked() {
+                                    action = Some(ListAction::Forget(e.path.clone()));
+                                    ui.close_menu();
+                                }
                             });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        clicked = Some(e.path.clone());
+                            continue;
+                        };
+                        let active = state.as_ref().is_some_and(|s| s.is_active());
+                        if resp.double_clicked() {
+                            action = Some(if active { ListAction::Show(e.path.clone()) } else { ListAction::Start(b.clone()) });
+                        }
+                        resp.context_menu(|ui| {
+                            let mut pick = |a: ListAction, ui: &mut egui::Ui| {
+                                action = Some(a);
+                                ui.close_menu();
+                            };
+                            if active {
+                                if ui.button("Show display").clicked() {
+                                    pick(ListAction::Show(e.path.clone()), ui);
+                                }
+                                if ui.button("Shut down").clicked() {
+                                    pick(ListAction::Shutdown(b.clone()), ui);
+                                }
+                                if ui.button("Power off …").clicked() {
+                                    pick(ListAction::PowerOff(b.clone()), ui);
+                                }
+                            } else if ui.button("▶ Start").clicked() {
+                                pick(ListAction::Start(b.clone()), ui);
+                            }
+                            ui.separator();
+                            if ui.button("Settings").clicked() {
+                                pick(ListAction::Tab(e.path.clone(), Tab::Settings), ui);
+                            }
+                            if ui.button("Snapshots").clicked() {
+                                pick(ListAction::Tab(e.path.clone(), Tab::Snapshots), ui);
+                            }
+                            if ui.add_enabled(!active, egui::Button::new("Export …")).clicked() {
+                                pick(ListAction::Export(b.clone()), ui);
+                            }
+                            if ui.button("Show in folder").clicked() {
+                                open_in_file_manager(&b.root);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.add_enabled(!active, egui::Button::new("Remove …")).clicked() {
+                                pick(ListAction::Remove(b.clone()), ui);
+                            }
+                        });
                     }
-                }
-                if let Some(c) = clicked {
-                    if self.selected.as_ref() != Some(&c) {
-                        self.selected = Some(c);
-                        self.display = None;
-                        self.settings = None;
+                    if shown == 0 && !self.vms.is_empty() {
+                        ui.add_space(16.0);
+                        ui.vertical_centered(|ui| ui.label(RichText::new("No VM matches the search").color(chrome::Palette::WEAK)));
                     }
-                }
+                });
             });
-        });
+        if let Some(a) = action {
+            self.list_action(ctx, a);
+        }
+    }
+
+    fn list_action(&mut self, ctx: &egui::Context, action: ListAction) {
+        match action {
+            ListAction::New => self.open_create(),
+            ListAction::Import => self.pick_package(ctx),
+            ListAction::Select(p) => self.select(p),
+            ListAction::Tab(p, tab) => {
+                self.select(p);
+                self.tab = tab;
+            }
+            ListAction::Show(p) => {
+                self.select(p);
+                self.tab = if self.selected_bundle().is_some_and(|b| b.config.is_headless()) { Tab::Console } else { Tab::Display };
+            }
+            ListAction::Start(vm) => {
+                self.select(vm.root.clone());
+                self.start_vm(ctx, vm, false);
+            }
+            ListAction::Shutdown(vm) => self.simple_action(ctx, vm, "Shut down", runtime::shutdown, "shutdown requested"),
+            ListAction::PowerOff(vm) => self.confirm = Some(Confirm::PowerOff { root: vm.root.clone(), name: vm.config.name.clone() }),
+            ListAction::Export(vm) => self.export_vm(ctx, vm),
+            ListAction::Remove(vm) => {
+                self.confirm = Some(Confirm::Remove { root: vm.root.clone(), name: vm.config.name.clone(), delete_files: false })
+            }
+            ListAction::Forget(path) => {
+                match self.lib.remove(&path) {
+                    Ok(()) => self.toast("Removed from the list", false),
+                    Err(e) => self.toast(format!("{e:#}"), true),
+                }
+                self.reload();
+            }
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, vm: &VmBundle, state: &VmState) {
         let active = state.is_active();
         let running = matches!(state, VmState::Running);
         let paused = matches!(state, VmState::Paused);
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!active, egui::Button::new(RichText::new("▶ Start").strong())).clicked() {
-                self.start_vm(ctx, vm.clone(), false);
-            }
-            if self.backends.select(vm).is_ok_and(|b| b.kind() == BackendKind::Qemu)
-                && ui.add_enabled(!active, egui::Button::new("Start with window")).on_hover_text("Also open the QEMU display window").clicked()
-            {
-                self.start_vm(ctx, vm.clone(), true);
-            }
-            if ui.add_enabled(running, egui::Button::new("🔌 Shut down")).on_hover_text("Shut the guest down cleanly").clicked() {
-                self.simple_action(ctx, vm.clone(), "Shut down", runtime::shutdown, "shutdown requested");
-            }
-            if ui.add_enabled(active, egui::Button::new("■ Power off")).on_hover_text("Power off immediately (like pulling the plug)").clicked() {
-                self.confirm = Some(Confirm::PowerOff { root: vm.root.clone(), name: vm.config.name.clone() });
-            }
-            if paused {
-                if ui.button("▶ Resume").clicked() {
-                    self.simple_action(ctx, vm.clone(), "Resume", runtime::resume, "resumed");
+        let busy = self.jobs.iter().any(|j| j.title.contains(&format!("“{}”", vm.config.name)));
+        ui.horizontal(|ui| {
+            // Power: the one main action first, accent-colored.
+            if !active {
+                if ui
+                    .add_enabled(!busy, chrome::primary_button("▶  Start").min_size(egui::vec2(96.0, 30.0)))
+                    .on_hover_text("Start the VM (double-click in the list does the same)")
+                    .clicked()
+                {
+                    self.start_vm(ctx, vm.clone(), false);
                 }
-            } else if ui.add_enabled(running, egui::Button::new("⏸ Pause")).clicked() {
-                self.simple_action(ctx, vm.clone(), "Pause", runtime::pause, "paused");
+                if self.backends.select(vm).is_ok_and(|b| b.kind() == BackendKind::Qemu)
+                    && ui.button("Start with window").on_hover_text("Also open the QEMU display window").clicked()
+                {
+                    self.start_vm(ctx, vm.clone(), true);
+                }
+            } else {
+                if ui.add_enabled(running, egui::Button::new("🔌  Shut down")).on_hover_text("Ask the guest to shut down cleanly").clicked() {
+                    self.simple_action(ctx, vm.clone(), "Shut down", runtime::shutdown, "shutdown requested");
+                }
+                if paused {
+                    if ui.add(chrome::primary_button("▶  Resume")).clicked() {
+                        self.simple_action(ctx, vm.clone(), "Resume", runtime::resume, "resumed");
+                    }
+                } else if ui.add_enabled(running, egui::Button::new("⏸  Pause")).clicked() {
+                    self.simple_action(ctx, vm.clone(), "Pause", runtime::pause, "paused");
+                }
+                if ui.add_enabled(running, egui::Button::new("⟳  Restart")).on_hover_text("Hard reset").clicked() {
+                    self.simple_action(ctx, vm.clone(), "Restart", runtime::reset, "restarted");
+                }
+                if ui.button("■  Power off").on_hover_text("Power off immediately (like pulling the plug)").clicked() {
+                    self.confirm = Some(Confirm::PowerOff { root: vm.root.clone(), name: vm.config.name.clone() });
+                }
             }
-            if ui.add_enabled(running, egui::Button::new("⟳ Restart")).clicked() {
-                self.simple_action(ctx, vm.clone(), "Restart", runtime::reset, "restarted");
-            }
-            ui.separator();
-            if ui.add_enabled(!active, egui::Button::new("📦 Export")).on_hover_text("Save as a portable .vcraft package").clicked() {
-                self.export_vm(ctx, vm.clone());
-            }
-            if ui.button("🗁 Folder").clicked() {
-                open_in_file_manager(&vm.root);
-            }
-            if ui.add_enabled(!active, egui::Button::new("🗑 Remove")).clicked() {
-                self.confirm = Some(Confirm::Remove { root: vm.root.clone(), name: vm.config.name.clone(), delete_files: false });
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("More …", |ui| {
+                    if ui.add_enabled(!active, egui::Button::new("Export as package …")).on_hover_text("Save as a portable .vcraft package").clicked() {
+                        ui.close_menu();
+                        self.export_vm(ctx, vm.clone());
+                    }
+                    if ui.button("Show in folder").clicked() {
+                        ui.close_menu();
+                        open_in_file_manager(&vm.root);
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(!active, egui::Button::new(RichText::new("Remove …").color(Color32::from_rgb(235, 110, 100))))
+                        .on_disabled_hover_text("Shut the VM down first")
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.confirm = Some(Confirm::Remove { root: vm.root.clone(), name: vm.config.name.clone(), delete_files: false });
+                    }
+                })
+                .response
+                .on_hover_text("More actions");
+            });
         });
     }
 
-    fn overview(&self, ui: &mut egui::Ui, vm: &VmBundle, state: &VmState) {
+    fn overview(&mut self, ui: &mut egui::Ui, vm: &VmBundle, state: &VmState) {
         let c = &vm.config;
-        egui::Grid::new("overview").num_columns(2).spacing([24.0, 6.0]).striped(true).show(ui, |ui| {
-            let mut row = |k: &str, v: String| {
-                ui.label(RichText::new(k).weak());
-                ui.label(v);
-                ui.end_row();
-            };
-            row("Status", state.label());
-            if let Some(s) = runtime::summary(vm) {
-                row("Backend (running)", format!("{} – {}", s.backend.label(), s.accelerator));
-                row("Process", format!("PID {} since {}", s.pid, s.started.with_timezone(&chrono_local()).format("%H:%M:%S")));
-                row("Serial console", s.serial);
-                if let Some(v) = s.vnc {
-                    row("VNC", v);
+        let weak = chrome::Palette::WEAK;
+        let mut goto = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(4.0);
+            // Problems first: they keep the VM from starting.
+            for p in vm.validate() {
+                banner(ui, Color32::from_rgb(220, 120, 60), "⚠", &p);
+            }
+            for n in self.backends.notes(vm) {
+                banner(ui, chrome::Palette::ACCENT, "ℹ", &n);
+            }
+            if !c.description.is_empty() {
+                ui.label(RichText::new(&c.description).italics());
+                ui.add_space(6.0);
+            }
+
+            // Key figures.
+            let disk_total: u64 = c.disks.iter().filter(|d| !d.cdrom).filter_map(|d| std::fs::metadata(vm.resolve(&d.file)).ok()).map(|m| m.len()).sum();
+            let stats = [
+                ("Guest OS", c.os.label().to_string()),
+                ("Processors", format!("{} vCPU", c.hardware.cpus)),
+                ("Memory", format_size(c.hardware.memory_mib << 20)),
+                ("Disk usage", format_size(disk_total)),
+            ];
+            ui.columns(stats.len(), |cols| {
+                for (ui, (k, v)) in cols.iter_mut().zip(stats) {
+                    chrome::card_frame(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(k).small().color(weak));
+                        ui.label(RichText::new(v).size(18.0).strong());
+                    });
                 }
+            });
+            ui.add_space(10.0);
+
+            if let Some(s) = runtime::summary(vm) {
+                let (_, col) = state_color(Some(state));
+                card(ui, "Running", Some(col), |ui| {
+                    kv_grid(ui, "ov-run", vec![
+                        ("Backend", format!("{} – {}", s.backend.label(), s.accelerator)),
+                        ("Process", format!("PID {} since {}", s.pid, s.started.with_timezone(&chrono_local()).format("%H:%M:%S"))),
+                        ("Serial console", s.serial.clone()),
+                        ("VNC", s.vnc.clone().unwrap_or_else(|| "–".into())),
+                    ]);
+                });
+                ui.add_space(10.0);
             }
-            row("Guest OS", c.os.label().into());
-            row("CPUs", c.hardware.cpus.to_string());
-            row("Memory", format_size(c.hardware.memory_mib << 20));
-            row("TPM", if c.hardware.tpm { "TPM 2.0".into() } else { "off".into() });
-            row("Display", c.display.mode.label().into());
-            row("Backend (setting)", c.backend.kind.label().into());
-            match self.backends.select(vm) {
-                Ok(b) => row("Will start with", b.info().name),
-                Err(e) => row("Will start with", format!("– ({e:#})")),
-            }
+
+            let will_start = match self.backends.select(vm) {
+                Ok(b) => b.info().name,
+                Err(e) => format!("– ({e:#})"),
+            };
+            let mut boot = vec![("Firmware", if c.boot.kernel.is_some() { "Direct kernel boot".to_string() } else { c.hardware.firmware.label().to_string() })];
             if let Some(k) = &c.boot.kernel {
-                row("Kernel", k.display().to_string());
+                boot.push(("Kernel", k.display().to_string()));
             }
             if let Some(i) = &c.boot.initrd {
-                row("Initrd", i.display().to_string());
+                boot.push(("Initrd", i.display().to_string()));
             }
-            if !c.boot.cmdline.is_empty() {
-                row("Kernel parameters", c.boot.cmdline.clone());
+            if !c.boot.cmdline.is_empty() && c.boot.kernel.is_some() {
+                boot.push(("Parameters", c.boot.cmdline.clone()));
             }
             if let Some(iso) = &c.boot.iso {
-                row("ISO image", iso.display().to_string());
+                boot.push(("ISO image", iso.display().to_string()));
             }
-            for (i, d) in c.disks.iter().enumerate() {
-                let size = std::fs::metadata(vm.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or_else(|_| "missing!".into());
-                let kind = if d.cdrom { "CD/DVD" } else { d.interface.id() };
-                row(&format!("Disk {i}"), format!("{} ({}, {kind}, used {size})", d.file.display(), d.format.id()));
-            }
-            row("Network", c.network.mode.label().into());
-            if let Some(tree) = snapshot::load(vm).ok().filter(|t| !t.is_empty()) {
+            boot.push(("Boot order", c.boot.order.label().to_string()));
+            let disks: Vec<(String, String)> = c
+                .disks
+                .iter()
+                .map(|d| {
+                    let size = std::fs::metadata(vm.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or_else(|_| "missing!".into());
+                    let kind = if d.cdrom { "CD/DVD".to_string() } else { d.interface.label().to_string() };
+                    let name = d.file.file_name().map_or_else(|| d.file.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    (name, format!("{} · {kind} · {size}{}", d.format.id().to_uppercase(), if d.readonly { " · read-only" } else { "" }))
+                })
+                .collect();
+            let snapshots = snapshot::load(vm).ok().filter(|t| !t.is_empty()).map(|tree| {
                 let current = tree.current.and_then(|id| tree.get(id)).map_or("–".into(), |s| s.name.clone());
-                row("Snapshots", format!("{} (current state builds on “{current}”)", tree.snapshots.len()));
-            }
-            row("Bundle", vm.root.display().to_string());
-            row("ID", c.id.to_string());
-            row("Created", c.created.with_timezone(&chrono_local()).format("%Y-%m-%d %H:%M").to_string());
+                format!("{} · current state builds on “{current}”", tree.snapshots.len())
+            });
+
+            ui.columns(2, |cols| {
+                card(&mut cols[0], "Hardware", None, |ui| {
+                    let mut display = c.display.mode.label().to_string();
+                    if !c.is_headless() {
+                        display = format!("{} · {}{}", display, c.display.adapter.label(), if c.display.accel3d { " · 3D" } else { "" });
+                    }
+                    kv_grid(ui, "ov-hw", vec![
+                        ("Display", display),
+                        ("TPM", if c.hardware.tpm { "TPM 2.0".into() } else { "off".into() }),
+                        ("GPU", c.hardware.gpu.label().into()),
+                        ("Network", c.network.mode.label().into()),
+                        ("Backend", c.backend.kind.label().into()),
+                        ("Will start with", will_start),
+                    ]);
+                    if ui.link(RichText::new("Edit settings").color(chrome::Palette::ACCENT)).clicked() {
+                        goto = Some(Tab::Settings);
+                    }
+                });
+                cols[0].add_space(10.0);
+                card(&mut cols[0], "Bundle", None, |ui| {
+                    let mut rows = vec![
+                        ("Created", c.created.with_timezone(&chrono_local()).format("%Y-%m-%d %H:%M").to_string()),
+                        ("Location", vm.root.display().to_string()),
+                        ("ID", c.id.to_string()),
+                    ];
+                    if let Some(s) = snapshots {
+                        rows.push(("Snapshots", s));
+                    }
+                    kv_grid(ui, "ov-bundle", rows);
+                    if ui.link(RichText::new("Show in folder").color(chrome::Palette::ACCENT)).clicked() {
+                        open_in_file_manager(&vm.root);
+                    }
+                });
+
+                card(&mut cols[1], "Boot", None, |ui| kv_grid(ui, "ov-boot", boot));
+                cols[1].add_space(10.0);
+                card(&mut cols[1], "Storage", None, |ui| {
+                    if disks.is_empty() {
+                        ui.label(RichText::new("No disks attached").color(weak));
+                    }
+                    for (name, detail) in disks {
+                        ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+                        ui.label(RichText::new(detail).small().color(weak));
+                        ui.add_space(4.0);
+                    }
+                });
+            });
         });
-        let problems = vm.validate();
-        if !problems.is_empty() {
-            ui.add_space(8.0);
-            for p in problems {
-                ui.colored_label(Color32::from_rgb(220, 120, 60), format!("⚠ {p}"));
-            }
-        }
-        for n in self.backends.notes(vm) {
-            ui.label(RichText::new(format!("ℹ {n}")).weak());
-        }
-        if !c.description.is_empty() {
-            ui.add_space(8.0);
-            ui.label(&c.description);
+        if let Some(t) = goto {
+            self.tab = t;
         }
     }
 
@@ -628,7 +818,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_enabled(
                 can_take,
-                egui::TextEdit::singleline(&mut self.snapshot_name).hint_text("Name of the new snapshot").desired_width(260.0),
+                egui::TextEdit::singleline(&mut self.snapshot_name).hint_text(egui::RichText::new("Name of the new snapshot").color(egui::Color32::from_gray(110))).desired_width(260.0),
             );
             if ui.add_enabled(can_take, egui::Button::new("📷 Take snapshot")).clicked() {
                 let name = match self.snapshot_name.trim() {
@@ -695,35 +885,34 @@ impl App {
     }
 
     fn central(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let frame = egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin { left: 18, right: 18, top: 12, bottom: 10 });
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             let Some(vm) = self.selected_bundle() else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("No VM selected").size(18.0).weak());
-                });
+                self.welcome(ui, ctx);
                 return;
             };
             let state = self.poller.state(&vm.root);
 
             ui.horizontal(|ui| {
-                let col = status_dot(ui, Some(&state), 22.0);
+                let (_, col) = state_color(Some(&state));
                 ui.label(RichText::new(&vm.config.name).size(22.0).strong());
-                ui.label(RichText::new(state.label()).color(col));
+                ui.add_space(4.0);
+                state_chip(ui, &state.label(), col);
             });
+            ui.add_space(4.0);
             self.toolbar(ui, ctx, &vm, &state);
-            ui.separator();
-            ui.horizontal(|ui| {
-                for (tab, label) in [
-                    (Tab::Overview, "Overview"),
-                    (Tab::Display, "Display"),
-                    (Tab::Console, "Console"),
-                    (Tab::Settings, "Settings"),
-                    (Tab::Snapshots, "Snapshots"),
-                    (Tab::Logs, "Logs"),
-                ] {
-                    ui.selectable_value(&mut self.tab, tab, label);
-                }
-            });
-            ui.separator();
+            ui.add_space(6.0);
+            let dirty = self.settings.get(&vm.root).is_some_and(|s| s.is_dirty());
+            let tabs = [
+                (Tab::Overview, "Overview".to_string()),
+                (Tab::Display, "Display".to_string()),
+                (Tab::Console, "Console".to_string()),
+                (Tab::Settings, if dirty { "Settings •".to_string() } else { "Settings".to_string() }),
+                (Tab::Snapshots, "Snapshots".to_string()),
+                (Tab::Logs, "Logs".to_string()),
+            ];
+            tab_bar(ui, &mut self.tab, &tabs);
+            ui.add_space(8.0);
 
             // Display session only while the tab is visible and the VM runs.
             let want_display = self.tab == Tab::Display && state.is_active();
@@ -735,10 +924,12 @@ impl App {
                 Tab::Overview => self.overview(ui, &vm, &state),
                 Tab::Display => {
                     if !state.is_active() {
-                        ui.add_space(30.0);
+                        ui.add_space(ui.available_height() * 0.3);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("The VM is powered off.").size(16.0));
-                            if ui.button("▶ Start").clicked() {
+                            ui.label(RichText::new("The VM is powered off").size(18.0).strong());
+                            ui.label(RichText::new("Its screen appears here once it runs.").color(chrome::Palette::WEAK));
+                            ui.add_space(10.0);
+                            if ui.add(chrome::primary_button("▶  Start").min_size(egui::vec2(120.0, 34.0))).clicked() {
                                 self.start_vm(ctx, vm.clone(), false);
                             }
                         });
@@ -752,10 +943,7 @@ impl App {
                     c.ui(ui);
                 }
                 Tab::Settings => {
-                    if self.settings.as_ref().is_none_or(|s| s.root != vm.root) {
-                        self.settings = Some(SettingsEditor::new(&vm));
-                    }
-                    let editor = self.settings.as_mut().unwrap();
+                    let editor = self.settings.entry(vm.root.clone()).or_insert_with(|| SettingsEditor::new(&vm));
                     editor.sync(&vm);
                     if let Some(action) = editor.ui(ui, state.is_active()) {
                         self.settings_action(ctx, &vm, action);
@@ -767,6 +955,54 @@ impl App {
         });
     }
 
+    /// Shown when no VM is selected (an empty library on first start).
+    fn welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space((ui.available_height() * 0.22).max(20.0));
+        ui.vertical_centered(|ui| {
+            chrome::logo(ui, 56.0);
+            ui.add_space(8.0);
+            ui.label(RichText::new("Welcome to VirtualCraft").size(24.0).strong());
+            ui.label(RichText::new("Create a virtual machine, or bring one along as a .vcraft package.").color(chrome::Palette::WEAK));
+            ui.add_space(18.0);
+        });
+        let w = 220.0;
+        let total = 2.0 * w + 14.0;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for (title, sub, primary) in [
+                ("New virtual machine", "Windows, Linux, BSD … (Ctrl+N)", true),
+                ("Import package", "Open a .vcraft file (Ctrl+O)", false),
+            ] {
+                let resp = egui::Frame::new()
+                    .fill(if primary { chrome::Palette::ACCENT.gamma_multiply(0.2) } else { ui.visuals().faint_bg_color })
+                    .stroke(egui::Stroke::new(1.0_f32, if primary { chrome::Palette::ACCENT } else { chrome::Palette::BORDER }))
+                    .corner_radius(10.0)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.set_width(w - 32.0);
+                        ui.style_mut().interaction.selectable_labels = false;
+                        ui.label(RichText::new(title).strong().size(15.0));
+                        ui.label(RichText::new(sub).small().color(chrome::Palette::WEAK));
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    if primary {
+                        self.open_create();
+                    } else {
+                        self.pick_package(ctx);
+                    }
+                }
+            }
+        });
+        ui.add_space(14.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Tip: drop a .vcraft package or a VM folder onto the window to add it.").small().color(chrome::Palette::WEAK));
+        });
+    }
+
     fn settings_action(&mut self, ctx: &egui::Context, vm: &VmBundle, action: SettingsAction) {
         match action {
             SettingsAction::Save(cfg) => {
@@ -774,7 +1010,7 @@ impl App {
                 b.config = cfg.clone();
                 match b.save() {
                     Ok(()) => {
-                        if let Some(s) = &mut self.settings {
+                        if let Some(s) = self.settings.get_mut(&vm.root) {
                             s.saved(cfg);
                         }
                         self.reload();
@@ -784,7 +1020,7 @@ impl App {
                 }
             }
             SettingsAction::AddDisk { size_gib, format } => {
-                if self.settings.as_ref().is_some_and(|s| s.is_dirty()) {
+                if self.settings.get(&vm.root).is_some_and(|s| s.is_dirty()) {
                     return self.toast("Please save or discard your changes first", true);
                 }
                 let mut b = vm.clone();
@@ -797,36 +1033,48 @@ impl App {
                     b.save()?;
                     Ok(JobDone::Message(format!("Disk {} ({size_gib} GiB) added", rel.display())))
                 });
-                self.settings = None;
+                self.settings.remove(&vm.root);
             }
         }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(dialog) = &mut self.create {
-            let mut open = true;
-            if let Some(req) = dialog.show(ctx, &mut open) {
-                let backends = self.backends.clone();
-                let name = req.name.clone();
-                self.spawn(ctx, format!("Create “{name}”"), move |_| {
-                    let root = create::execute(&req, &backends)?;
-                    Ok(JobDone::Register { root, message: format!("VM “{name}” created") })
-                });
-                open = false;
-            }
-            if !open {
-                self.create = None;
+            match dialog.show(ctx) {
+                Some(create::Outcome::Create(req)) => {
+                    self.create = None;
+                    let backends = self.backends.clone();
+                    let name = req.name.clone();
+                    self.spawn(ctx, format!("Create “{name}”"), move |_| {
+                        let root = create::execute(&req, &backends)?;
+                        Ok(JobDone::Register { root, message: format!("VM “{name}” created") })
+                    });
+                }
+                Some(create::Outcome::Cancel) => self.create = None,
+                None => {}
             }
         }
 
         if let Some(confirm) = &mut self.confirm {
             let mut close = false;
             let mut act = false;
-            egui::Window::new("Confirm").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let (title, action, danger) = match confirm {
+                Confirm::Remove { delete_files: true, .. } => ("Delete virtual machine", "Delete permanently", true),
+                Confirm::Remove { .. } => ("Remove from library", "Remove", false),
+                Confirm::PowerOff { .. } => ("Power off", "Power off", true),
+                Confirm::RestoreSnapshot { .. } => ("Restore snapshot", "Restore", true),
+                Confirm::DeleteSnapshot { .. } => ("Delete snapshot", "Delete", true),
+            };
+            let frame = egui::Frame::popup(&ctx.style()).inner_margin(20).corner_radius(12.0);
+            let resp = egui::Modal::new(egui::Id::new("confirm")).frame(frame).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new(title).size(17.0).strong());
+                ui.add_space(6.0);
                 match confirm {
                     Confirm::Remove { name, delete_files, .. } => {
-                        ui.label(format!("Remove “{name}” from the library?"));
-                        ui.checkbox(delete_files, "Also permanently delete all files (disks!)");
+                        ui.label(format!("Remove “{name}” from the library? The files stay on disk unless you choose otherwise."));
+                        ui.add_space(4.0);
+                        ui.checkbox(delete_files, "Also permanently delete all its files, disks included");
                     }
                     Confirm::PowerOff { name, .. } => {
                         ui.label(format!("Power off “{name}” immediately? Unsaved data in the guest will be lost."));
@@ -840,16 +1088,21 @@ impl App {
                         ui.label(format!("Delete snapshot “{name}”? All other states stay as they are."));
                     }
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Yes").clicked() {
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let button = if danger { chrome::danger_button(action) } else { chrome::primary_button(action) };
+                    if ui.add(button.min_size(egui::vec2(100.0, 30.0))).clicked() {
                         act = true;
                         close = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(90.0, 30.0))).clicked() {
                         close = true;
                     }
                 });
             });
+            if resp.should_close() {
+                close = true;
+            }
             if act {
                 match self.confirm.take().unwrap() {
                     Confirm::Remove { root, name, delete_files } => {
@@ -864,6 +1117,7 @@ impl App {
                             Err(e) => self.toast(format!("{e:#}"), true),
                         }
                         self.consoles.remove(&root);
+                        self.settings.remove(&root);
                         self.reload();
                         self.selected = self.vms.first().map(|v| v.path.clone());
                     }
@@ -1022,6 +1276,14 @@ impl eframe::App for App {
             self.toasts_ui(ctx);
             return;
         }
+        // Shortcuts, unless a dialog is open or the VM display has the keyboard.
+        if self.create.is_none() && self.confirm.is_none() && !matches!(self.tab, Tab::Display | Tab::Console) {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+                self.open_create();
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+                self.pick_package(ctx);
+            }
+        }
         self.title_bar(ctx);
         self.status_bar(ctx);
         self.vm_list(ctx);
@@ -1041,6 +1303,151 @@ impl eframe::App for App {
     }
 }
 
+/// Tabs as text with an accent underline under the current one.
+fn tab_bar(ui: &mut egui::Ui, current: &mut Tab, tabs: &[(Tab, String)]) {
+    let line_y = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (tab, label) in tabs {
+            let selected = *current == *tab;
+            let text = RichText::new(label).size(14.0).color(if selected { chrome::Palette::TEXT } else { chrome::Palette::WEAK });
+            let resp = ui.add(egui::Button::new(text).frame(false).min_size(egui::vec2(0.0, 30.0)));
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let r = resp.rect.expand2(egui::vec2(6.0, 0.0));
+            if selected {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(r.min.x, r.max.y - 1.0), egui::pos2(r.max.x, r.max.y + 2.0)),
+                    1.5,
+                    chrome::Palette::ACCENT,
+                );
+            } else if resp.hovered() {
+                ui.painter().hline(r.x_range(), r.max.y + 1.0, egui::Stroke::new(2.0_f32, chrome::Palette::BORDER));
+            }
+            if resp.clicked() {
+                *current = *tab;
+            }
+            ui.add_space(12.0);
+        }
+    })
+    .response
+    .rect
+    .max
+    .y;
+    let x = ui.max_rect().x_range();
+    ui.painter().hline(x, line_y + 3.0,egui::Stroke::new(1.0_f32, chrome::Palette::BORDER));
+}
+
+/// The state as a small colored pill.
+fn state_chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.15))
+        .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.6)))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(9, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(color).small().strong());
+        });
+}
+
+/// A titled card; `accent` colors a dot in front of the title.
+fn card(ui: &mut egui::Ui, title: &str, accent: Option<Color32>, add: impl FnOnce(&mut egui::Ui)) {
+    chrome::card_frame(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            if let Some(c) = accent {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.5, c);
+            }
+            ui.label(RichText::new(title).strong().size(14.0));
+        });
+        ui.add_space(4.0);
+        add(ui);
+    });
+}
+
+/// Two columns of label and value; long values are cut (full text on hover).
+fn kv_grid(ui: &mut egui::Ui, id: &str, rows: Vec<(&str, String)>) {
+    egui::Grid::new(id).num_columns(2).spacing([16.0, 5.0]).show(ui, |ui| {
+        for (k, v) in rows {
+            ui.label(RichText::new(k).color(chrome::Palette::WEAK));
+            ui.add(egui::Label::new(v).truncate());
+            ui.end_row();
+        }
+    });
+}
+
+/// A colored line of information above the content.
+fn banner(ui: &mut egui::Ui, color: Color32, icon: &str, text: &str) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.5)))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new(icon).color(color));
+                ui.add(egui::Label::new(text).wrap());
+            });
+        });
+    ui.add_space(6.0);
+}
+
+/// What a click in the VM list asks for (applied after the list is drawn).
+enum ListAction {
+    New,
+    Import,
+    Select(PathBuf),
+    Tab(PathBuf, Tab),
+    Show(PathBuf),
+    Start(VmBundle),
+    Shutdown(VmBundle),
+    PowerOff(VmBundle),
+    Export(VmBundle),
+    Remove(VmBundle),
+    /// Drop a library entry whose bundle is gone.
+    Forget(PathBuf),
+}
+
+/// One entry of the VM list: status, name and a line of details.
+fn vm_row(ui: &mut egui::Ui, e: &VmEntry, name: &str, state: Option<&VmState>, selected: bool, unsaved: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), egui::Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 8.0, chrome::Palette::ACCENT.gamma_multiply(0.22));
+        let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 12.0), egui::vec2(3.0, rect.height() - 24.0));
+        p.rect_filled(bar, 2.0, chrome::Palette::ACCENT);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 8.0, Color32::from_white_alpha(8));
+    }
+    let (filled, color) = state_color(state);
+    let dot = egui::pos2(rect.min.x + 20.0, rect.center().y);
+    if filled {
+        p.circle_filled(dot, 5.5, color);
+        if matches!(state, Some(VmState::Running)) {
+            p.circle_stroke(dot, 8.5, egui::Stroke::new(1.0_f32, color.gamma_multiply(0.4)));
+        }
+    } else {
+        p.circle_stroke(dot, 5.0, egui::Stroke::new(1.5_f32, color));
+    }
+    let x = rect.min.x + 38.0;
+    let clip = p.with_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)));
+    let mut title = name.to_string();
+    if unsaved {
+        title.push_str("  •");
+    }
+    clip.text(egui::pos2(x, rect.center().y - 9.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.5), chrome::Palette::TEXT);
+    let (sub, sub_color) = match (&e.bundle, state) {
+        (Err(_), _) => ("Bundle not found".to_string(), Color32::from_rgb(220, 120, 60)),
+        (Ok(_), Some(s)) if s.is_active() => (s.label(), color),
+        (Ok(b), _) => (
+            format!("{} · {} vCPU · {}", b.config.os.label(), b.config.hardware.cpus, format_size(b.config.hardware.memory_mib << 20)),
+            chrome::Palette::WEAK,
+        ),
+    };
+    clip.text(egui::pos2(x, rect.center().y + 10.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(12.0), sub_color);
+    resp
+}
+
 /// Color and fill of the status dot.
 fn state_color(state: Option<&VmState>) -> (bool, Color32) {
     match state {
@@ -1051,19 +1458,6 @@ fn state_color(state: Option<&VmState>) -> (bool, Color32) {
         Some(VmState::Stopped) => (false, Color32::from_gray(140)),
         None => (true, Color32::from_gray(90)),
     }
-}
-
-/// Draws a status dot (the default font has no "●" glyph).
-fn status_dot(ui: &mut egui::Ui, state: Option<&VmState>, diameter: f32) -> Color32 {
-    let (filled, color) = state_color(state);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::hover());
-    let r = diameter * 0.38;
-    if filled {
-        ui.painter().circle_filled(rect.center(), r, color);
-    } else {
-        ui.painter().circle_stroke(rect.center(), r, egui::Stroke::new(1.5_f32, color));
-    }
-    color
 }
 
 fn chrono_local() -> chrono::Local {

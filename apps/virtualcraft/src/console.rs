@@ -277,7 +277,7 @@ impl ConsoleView {
             let edit = ui.add_enabled(
                 connected,
                 egui::TextEdit::singleline(&mut self.line)
-                    .hint_text("Type a command and press Enter …")
+                    .hint_text(egui::RichText::new("Type a command and press Enter …").color(egui::Color32::from_gray(110)))
                     .font(egui::TextStyle::Monospace)
                     .desired_width(ui.available_width() - 80.0),
             );
