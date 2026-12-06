@@ -13,6 +13,12 @@
 //! Only the low-bandwidth transfer (4 bytes per backdoor call) is offered.
 
 use std::collections::HashMap;
+use std::time::Instant;
+
+use crate::dndcp::{self, DndCp};
+
+/// The TCLO application of `vmware-user`, which runs `dndcp`.
+const DND_APP: &str = "toolbox-dnd";
 
 /// `BDOOR_CMD_MESSAGE`
 pub const CMD_MESSAGE: u32 = 30;
@@ -60,7 +66,7 @@ struct Channel {
     /// TCLO: the guest application ("toolbox", "toolbox-dnd") and the
     /// commands waiting for its next poll.
     app: Option<String>,
-    queue: Vec<String>,
+    queue: Vec<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -76,6 +82,8 @@ pub struct GuestRpc {
     /// Work around GNOME keeping standard modes (see `avoid_standard_mode`).
     avoid_standard_modes: bool,
     clipboard: Clipboard,
+    /// Copy and paste with open-vm-tools (`vmware-user`, application `toolbox-dnd`).
+    dndcp: DndCp,
 }
 
 /// Text clipboard shared with the guest (see the `vc.clipboard.*` messages).
@@ -138,11 +146,16 @@ impl GuestRpc {
             }
             msg::RECVSIZE => {
                 if ch.outgoing.is_none() && ch.tclo {
-                    if let Some(next) = (!ch.queue.is_empty()).then(|| ch.queue.remove(0)) {
-                        if next.contains("_Set") {
-                            eprintln!("guest-rpc: delivering “{next}”");
+                    if ch.app.as_deref() == Some(DND_APP) && ch.queue.is_empty() {
+                        if let Some(packet) = self.dndcp.poll(Instant::now()) {
+                            ch.queue.push(transport_command(&packet));
                         }
-                        ch.outgoing = Some(next.into_bytes());
+                    }
+                    if let Some(next) = (!ch.queue.is_empty()).then(|| ch.queue.remove(0)) {
+                        if next.starts_with(b"DisplayTopology_Set") || next.starts_with(b"Resolution_Set") {
+                            eprintln!("guest-rpc: delivering “{}”", String::from_utf8_lossy(&next));
+                        }
+                        ch.outgoing = Some(next);
                     }
                 }
                 match &ch.outgoing {
@@ -203,7 +216,7 @@ impl GuestRpc {
                 read: 0,
                 app: None,
                 // A new tools loop starts with a reset (answered "OK ATR <app>").
-                queue: if tclo { vec!["reset".into()] } else { Vec::new() },
+                queue: if tclo { vec![b"reset".to_vec()] } else { Vec::new() },
             },
         );
         Some((id, cookie))
@@ -212,13 +225,29 @@ impl GuestRpc {
     /// A complete message arrived from the guest on channel `id`.
     fn received(&mut self, id: u16) {
         let Some(ch) = self.channels.get_mut(&id) else { return };
+        // Binary packets of the copy and paste transport (not text).
+        if !ch.tclo {
+            if let Some(packet) = ch.incoming.strip_prefix(format!("{} ", dndcp::COMMAND).as_bytes()) {
+                let reaction = self.dndcp.handle_packet(packet);
+                self.dnd_reaction(reaction);
+                if let Some(ch) = self.channels.get_mut(&id) {
+                    ch.outgoing = Some(b"1 ".to_vec());
+                }
+                return;
+            }
+        }
         let text = String::from_utf8_lossy(&ch.incoming).trim_end_matches('\0').to_string();
         if ch.tclo {
             // The result of our previous command.
             if let Some(app) = text.strip_prefix("OK ATR ") {
                 let app = app.trim().to_string();
                 ch.app = Some(app.clone());
-                ch.queue.push("Capabilities_Register".into());
+                ch.queue.push(b"Capabilities_Register".to_vec());
+                if app == DND_APP {
+                    // Copy and paste is a tools option the host switches on.
+                    ch.queue.push(b"Set_Option copypaste 1".to_vec());
+                    self.dndcp.reset();
+                }
                 // A tools loop that restarts opens a new channel without
                 // closing the old one.
                 self.channels.retain(|&other, c| other == id || !c.tclo || c.app.as_deref() != Some(app.as_str()));
@@ -271,6 +300,11 @@ impl GuestRpc {
                 }
                 "1 ".into()
             }
+            // The versions of copy and paste and drag and drop that the host
+            // (we) speaks: CP version 4, DnD not offered.
+            "tools.capability.copypaste_version" | "tools.capability.dnd_version" => "1 ".into(),
+            "vmx.capability.copypaste_version" => "1 4".into(),
+            "vmx.capability.dnd_version" => "1 1".into(),
             "tools.capability.display_topology_set" => {
                 self.topology = words.next().is_some_and(|v| v != "0");
                 "1 ".into()
@@ -299,22 +333,44 @@ impl GuestRpc {
         (self.clipboard.serial, &self.clipboard.text)
     }
 
-    /// Whether a guest agent takes host clipboard text.
+    /// Whether a guest takes host clipboard text (our agent or open-vm-tools).
     pub fn clipboard_supported(&self) -> bool {
-        self.clipboard.app.is_some()
+        self.clipboard.app.is_some() || self.dndcp.ready()
     }
 
     /// Puts `text` on the guest clipboard (sent to an agent that announced support).
     pub fn clipboard_set(&mut self, text: &str) -> bool {
         self.clipboard.text = text.to_string();
-        let Some(app) = self.clipboard.app.clone() else { return false };
-        let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(app.as_str())) else {
+        if let Some(app) = self.clipboard.app.clone() {
+            let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(app.as_str())) else {
+                return false;
+            };
+            // Only the newest text matters.
+            ch.queue.retain(|c| !c.starts_with(b"vc.clipboard.push "));
+            ch.queue.push(format!("vc.clipboard.push {text}").into_bytes());
+            return true;
+        }
+        if !self.dndcp.ready() {
             return false;
-        };
-        // Only the newest text matters.
-        ch.queue.retain(|c| !c.starts_with("vc.clipboard.push "));
-        ch.queue.push(format!("vc.clipboard.push {text}"));
+        }
+        let packets = self.dndcp.push_text(text);
+        self.send_transport(packets);
         true
+    }
+
+    /// Queues copy and paste packets for the guest's `vmware-user`.
+    fn send_transport(&mut self, packets: Vec<Vec<u8>>) {
+        if let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(DND_APP)) {
+            ch.queue.extend(packets.iter().map(|p| transport_command(p)));
+        }
+    }
+
+    /// Acts on what a copy and paste packet led to.
+    fn dnd_reaction(&mut self, reaction: dndcp::Reaction) {
+        self.send_transport(reaction.packets);
+        if let Some(text) = reaction.text {
+            self.guest_clipboard_changed(text);
+        }
     }
 
     /// Whether a guest application takes resolution requests.
@@ -331,11 +387,18 @@ impl GuestRpc {
         };
         if let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(app.as_str())) {
             // Only the newest request matters.
-            ch.queue.retain(|c| !c.starts_with("DisplayTopology_Set") && !c.starts_with("Resolution_Set"));
-            ch.queue.push(command);
+            ch.queue.retain(|c| !c.starts_with(b"DisplayTopology_Set") && !c.starts_with(b"Resolution_Set"));
+            ch.queue.push(command.into_bytes());
             eprintln!("guest-rpc: asking “{app}” for {w}×{h}");
         }
     }
+}
+
+/// A TCLO command that carries a copy and paste packet.
+fn transport_command(packet: &[u8]) -> Vec<u8> {
+    let mut command = format!("{} ", dndcp::COMMAND).into_bytes();
+    command.extend_from_slice(packet);
+    command
 }
 
 /// VESA DMT modes near 60 Hz (width, height, refresh) that Linux lists on
@@ -413,8 +476,12 @@ mod tests {
         }
 
         fn send(&mut self, text: &str) {
-            assert_ne!(self.call(msg::SENDSIZE, text.len() as u32).ecx, 0);
-            for chunk in text.as_bytes().chunks(4) {
+            self.send_bytes(text.as_bytes());
+        }
+
+        fn send_bytes(&mut self, data: &[u8]) {
+            assert_ne!(self.call(msg::SENDSIZE, data.len() as u32).ecx, 0);
+            for chunk in data.chunks(4) {
                 let mut w = [0u8; 4];
                 w[..chunk.len()].copy_from_slice(chunk);
                 assert_ne!(self.call(msg::SENDPAYLOAD, u32::from_le_bytes(w)).ecx, 0);
@@ -433,7 +500,7 @@ mod tests {
             }
             buf.truncate(size);
             self.call(msg::RECVSTATUS, status::SUCCESS);
-            String::from_utf8(buf).unwrap()
+            String::from_utf8_lossy(&buf).into_owned()
         }
     }
 
@@ -474,6 +541,45 @@ mod tests {
         assert_eq!(tclo.receive(), "vc.clipboard.push newer");
         tclo.send("OK ");
         assert_eq!(tclo.receive(), "");
+    }
+
+    #[test]
+    fn open_vm_tools_copy_paste() {
+        let mut rpc = GuestRpc::new(false);
+        let (id, cookie) = {
+            let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
+            tclo.send("");
+            assert_eq!(tclo.receive(), "reset");
+            tclo.send("OK ATR toolbox-dnd");
+            assert_eq!(tclo.receive(), "Capabilities_Register");
+            tclo.send("OK ");
+            assert_eq!(tclo.receive(), "Set_Option copypaste 1");
+            (tclo.id, tclo.cookie)
+        };
+        assert!(!rpc.clipboard_supported());
+        {
+            let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+            rpci.send("vmx.capability.copypaste_version");
+            assert_eq!(rpci.receive(), "1 4");
+            // The guest pings (header: cmd 1, params 4 0 caps).
+            let mut ping = vec![0u8; dndcp::HEADER_SIZE];
+            ping[0] = 1;
+            ping[20] = 4;
+            ping[28] = 0x15;
+            let mut request = format!("{} ", dndcp::COMMAND).into_bytes();
+            request.extend_from_slice(&ping);
+            rpci.send_bytes(&request);
+            assert_eq!(rpci.receive(), "1 ");
+        }
+        assert!(rpc.clipboard_supported());
+        let mut tclo = Guest { rpc: &mut rpc, id, cookie };
+        tclo.send("OK ");
+        let reply = tclo.receive();
+        assert!(reply.starts_with("copypaste.transport "));
+        assert_eq!(reply.len(), "copypaste.transport ".len() + dndcp::HEADER_SIZE);
+        assert!(tclo.rpc.clipboard_set("to guest"));
+        tclo.send("OK ");
+        assert!(tclo.receive().contains("to guest"));
     }
 
     #[test]
