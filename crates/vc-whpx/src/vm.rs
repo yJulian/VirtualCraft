@@ -42,6 +42,7 @@ use crate::fw_cfg::{FwCfg, FW_CFG_PORT, FW_CFG_PORT_COUNT};
 use crate::memory::{GuestMemory, HostBuffer};
 use crate::mptable;
 use crate::nat::{self, NatConfig};
+use crate::stats::{CountingDisk, Stats};
 use crate::partition::{Partition, PartitionOptions};
 use crate::pci::{self, PciBus, PciConfigPorts, PciDevice, PciSlot};
 use crate::sys::{self, exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
@@ -240,6 +241,8 @@ pub(crate) struct Shared {
     /// open-vm-tools message channels (backdoor port).
     guest_rpc: Mutex<GuestRpc>,
     pub(crate) mem: Arc<GuestMemory>,
+    /// Usage counters for `vc-stats`.
+    pub(crate) stats: Arc<Stats>,
 }
 
 enum Display {
@@ -280,6 +283,7 @@ impl Vm {
         if spec.disks.len() > MAX_DISKS {
             anyhow::bail!("at most {MAX_DISKS} disks are supported");
         }
+        let stats = Stats::new(spec.cpus, spec.memory_mib << 20);
         let tsc_hz = probe.tsc_frequency_hz.unwrap_or(2_000_000_000);
         let apic_hz = probe.apic_frequency_hz.unwrap_or(100_000_000);
         let uefi = matches!(spec.boot, BootSpec::Uefi { .. });
@@ -442,6 +446,11 @@ impl Vm {
                     e1000_frame_sink(dev, rx)
                 }
             };
+            let counted = stats.clone();
+            let sink: nat::FrameSink = Box::new(move |f| {
+                counted.net_rx(f.len());
+                sink(f)
+            });
             net_parts = Some((sink, from_guest, n.clone()));
         }
 
@@ -462,6 +471,7 @@ impl Vm {
                 writable_disks.push((d.clone(), slot.clone()));
                 image = Box::new(slot);
             }
+            let image = CountingDisk::wrap(image, stats.clone());
             if d.bus == DiskBus::Ide {
                 // Disks from the primary master on, CD/DVD drives from the
                 // secondary master on (where Windows setup expects them).
@@ -671,12 +681,13 @@ impl Vm {
             shutdown_requested: AtomicBool::new(false),
             guest_rpc: Mutex::new(GuestRpc::new(!spec.windows_guest)),
             mem,
+            stats,
         });
         *shared_slot.lock().unwrap() = Some(Arc::downgrade(&shared));
 
         let net = match net_parts {
             Some((sink, from_guest, cfg)) => {
-                let thread = nat::spawn(NatConfig { tcp_forwards: cfg.tcp_forwards }, from_guest, sink)
+                let thread = nat::spawn(NatConfig { tcp_forwards: cfg.tcp_forwards, stats: Some(shared.stats.clone()) }, from_guest, sink)
                     .context("start network (NAT) – forwarding port already in use?")?;
                 Some(NetHandle { _thread: thread })
             }
@@ -1057,7 +1068,9 @@ fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
         if let Some(pic) = pic {
             pic_state.deliver(partition, pic)?;
         }
+        let run_start = std::time::Instant::now();
         partition.run(vp, &mut exit)?;
+        shared.stats.add_vcpu_run(vp, run_start.elapsed().as_nanos() as u64);
         pic_state.interruptible =
             exit.exit_reason == exit_reason::X64_INTERRUPT_WINDOW || exit.vp_context.interruptible();
         if traced < trace {

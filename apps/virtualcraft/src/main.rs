@@ -14,6 +14,7 @@ mod gpu_view;
 mod jobs;
 mod keymap;
 mod settings;
+mod usage;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -147,6 +148,8 @@ struct App {
     show_host: bool,
     filter: String,
     snapshot_name: String,
+    /// Live usage samplers of the overview.
+    usage: usage::Usage,
 }
 
 impl App {
@@ -178,6 +181,7 @@ impl App {
             show_host: false,
             filter: String::new(),
             snapshot_name: String::new(),
+            usage: usage::Usage::default(),
         };
         app.reload();
         app.selected = app.vms.first().map(|v| v.path.clone());
@@ -705,6 +709,7 @@ impl App {
                 }
             });
             ui.add_space(10.0);
+            self.usage.card(ui, vm, state);
 
             if let Some(s) = runtime::summary(vm) {
                 let (_, col) = state_color(Some(state));

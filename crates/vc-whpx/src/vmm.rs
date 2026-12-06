@@ -488,6 +488,7 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             File::create(filename)?.write_all(&data)?;
             Ok(json!({}))
         }
+        "vc-stats" => Ok(need_vm()?.shared.stats.to_json()),
         "vc-display" => {
             if !need_vm()?.has_display() {
                 bail!("No display – the VM runs in console mode");
