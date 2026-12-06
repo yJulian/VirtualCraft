@@ -183,6 +183,9 @@ impl SettingsEditor {
                     ui.label("TPM");
                     ui.checkbox(&mut c.hardware.tpm, "TPM 2.0 (state kept in the VM bundle)");
                     ui.end_row();
+                    ui.label("Sound");
+                    ui.checkbox(&mut c.hardware.audio, "Intel HD Audio, output (native backend)");
+                    ui.end_row();
                     ui.label("Display");
                     combo!(ui, "set-display", c.display.mode, DisplayMode);
                     ui.end_row();

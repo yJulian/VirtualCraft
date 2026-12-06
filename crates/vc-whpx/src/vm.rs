@@ -33,6 +33,7 @@ use crate::devices::pic::{DualPic, PicPort, PicPortKind, ELCR_PORT, MASTER_PORT,
 use crate::devices::pit::{Pit, SpeakerPort, PIT_PORT, SPEAKER_PORT};
 use crate::devices::rtc::{Rtc, RTC_IRQ, RTC_PORT};
 use crate::e1000::E1000;
+use crate::hda::Hda;
 use crate::ide::{self, Ide, IdePort};
 use crate::smbios;
 use crate::usb::{self, Uhci};
@@ -68,6 +69,8 @@ const PCI_IO_BASE: u64 = 0xC000;
 const SLOT_VGA: u8 = 2;
 const SLOT_NET: u8 = 3;
 const SLOT_FIRST_DISK: u8 = 4;
+/// Intel HD Audio (above the virtio-blk slots, below the NVMe controllers).
+const SLOT_AUDIO: u8 = 0x17;
 
 /// Kernel parameters every directly booted guest needs.
 pub const BASE_CMDLINE: &str = "console=ttyS0 reboot=k panic=-1 no_timer_check tsc=reliable \
@@ -130,6 +133,8 @@ pub struct VmSpec {
     pub shutdown_ctrl_alt_del: bool,
     /// USB tablet (absolute pointer) on a UHCI controller.
     pub usb_tablet: bool,
+    /// Intel HD Audio with host output through WASAPI.
+    pub audio: bool,
     /// xHCI controller for USB passthrough devices.
     pub usb_xhci: bool,
     /// The guest is Windows (resolution requests need no Linux desktop workarounds).
@@ -427,6 +432,12 @@ impl Vm {
             slots.push(PciSlot { devfn: (1 << 3) | 2, dev: uhci.clone() });
             uhci
         });
+        if spec.audio {
+            let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_AUDIO, 0));
+            let sink = Box::new(crate::audio_out::AudioOut::new());
+            let hda = Hda::new(mem.clone(), Box::new(move |level| irq.set_level(level)), Some(sink));
+            slots.push(PciSlot { devfn: SLOT_AUDIO << 3, dev: hda });
+        }
         let xhci = spec.usb_xhci.then(|| {
             let x = Xhci::new(mem.clone(), partition.clone(), ioapic.clone(), pci::intx_gsi(SLOT_XHCI, 0));
             slots.push(PciSlot { devfn: SLOT_XHCI << 3, dev: x.clone() });
