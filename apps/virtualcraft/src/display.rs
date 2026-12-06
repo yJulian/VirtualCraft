@@ -157,6 +157,7 @@ pub struct DisplayView {
     notices: VecDeque<(String, bool)>,
     /// The ISO in the CD/DVD drive.
     iso: Option<PathBuf>,
+    usb: crate::usb_menu::UsbMenu,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     input: Sender<Msg>,
@@ -192,6 +193,7 @@ impl DisplayView {
             gpu_capable: None,
         };
         std::thread::spawn(move || worker.run());
+        crate::clipboard::spawn(vm, stop.clone());
         let (zoom, auto_resize) = PREFS.lock().unwrap().get(&vm.root).copied().unwrap_or((Zoom::Fit, true));
         DisplayView {
             root: vm.root.clone(),
@@ -199,6 +201,7 @@ impl DisplayView {
             jobs: mpsc::channel(),
             notices: VecDeque::new(),
             iso: vm.config.boot.iso.clone(),
+            usb: crate::usb_menu::UsbMenu::new(vm),
             shared,
             stop,
             input: tx,
@@ -392,6 +395,9 @@ impl DisplayView {
 
     /// A message for the app's toast area (cleared by reading it).
     pub fn take_notice(&mut self) -> Option<(String, bool)> {
+        if let Some(n) = self.usb.take_notice() {
+            self.notices.push_back(n);
+        }
         self.notices.pop_front()
     }
 
@@ -527,6 +533,7 @@ impl DisplayView {
                     self.change_iso(&ctx, None);
                 }
             });
+            self.usb.menu(ui, &self.vm);
             if ui.button("Full screen").on_hover_text(&format!("Show only the VM, on the whole screen ({FULLSCREEN_HOTKEY} to leave)")).clicked() {
                 self.fullscreen_request = true;
             }

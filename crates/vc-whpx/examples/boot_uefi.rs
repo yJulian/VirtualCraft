@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     // "bios" instead of the OVMF code: boot the bundled SeaBIOS (IDE for
@@ -198,14 +198,26 @@ fn main() -> anyhow::Result<()> {
             network: env("VC_NET").map(|_| NetSpec {
                 mac: [0x52, 0x54, 0, 0x12, 0x34, 0x57],
                 tcp_forwards: vec![],
+                udp_forwards: vec![],
+                backend: NetBackend::Nat,
                 model: if env("VC_NIC").as_deref() == Some("e1000") { NicModel::E1000 } else { NicModel::VirtioNet },
             }),
             rtc_utc_offset: 0,
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
             audio: env("VC_AUDIO").is_some(),
+            usb_xhci: false,
             windows_guest: false,
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
+            // VC_SHARE=<tag>=<dir>[,ro]
+            shares: env("VC_SHARE")
+                .and_then(|v| {
+                    let (tag, rest) = v.split_once('=')?;
+                    let (dir, ro) = rest.strip_suffix(",ro").map_or((rest, false), |d| (d, true));
+                    Some(vc_whpx::vm::ShareSpec { tag: tag.into(), path: dir.into(), read_only: ro })
+                })
+                .into_iter()
+                .collect(),
             tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()), ek_ca: env("VC_TPM_CA").map(Into::into) }),
         })?;
         if let Some(path) = restore.take() {

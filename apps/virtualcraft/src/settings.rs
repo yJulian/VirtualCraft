@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 use vc_core::disktools::{self, DiskOp};
 use vc_core::{
-    Accelerator, BackendKind, BootOrder, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
+    Accelerator, BackendKind, BootOrder, ClipboardMode, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
     NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
 };
 
@@ -202,11 +202,35 @@ impl SettingsEditor {
                         egui::Checkbox::new(&mut c.display.accel3d, "Host GPU (experimental)"),
                     );
                     ui.end_row();
+                    ui.label("Clipboard").on_hover_text("Text clipboard sharing while the display is open (open-vm-tools or the VirtualCraft agent in the guest)");
+                    combo!(ui, "set-clip", c.display.clipboard, ClipboardMode);
+                    ui.end_row();
                     ui.label("Acceleration (QEMU)");
                     combo!(ui, "set-accel", c.backend.accelerator, Accelerator);
                     ui.end_row();
                 });
 
+                ui.add_space(8.0);
+                ui.heading("USB");
+                ui.checkbox(&mut c.hardware.usb_xhci, "USB 3 (xHCI) controller for pass-through devices (native backend)")
+                    .on_hover_text("Always on while devices are listed below. Devices are passed through with UsbDk from the USB menu above the VM display.");
+                if c.usb.is_empty() {
+                    ui.label(RichText::new("No devices are attached automatically. Use USB > Always in the VM window.").weak());
+                }
+                let mut remove = None;
+                for (i, f) in c.usb.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let serial = f.serial.as_deref().map(|s| format!(" serial {s}")).unwrap_or_default();
+                        ui.label(format!("{:04x}:{:04x}{serial}", f.vendor, f.product));
+                        ui.label(RichText::new(if f.auto_attach { "attach at start" } else { "not attached automatically" }).weak());
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    c.usb.remove(i);
+                }
                 ui.add_space(8.0);
                 ui.heading("Boot");
                 egui::Grid::new("set-boot").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
@@ -322,7 +346,7 @@ impl SettingsEditor {
                 });
 
                 ui.add_space(8.0);
-                ui.heading("Network (QEMU)");
+                ui.heading("Network");
                 egui::Grid::new("set-net").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                     ui.label("Mode");
                     combo!(ui, "set-netmode", c.network.mode, NetworkMode);
@@ -330,30 +354,79 @@ impl SettingsEditor {
                     ui.label("Network card");
                     combo!(ui, "set-nic", c.network.model, NicModel);
                     ui.end_row();
-                    ui.label("Port forwards");
-                    ui.vertical(|ui| {
-                        let mut remove = None;
-                        for (i, f) in c.network.forwards.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                combo!(ui, format!("set-fwd-proto-{i}"), f.protocol, Protocol);
-                                ui.label("Host");
-                                ui.add(egui::DragValue::new(&mut f.host_port).range(1..=65535));
-                                ui.label("to guest");
-                                ui.add(egui::DragValue::new(&mut f.guest_port).range(1..=65535));
-                                if ui.button("✖").clicked() {
-                                    remove = Some(i);
-                                }
-                            });
+                    if c.network.mode == NetworkMode::Bridged {
+                        ui.label("Host adapter");
+                        crate::bridge_ui::adapter_picker(ui, "set-bridge", &mut c.network.bridge_adapter);
+                        ui.end_row();
+                        if c.backend.kind != BackendKind::Native && c.backend.kind != BackendKind::Auto {
+                            ui.label("");
+                            ui.label(RichText::new("Bridged networking runs on the native backend only.").weak());
+                            ui.end_row();
                         }
-                        if let Some(i) = remove {
-                            c.network.forwards.remove(i);
-                        }
-                        if ui.button("+ Forward").clicked() {
-                            c.network.forwards.push(PortForward { protocol: Protocol::Tcp, host_port: 2222, guest_port: 22 });
+                    }
+                    if c.network.mode == NetworkMode::User {
+                        ui.label("Port forwards");
+                        ui.vertical(|ui| {
+                            let mut remove = None;
+                            let all = c.network.forwards.clone();
+                            for (i, f) in c.network.forwards.iter_mut().enumerate() {
+                                let duplicate = all.iter().enumerate().any(|(j, o)| j != i && o.protocol == f.protocol && o.host_port == f.host_port);
+                                ui.horizontal(|ui| {
+                                    combo!(ui, format!("set-fwd-proto-{i}"), f.protocol, Protocol);
+                                    ui.label("Host");
+                                    ui.add(egui::DragValue::new(&mut f.host_port).range(1..=65535));
+                                    ui.label("to guest");
+                                    ui.add(egui::DragValue::new(&mut f.guest_port).range(1..=65535));
+                                    if ui.button("✖").clicked() {
+                                        remove = Some(i);
+                                    }
+                                    if duplicate {
+                                        ui.colored_label(egui::Color32::from_rgb(0xE0, 0x60, 0x50), "Host port already used");
+                                    }
+                                });
+                            }
+                            if let Some(i) = remove {
+                                c.network.forwards.remove(i);
+                            }
+                            if ui.button("+ Forward").clicked() {
+                                c.network.forwards.push(PortForward { protocol: Protocol::Tcp, host_port: 2222, guest_port: 22 });
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.heading("Shared folders (native)");
+                let mut remove = None;
+                for (i, s) in c.shares.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut s.tag).desired_width(90.0));
+                        ui.label(s.path.display().to_string());
+                        ui.checkbox(&mut s.readonly, "Read-only");
+                        if ui.button("Remove").clicked() {
+                            remove = Some(i);
                         }
                     });
-                    ui.end_row();
-                });
+                }
+                if let Some(i) = remove {
+                    c.shares.remove(i);
+                }
+                if ui.button("Add folder …").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        let tag: String = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                            .chars()
+                            .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
+                            .take(36)
+                            .collect();
+                        let tag = if tag.is_empty() { "share".to_string() } else { tag };
+                        c.shares.push(vc_core::SharedFolder { tag, path: p, readonly: false });
+                    }
+                }
+                ui.weak("Linux guest: sudo mount -t virtiofs <tag> /mnt/<tag>. Windows guests need the virtio-win \"viofs\" driver and WinFsp.");
             });
             ui.add_space(10.0);
         });

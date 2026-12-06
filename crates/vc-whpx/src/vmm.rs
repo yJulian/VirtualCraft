@@ -17,8 +17,8 @@ use vc_core::framebuffer::{CursorState, FramebufferWriter, GpuFrame};
 use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
-use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
-use crate::{firmware, keymap, native_disk_format, png};
+use crate::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
+use crate::{firmware, keymap, native_disk_format, png, usb_host};
 
 pub struct VmmArgs {
     pub bundle: PathBuf,
@@ -203,15 +203,21 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         }
     }
 
-    let network = (cfg.network.mode == NetworkMode::User).then(|| NetSpec {
+    let bridged = cfg.network.mode == NetworkMode::Bridged;
+    if bridged && cfg.network.bridge_adapter.is_none() {
+        anyhow::bail!("Bridged networking needs a host adapter (Settings > Network)");
+    }
+    let forwards = |p: Protocol| -> Vec<(u16, u16)> {
+        cfg.network.forwards.iter().filter(|f| f.protocol == p).map(|f| (f.host_port, f.guest_port)).collect()
+    };
+    let network = (cfg.network.mode == NetworkMode::User || bridged).then(|| NetSpec {
         mac: mac_for(cfg.id.as_bytes()),
-        tcp_forwards: cfg
-            .network
-            .forwards
-            .iter()
-            .filter(|f| f.protocol == Protocol::Tcp)
-            .map(|f| (f.host_port, f.guest_port))
-            .collect(),
+        tcp_forwards: forwards(Protocol::Tcp),
+        udp_forwards: forwards(Protocol::Udp),
+        backend: match (bridged, &cfg.network.bridge_adapter) {
+            (true, Some(a)) => NetBackend::Bridged(a.clone()),
+            _ => NetBackend::Nat,
+        },
         model: match cfg.network.model {
             vc_core::NicModel::VirtioNet => NicModel::VirtioNet,
             // e1000e and RTL8139 are not emulated natively; the 82540EM
@@ -232,6 +238,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         shutdown_ctrl_alt_del: cfg.os != OsType::Windows,
         usb_tablet: cfg.display.mode == DisplayMode::Graphical,
         audio: cfg.hardware.audio,
+        usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         windows_guest: cfg.os == OsType::Windows,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
@@ -247,6 +254,11 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         serial_sink: sink,
         disks,
         network,
+        shares: cfg
+            .shares
+            .iter()
+            .map(|s| ShareSpec { tag: s.tag.clone(), path: s.path.clone(), read_only: s.readonly })
+            .collect(),
         tpm: cfg.hardware.tpm.then(|| TpmSpec {
             state: Some(bundle.tpm_state_path()),
             // The installation's CA certifies the EKs of all its VMs.
@@ -314,6 +326,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
         }
         *current.lock().unwrap() = Some(vm.clone());
         vm.start()?;
+        spawn_usb_auto_attach(&vm, bundle.root.clone());
         let reason = vm.wait();
         *current.lock().unwrap() = None;
         eprintln!("VM stopped: {reason:?}");
@@ -332,6 +345,35 @@ pub fn run(args: VmmArgs) -> Result<()> {
     }
     let _ = log.lock().unwrap().flush();
     Ok(())
+}
+
+/// Plugs host devices that match the `[[usb]]` auto-attach filters into the
+/// guest (and unplugs them again when they leave); polls every two seconds
+/// and re-reads the filters, so the GUI's changes apply to a running VM.
+fn spawn_usb_auto_attach(vm: &Arc<Vm>, bundle: PathBuf) {
+    if !vm.has_xhci() {
+        return;
+    }
+    let weak = Arc::downgrade(vm);
+    std::thread::spawn(move || {
+        let mut failed = std::collections::HashSet::new();
+        let mut warned = false;
+        while let Some(vm) = weak.upgrade() {
+            let filters = VmBundle::open(&bundle).map(|b| b.config.usb).unwrap_or_default();
+            if filters.iter().any(|f| f.auto_attach) || !vm.usb_attached().is_empty() {
+                match usb_host::auto_attach_pass(&vm, &filters, &mut failed) {
+                    Ok(()) => warned = false,
+                    Err(e) if !warned => {
+                        eprintln!("USB auto-attach: {e:#}");
+                        warned = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            drop(vm);
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
 }
 
 fn spawn_serial_server(listener: TcpListener, clients: Arc<Mutex<Vec<TcpStream>>>, current: CurrentVm) {
@@ -503,6 +545,14 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let (Some(w), Some(h)) = (size("width"), size("height")) else { bail!("width/height missing or out of range") };
             Ok(json!({ "supported": vm.request_resolution(w as u32, h as u32) }))
         }
+        "vc-clipboard-get" => {
+            let (serial, text, supported) = need_vm()?.clipboard_get();
+            Ok(json!({ "serial": serial, "text": text, "supported": supported }))
+        }
+        "vc-clipboard-set" => {
+            let text = args.get("text").and_then(Value::as_str).context("text missing")?;
+            Ok(json!({ "supported": need_vm()?.clipboard_set(text) }))
+        }
         "input-send-event" => {
             let vm = need_vm()?;
             let events = args.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -594,6 +644,20 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let path = args.get("path").and_then(Value::as_str).map(Path::new);
             need_vm()?.change_media(drive, path)?;
             Ok(json!({}))
+        }
+        "vc-usb-list" => Ok(usb_host::list_json(&*need_vm()?)),
+        "vc-usb-attach" | "vc-usb-detach" => {
+            let vm = need_vm()?;
+            let id = |k: &str| args.get(k).and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
+            let (Some(vendor), Some(product)) = (id("vendor"), id("product")) else { bail!("vendor/product missing") };
+            let serial = args.get("serial").and_then(Value::as_str);
+            if cmd == "vc-usb-attach" {
+                let port = usb_host::attach_matching(&vm, vendor, product, serial)?;
+                Ok(json!({ "port": port }))
+            } else {
+                usb_host::detach_matching(&vm, vendor, product, serial)?;
+                Ok(json!({}))
+            }
         }
         "vc-snapshot" => {
             let vm = need_vm()?;

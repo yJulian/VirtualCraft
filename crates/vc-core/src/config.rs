@@ -96,6 +96,16 @@ labeled_enum! {
 }
 
 labeled_enum! {
+    /// Text clipboard sharing between host and guest.
+    pub enum ClipboardMode {
+        Off => ("off", "Off"),
+        HostToGuest => ("host-to-guest", "Host to guest"),
+        Both => ("both", "Both directions"),
+    }
+    default = Both
+}
+
+labeled_enum! {
     pub enum VideoAdapter {
         Std => ("std", "Standard VGA"),
         Virtio => ("virtio", "VirtIO GPU"),
@@ -162,6 +172,7 @@ labeled_enum! {
 labeled_enum! {
     pub enum NetworkMode {
         User => ("user", "NAT (User-Mode)"),
+        Bridged => ("bridged", "Bridged (host adapter)"),
         None => ("none", "No network"),
     }
     default = User
@@ -242,6 +253,22 @@ pub struct VmConfig {
     pub backend: BackendSettings,
     #[serde(default, rename = "disk")]
     pub disks: Vec<Disk>,
+    /// Host folders shared with the guest (virtio-fs).
+    #[serde(default, rename = "share", skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<SharedFolder>,
+    /// USB devices of the host that are passed through (see [UsbFilter]).
+    #[serde(default, rename = "usb", skip_serializing_if = "Vec::is_empty")]
+    pub usb: Vec<UsbFilter>,
+}
+
+/// A host directory exposed to the guest as a virtio-fs file system.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SharedFolder {
+    /// Mount tag (`mount -t virtiofs <tag> /mnt/x`).
+    pub tag: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
 }
 
 impl VmConfig {
@@ -260,6 +287,8 @@ impl VmConfig {
             network: Network::default(),
             backend: BackendSettings::default(),
             disks: Vec::new(),
+            shares: Vec::new(),
+            usb: Vec::new(),
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;
@@ -287,6 +316,27 @@ impl VmConfig {
     }
 }
 
+/// A host USB device that is passed through to the guest: matched by vendor
+/// and product ID (and the serial number, if given).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsbFilter {
+    pub vendor: u16,
+    pub product: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// Attach at VM start and whenever the device is plugged in.
+    #[serde(default)]
+    pub auto_attach: bool,
+}
+
+impl UsbFilter {
+    pub fn matches(&self, vendor: u16, product: u16, serial: Option<&str>) -> bool {
+        self.vendor == vendor
+            && self.product == product
+            && self.serial.as_deref().map_or(true, |s| serial.is_some_and(|d| d.eq_ignore_ascii_case(s)))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hardware {
     pub cpus: u32,
@@ -308,6 +358,9 @@ pub struct Hardware {
     /// Intel HD Audio with a line-out codec (native VMM; output only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio: bool,
+    /// xHCI (USB 3) controller for passthrough devices; implied by [[usb]].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usb_xhci: bool,
 }
 
 fn is_default_gpu(g: &GpuMode) -> bool {
@@ -329,6 +382,7 @@ impl Default for Hardware {
             gpu: GpuMode::None,
             tpm: false,
             audio: false,
+            usb_xhci: false,
         }
     }
 }
@@ -343,6 +397,13 @@ pub struct Display {
     /// experimental).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accel3d: bool,
+    /// Clipboard sharing while the display is open (needs open-vm-tools or vc-agent in the guest).
+    #[serde(default, skip_serializing_if = "is_default_clipboard")]
+    pub clipboard: ClipboardMode,
+}
+
+fn is_default_clipboard(m: &ClipboardMode) -> bool {
+    *m == ClipboardMode::default()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -376,6 +437,9 @@ pub struct Network {
     pub model: NicModel,
     #[serde(default, rename = "forward")]
     pub forwards: Vec<PortForward>,
+    /// Host adapter for `Bridged` (Npcap device name, e.g. `\Device\NPF_{GUID}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_adapter: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

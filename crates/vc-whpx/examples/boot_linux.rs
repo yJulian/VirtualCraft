@@ -10,7 +10,7 @@
 fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::Arc;
-    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, StopReason, TpmSpec, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     let kernel = std::fs::read(&args[1])?;
@@ -51,14 +51,18 @@ fn main() -> anyhow::Result<()> {
         network: env("VC_NET").map(|_| NetSpec {
             mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
             tcp_forwards: vec![(18022, 22)],
+            udp_forwards: vec![],
+            backend: NetBackend::Nat,
             model: if env("VC_NIC").as_deref() == Some("e1000") { NicModel::E1000 } else { NicModel::VirtioNet },
         }),
         rtc_utc_offset: 0,
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
             audio: env("VC_AUDIO").is_some(),
+            usb_xhci: false,
             windows_guest: false,
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
+            shares: Vec::new(),
             tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()), ek_ca: env("VC_TPM_CA").map(Into::into) }),
     })?;
     if let Some(path) = env("VC_RESTORE") {

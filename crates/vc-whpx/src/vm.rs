@@ -37,6 +37,7 @@ use crate::hda::Hda;
 use crate::ide::{self, Ide, IdePort};
 use crate::smbios;
 use crate::usb::{self, Uhci};
+use crate::xhci::{UsbDevice, Xhci};
 use crate::devices::serial::{Serial, SerialSink, COM1_BASE, COM1_IRQ};
 use crate::flash::Flash;
 use crate::fw_cfg::{FwCfg, FW_CFG_PORT, FW_CFG_PORT_COUNT};
@@ -54,6 +55,7 @@ use crate::vga::{self, DispiPorts, LegacyVga, StdVga, VgaPorts, VgaWindow};
 use vc_core::Rect;
 use crate::vmstate::DiskSlot;
 use crate::virtio::blk::Block;
+use crate::virtio::fs::Fs;
 use crate::virtio::net::{Net, RxQueue};
 use crate::virtio::VirtioPci;
 
@@ -68,7 +70,7 @@ const SLOT_VGA: u8 = 2;
 const SLOT_NET: u8 = 3;
 const SLOT_FIRST_DISK: u8 = 4;
 /// Intel HD Audio (above the virtio-blk slots, below the NVMe controllers).
-const SLOT_AUDIO: u8 = 0x16;
+const SLOT_AUDIO: u8 = 0x17;
 
 /// Kernel parameters every directly booted guest needs.
 pub const BASE_CMDLINE: &str = "console=ttyS0 reboot=k panic=-1 no_timer_check tsc=reliable \
@@ -133,10 +135,21 @@ pub struct VmSpec {
     pub usb_tablet: bool,
     /// Intel HD Audio with host output through WASAPI.
     pub audio: bool,
+    /// xHCI controller for USB passthrough devices.
+    pub usb_xhci: bool,
     /// The guest is Windows (resolution requests need no Linux desktop workarounds).
     pub windows_guest: bool,
     /// TPM 2.0 on the CRB interface.
     pub tpm: Option<TpmSpec>,
+    /// Shared host folders (one virtio-fs device each).
+    pub shares: Vec<ShareSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShareSpec {
+    pub tag: String,
+    pub path: PathBuf,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -184,12 +197,26 @@ pub struct NetSpec {
     pub mac: [u8; 6],
     /// TCP port forwards: host port → guest port.
     pub tcp_forwards: Vec<(u16, u16)>,
+    /// UDP port forwards: host port → guest port.
+    pub udp_forwards: Vec<(u16, u16)>,
+    pub backend: NetBackend,
     pub model: NicModel,
+}
+
+/// How the NIC model reaches the outside world.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetBackend {
+    /// User-mode NAT (`nat.rs`), port forwards apply.
+    Nat,
+    /// Npcap bridge to the named host adapter (`bridge.rs`).
+    Bridged(String),
 }
 
 const MAX_DISKS: usize = 16;
 /// AHCI controller position (like the ICH9 SATA function on real boards).
 const SLOT_AHCI: u8 = 0x1F;
+/// xHCI controller (above the virtio disk slots, below the NVMe functions).
+const SLOT_XHCI: u8 = 0x16;
 /// NVMe controllers occupy the slots below the AHCI function.
 const SLOT_FIRST_NVME: u8 = 0x18;
 const MAX_NVME: usize = (SLOT_AHCI - SLOT_FIRST_NVME) as usize;
@@ -269,6 +296,7 @@ pub struct Vm {
     display: Display,
     pub(crate) flash: Option<Arc<Mutex<Flash>>>,
     usb: Option<Arc<Mutex<Uhci>>>,
+    xhci: Option<Arc<Mutex<Xhci>>>,
     shutdown_ctrl_alt_del: bool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// Media slots of the CD/DVD drives (see `change_media`).
@@ -410,6 +438,11 @@ impl Vm {
             let hda = Hda::new(mem.clone(), Box::new(move |level| irq.set_level(level)), Some(sink));
             slots.push(PciSlot { devfn: SLOT_AUDIO << 3, dev: hda });
         }
+        let xhci = spec.usb_xhci.then(|| {
+            let x = Xhci::new(mem.clone(), partition.clone(), ioapic.clone(), pci::intx_gsi(SLOT_XHCI, 0));
+            slots.push(PciSlot { devfn: SLOT_XHCI << 3, dev: x.clone() });
+            x
+        });
         let mut display = linear_fb.map_or(Display::None, Display::Linear);
         // Firmware framebuffer of the VMware adapter under OVMF (see svga.rs).
         let ramfb: SharedRamFb = Arc::new(Mutex::new(None));
@@ -535,6 +568,20 @@ impl Vm {
                 slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
                 boot_order.push_str(&format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
             }
+        }
+        for share in &spec.shares {
+            let slot = virtio_slot;
+            virtio_slot += 1;
+            anyhow::ensure!(slot < SLOT_XHCI, "too many PCI devices for the shared folders");
+            let fs = Fs::new(&share.tag, &share.path, share.read_only)
+                .with_context(|| format!("shared folder {}", share.path.display()))?;
+            let transport = VirtioPci::new(
+                Box::new(fs),
+                mem.clone(),
+                partition.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
+            );
+            slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
         }
         if !sata.is_empty() || uefi {
             // Firmware boots always find a SATA controller (like real boards),
@@ -708,8 +755,21 @@ impl Vm {
 
         let net = match net_parts {
             Some((sink, from_guest, cfg)) => {
-                let thread = nat::spawn(NatConfig { tcp_forwards: cfg.tcp_forwards, stats: Some(shared.stats.clone()) }, from_guest, sink)
-                    .context("start network (NAT) – forwarding port already in use?")?;
+                let thread = match &cfg.backend {
+                    NetBackend::Nat => nat::spawn(
+                        NatConfig {
+                            tcp_forwards: cfg.tcp_forwards,
+                            udp_forwards: cfg.udp_forwards,
+                            stats: Some(shared.stats.clone()),
+                        },
+                        from_guest,
+                        sink,
+                    )
+                    .context("start network (NAT) – forwarding port already in use?")?,
+                    NetBackend::Bridged(adapter) => {
+                        crate::bridge::spawn(adapter, cfg.mac, from_guest, sink).context("start bridged network")?
+                    }
+                };
                 Some(NetHandle { _thread: thread })
             }
             None => None,
@@ -725,10 +785,33 @@ impl Vm {
             display,
             flash,
             usb,
+            xhci,
             shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,
             threads: Mutex::new(Vec::new()),
             cd_media,
         }))
+    }
+
+    /// The VM has an xHCI controller that takes passthrough devices.
+    pub fn has_xhci(&self) -> bool {
+        self.xhci.is_some()
+    }
+
+    /// Plugs a device into the xHCI root hub; returns its port number.
+    pub fn usb_attach(&self, device: Box<dyn UsbDevice>, tag: &str) -> Result<usize> {
+        let x = self.xhci.as_ref().context("the VM has no USB 3 (xHCI) controller – enable it in the VM settings and restart")?;
+        let port = x.lock().unwrap().attach(device, tag);
+        port
+    }
+
+    /// Unplugs the device attached under `tag`.
+    pub fn usb_detach(&self, tag: &str) -> bool {
+        self.xhci.as_ref().is_some_and(|x| x.lock().unwrap().detach(tag))
+    }
+
+    /// Tags and ports of the attached devices.
+    pub fn usb_attached(&self) -> Vec<(String, usize)> {
+        self.xhci.as_ref().map(|x| x.lock().unwrap().attached()).unwrap_or_default()
     }
 
     /// Inserts an ISO into CD/DVD drive `drive` (in disk order), or ejects
@@ -960,6 +1043,18 @@ impl Vm {
         let mut rpc = self.shared.guest_rpc.lock().unwrap();
         rpc.request_resolution(width, height);
         rpc.resolution_supported()
+    }
+
+    /// The guest clipboard text with a counter of guest-side changes.
+    pub fn clipboard_get(&self) -> (u64, String, bool) {
+        let rpc = self.shared.guest_rpc.lock().unwrap();
+        let (serial, text) = rpc.clipboard_get();
+        (serial, text.to_string(), rpc.clipboard_supported())
+    }
+
+    /// Puts text on the guest clipboard; false if no guest agent takes it.
+    pub fn clipboard_set(&self, text: &str) -> bool {
+        self.shared.guest_rpc.lock().unwrap().clipboard_set(text)
     }
 }
 

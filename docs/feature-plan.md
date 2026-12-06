@@ -126,6 +126,7 @@ Conventions for everyone working on this:
   `vc.clipboard.set` / pushes changes with an RPCI `vc.clipboard <text>`;
   Linux: open-vm-tools copy/paste (CPv4 over the DnD RPC channel) – larger,
   second step. GUI: toggle in Settings (off / host→guest / both).
+  **Status**: Windows (vc-agent) and the host sync are done: RPCI `vc.clipboard.capability <app> 1`, `vc.clipboard.part|set <text>` (guest→host, chunked at 48 KiB), TCLO `vc.clipboard.push <text>` (host→guest), QMP `vc-clipboard-get`/`vc-clipboard-set`. Linux (CPv4 copy/paste of vmware-user, `tools.capability.copypaste_version` / `vmx.capability.copypaste_version` over the DnD transport) is NOT implemented: it can plug into `GuestRpc::clipboard_set` / `guest_clipboard_changed` in `guest_rpc.rs`.
 
 ## Wave 3
 

@@ -57,6 +57,10 @@ mod tpm;
 #[cfg(windows)]
 mod usb;
 #[cfg(windows)]
+mod xhci;
+#[cfg(windows)]
+pub mod usb_host;
+#[cfg(windows)]
 pub mod boot;
 #[cfg(windows)]
 pub mod bus;
@@ -80,6 +84,8 @@ mod flash;
 mod fw_cfg;
 #[cfg(windows)]
 pub mod nat;
+#[cfg(windows)]
+pub mod bridge;
 #[cfg(windows)]
 pub mod pci;
 pub mod screen;

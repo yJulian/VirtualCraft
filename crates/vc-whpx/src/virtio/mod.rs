@@ -1,6 +1,7 @@
 //! virtio 1.x devices on the PCI transport ("modern" interface, MSI-X).
 
 pub mod blk;
+pub mod fs;
 pub mod net;
 
 use std::sync::{Arc, Mutex};

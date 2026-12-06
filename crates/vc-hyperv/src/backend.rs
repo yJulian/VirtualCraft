@@ -185,6 +185,9 @@ pub fn hyperv_notes(vm: &VmBundle) -> Vec<String> {
     if cfg.network.mode == NetworkMode::User && !cfg.network.forwards.is_empty() {
         notes.push("Hyper-V has no port forwarding – the guest is reachable via its IP on the Default Switch".into());
     }
+    if cfg.network.mode == NetworkMode::Bridged {
+        notes.push("Bridged networking is not supported on Hyper-V (the Default Switch is used)".into());
+    }
     if cfg.os == OsType::Windows {
         notes.push("Windows guests get Secure Boot and a virtual TPM (Windows 11 compatible)".into());
     }

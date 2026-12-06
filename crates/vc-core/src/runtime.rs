@@ -362,6 +362,80 @@ pub fn change_media(vm: &VmBundle, iso: Option<&Path>) -> Result<String> {
     })
 }
 
+/// A USB device of the host as reported by the VMM (`vc-usb-list`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsbHostDevice {
+    pub vendor: u16,
+    pub product: u16,
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    /// Attached to this VM right now.
+    #[serde(default)]
+    pub attached: bool,
+}
+
+impl UsbHostDevice {
+    pub fn id_label(&self) -> String {
+        format!("{:04x}:{:04x}", self.vendor, self.product)
+    }
+}
+
+/// Host USB devices and the attach state; `error` explains why the list is
+/// empty (UsbDk missing, VM without a USB controller, ...).
+#[derive(Debug, Clone, Default)]
+pub struct UsbList {
+    pub devices: Vec<UsbHostDevice>,
+    pub error: Option<String>,
+}
+
+/// Where UsbDk (the host driver used for USB passthrough) comes from.
+pub const USBDK_DOWNLOAD_URL: &str = "https://github.com/daynix/UsbDk/releases";
+
+/// Lists the host's USB devices through the running VM's VMM.
+pub fn usb_list(vm: &VmBundle) -> Result<UsbList> {
+    let mut q = control(vm)?;
+    q.set_timeout(Duration::from_secs(5))?;
+    let r = q.execute("vc-usb-list", None)?;
+    let devices = serde_json::from_value(r["devices"].clone()).unwrap_or_default();
+    Ok(UsbList { devices, error: r["error"].as_str().map(str::to_string) })
+}
+
+fn usb_args(vendor: u16, product: u16, serial: Option<&str>) -> serde_json::Value {
+    let mut args = json!({ "vendor": vendor, "product": product });
+    if let Some(s) = serial {
+        args["serial"] = json!(s);
+    }
+    args
+}
+
+/// Passes a host USB device to the running VM.
+pub fn usb_attach(vm: &VmBundle, vendor: u16, product: u16, serial: Option<&str>) -> Result<()> {
+    let mut q = control(vm)?;
+    q.set_timeout(Duration::from_secs(10))?;
+    q.execute("vc-usb-attach", Some(usb_args(vendor, product, serial))).map(drop)
+}
+
+/// Gives a device back to the host.
+pub fn usb_detach(vm: &VmBundle, vendor: u16, product: u16, serial: Option<&str>) -> Result<()> {
+    let mut q = control(vm)?;
+    q.set_timeout(Duration::from_secs(10))?;
+    q.execute("vc-usb-detach", Some(usb_args(vendor, product, serial))).map(drop)
+}
+
+/// Adds (`on`) or removes the auto-attach entry for a device in the VM's
+/// configuration. The VMM picks changes up while running; a VM that was
+/// started without a USB controller needs a restart for the first entry.
+pub fn usb_set_auto_attach(vm: &VmBundle, vendor: u16, product: u16, serial: Option<&str>, on: bool) -> Result<()> {
+    let mut vm = VmBundle::open(&vm.root)?;
+    let same = |f: &crate::config::UsbFilter| f.vendor == vendor && f.product == product && f.serial.as_deref() == serial;
+    vm.config.usb.retain(|f| !same(f));
+    if on {
+        vm.config.usb.push(crate::config::UsbFilter { vendor, product, serial: serial.map(str::to_string), auto_attach: true });
+    }
+    vm.save()
+}
 /// Connects to the guest's serial console.
 pub fn open_console(vm: &VmBundle) -> Result<TcpStream> {
     let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
@@ -392,6 +466,42 @@ pub fn open_display(vm: &VmBundle) -> Result<Box<dyn DisplaySession>> {
         Some(reader) => Box::new(SharedDisplay { inner, reader, last_frame: Instant::now() }),
         None => Box::new(inner),
     })
+}
+
+/// A VM's shared text clipboard (native backend: `vc-clipboard-get/-set` over QMP).
+pub struct ClipboardLink {
+    qmp: Qmp,
+}
+
+/// The guest's clipboard text, a counter that grows when the guest changed
+/// it, and whether a guest agent is there to take host text.
+pub struct GuestClipboard {
+    pub serial: u64,
+    pub text: String,
+    pub supported: bool,
+}
+
+impl ClipboardLink {
+    pub fn open(vm: &VmBundle) -> Result<Self> {
+        let mut qmp = control(vm)?;
+        qmp.set_timeout(Duration::from_secs(5))?;
+        Ok(ClipboardLink { qmp })
+    }
+
+    pub fn get(&mut self) -> Result<GuestClipboard> {
+        let r = self.qmp.execute("vc-clipboard-get", None)?;
+        Ok(GuestClipboard {
+            serial: r["serial"].as_u64().unwrap_or(0),
+            text: r["text"].as_str().unwrap_or_default().to_string(),
+            supported: r["supported"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// Puts text on the guest clipboard; false if the guest cannot take it yet.
+    pub fn set(&mut self, text: &str) -> Result<bool> {
+        let r = self.qmp.execute("vc-clipboard-set", Some(json!({ "text": text })))?;
+        Ok(r["supported"].as_bool().unwrap_or(false))
+    }
 }
 
 /// Polls the picture with `screendump`.

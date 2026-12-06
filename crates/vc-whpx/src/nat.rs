@@ -39,6 +39,8 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct NatConfig {
     /// TCP port forwards: host port (on 127.0.0.1) → guest port.
     pub tcp_forwards: Vec<(u16, u16)>,
+    /// UDP port forwards: host port (on 127.0.0.1) → guest port.
+    pub udp_forwards: Vec<(u16, u16)>,
     /// Counts the frames the guest sends (the receive side is counted at the sink).
     pub stats: Option<std::sync::Arc<crate::stats::Stats>>,
 }
@@ -53,10 +55,16 @@ pub fn spawn(cfg: NatConfig, from_guest: Receiver<Vec<u8>>, to_guest: FrameSink)
         l.set_nonblocking(true)?;
         forwards.push((l, *guest));
     }
+    let mut udp_forwards = Vec::new();
+    for (host, guest) in &cfg.udp_forwards {
+        let s = UdpSocket::bind(("127.0.0.1", *host))?;
+        s.set_nonblocking(true)?;
+        udp_forwards.push((s, *guest));
+    }
     std::thread::Builder::new()
         .name("nat".into())
         .spawn(move || {
-            let mut nat = Nat::new(forwards, to_guest);
+            let mut nat = Nat::new(forwards, udp_forwards, to_guest);
             nat.stats = cfg.stats;
             nat.run(from_guest)
         })
@@ -142,6 +150,14 @@ struct UdpFlow {
     last: std::time::Instant,
 }
 
+/// A client of a UDP port forward: its datagrams enter the guest from a
+/// private gateway port, so the guest's replies find their way back.
+struct FwdFlow {
+    smol: SocketHandle,
+    port: u16,
+    last: std::time::Instant,
+}
+
 struct Nat {
     iface: Interface,
     phy: Phy,
@@ -158,6 +174,9 @@ struct Nat {
     dns_tx: Sender<(Vec<u8>, IpEndpoint)>,
     dns_rx: Receiver<(Vec<u8>, IpEndpoint)>,
     forwards: Vec<(TcpListener, u16)>,
+    udp_forwards: Vec<(UdpSocket, u16)>,
+    fwd_flows: HashMap<(usize, SocketAddr), FwdFlow>,
+    fwd_ports: HashSet<u16>,
     next_port: u16,
 }
 
@@ -190,7 +209,7 @@ fn new_udp_socket() -> udp::Socket<'static> {
 }
 
 impl Nat {
-    fn new(forwards: Vec<(TcpListener, u16)>, to_guest: FrameSink) -> Self {
+    fn new(forwards: Vec<(TcpListener, u16)>, udp_forwards: Vec<(UdpSocket, u16)>, to_guest: FrameSink) -> Self {
         let mut phy = Phy::default();
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
         config.random_seed = std::time::SystemTime::now()
@@ -227,6 +246,9 @@ impl Nat {
             dns_tx,
             dns_rx,
             forwards,
+            udp_forwards,
+            fwd_flows: HashMap::new(),
+            fwd_ports: HashSet::new(),
             next_port: 49152,
         }
     }
@@ -291,7 +313,8 @@ impl Nat {
                 if udp.dst_port() == 67 {
                     return Some(dhcp_reply(eth.src_addr().0, udp.payload()));
                 }
-                if dst.0 != DNS && !dst.is_broadcast() && !dst.is_multicast() {
+                let fwd_reply = dst.0 == GATEWAY && self.fwd_ports.contains(&udp.dst_port());
+                if dst.0 != DNS && !dst.is_broadcast() && !dst.is_multicast() && !fwd_reply {
                     self.ensure_udp_flow(udp.src_port(), dst, udp.dst_port());
                 }
                 None
@@ -509,6 +532,53 @@ impl Nat {
                 if let Some(h) = self.udp_endpoints.remove(&endpoint) {
                     self.sockets.remove(h);
                 }
+            }
+        }
+
+        // UDP port forwards (host -> guest and the replies back)
+        for (i, (sock, guest_port)) in self.udp_forwards.iter().enumerate() {
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let key = (i, from);
+                if !self.fwd_flows.contains_key(&key) {
+                    let mut port = self.next_port;
+                    loop {
+                        port = if port >= 65000 { 49152 } else { port + 1 };
+                        if !self.fwd_ports.contains(&port) {
+                            break;
+                        }
+                    }
+                    self.next_port = port;
+                    let mut s = new_udp_socket();
+                    if s.bind(IpListenEndpoint { addr: Some(IpAddress::Ipv4(ip(GATEWAY))), port }).is_err() {
+                        continue;
+                    }
+                    let smol = self.sockets.add(s);
+                    self.fwd_ports.insert(port);
+                    self.fwd_flows.insert(key, FwdFlow { smol, port, last: std::time::Instant::now() });
+                }
+                let flow = self.fwd_flows.get_mut(&key).unwrap();
+                let remote = IpEndpoint::new(IpAddress::Ipv4(ip(GUEST)), *guest_port);
+                let _ = self.sockets.get_mut::<udp::Socket>(flow.smol).send_slice(&buf[..n], remote);
+                flow.last = std::time::Instant::now();
+                busy = true;
+            }
+        }
+        let mut fwd_expired = Vec::new();
+        for (key, flow) in self.fwd_flows.iter_mut() {
+            let s = self.sockets.get_mut::<udp::Socket>(flow.smol);
+            while let Ok((data, _)) = s.recv() {
+                let _ = self.udp_forwards[key.0].0.send_to(data, key.1);
+                flow.last = std::time::Instant::now();
+                busy = true;
+            }
+            if flow.last.elapsed() > UDP_IDLE {
+                fwd_expired.push(*key);
+            }
+        }
+        for key in fwd_expired {
+            if let Some(f) = self.fwd_flows.remove(&key) {
+                self.fwd_ports.remove(&f.port);
+                self.sockets.remove(f.smol);
             }
         }
 
@@ -735,5 +805,61 @@ mod tests {
     fn ip_checksum() {
         let hdr = [0x45, 0, 0, 0x73, 0, 0, 0x40, 0, 0x40, 0x11, 0, 0, 0xC0, 0xA8, 0, 1, 0xC0, 0xA8, 0, 0xC7];
         assert_eq!(checksum(&hdr), 0xB861);
+    }
+
+    /// Host datagram -> forward -> guest, and the guest's reply back to the
+    /// same host client (through ARP resolution like a real guest).
+    #[test]
+    fn udp_forward_roundtrip() {
+        use std::sync::{Arc, Mutex};
+        const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+        let host_port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let sock = UdpSocket::bind(("127.0.0.1", host_port)).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let frames = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let sink_frames = frames.clone();
+        let mut nat = Nat::new(vec![], vec![(sock, 5353)], Box::new(move |f| sink_frames.lock().unwrap().push(f)));
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_nonblocking(true).unwrap();
+        client.send_to(b"ping", ("127.0.0.1", host_port)).unwrap();
+
+        let mut got_ping = false;
+        let mut pong = None;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            nat.service();
+            nat.poll();
+            let batch: Vec<_> = frames.lock().unwrap().drain(..).collect();
+            for f in batch {
+                if f[12..14] == [0x08, 0x06] && f[20..22] == [0, 1] {
+                    // ARP request for the guest: answer it
+                    let mut r = Vec::new();
+                    r.extend_from_slice(&GATEWAY_MAC);
+                    r.extend_from_slice(&GUEST_MAC);
+                    r.extend_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 2]);
+                    r.extend_from_slice(&GUEST_MAC);
+                    r.extend_from_slice(&GUEST);
+                    r.extend_from_slice(&GATEWAY_MAC);
+                    r.extend_from_slice(&GATEWAY);
+                    nat.ingest(r);
+                } else if f[12..14] == [0x08, 0x00] && f[23] == 17 && f[30..34] == GUEST {
+                    assert_eq!(u16::from_be_bytes([f[36], f[37]]), 5353);
+                    assert_eq!(&f[42..], b"ping");
+                    got_ping = true;
+                    let sport = u16::from_be_bytes([f[34], f[35]]);
+                    let mut reply = udp_frame(GATEWAY_MAC, GUEST, GATEWAY, 5353, sport, b"pong");
+                    reply[6..12].copy_from_slice(&GUEST_MAC);
+                    nat.ingest(reply);
+                }
+            }
+            let mut buf = [0u8; 64];
+            if let Ok((n, _)) = client.recv_from(&mut buf) {
+                pong = Some(buf[..n].to_vec());
+                break;
+            }
+        }
+        assert!(got_ping, "guest never saw the datagram");
+        assert_eq!(pong.as_deref(), Some(&b"pong"[..]));
     }
 }
