@@ -414,8 +414,13 @@ impl App {
                 };
                 let bolt = ui
                     .add(egui::Label::new(RichText::new("⚡").color(col).size(16.0)).sense(egui::Sense::click()))
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(RichText::new(format!("{txt} – click for host details")).color(col));
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                // Shown at once (egui's tooltips wait for the pointer to rest).
+                if bolt.hovered() {
+                    egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), bolt.id, |ui| {
+                        ui.label(RichText::new(txt).color(col));
+                    });
+                }
                 if bolt.clicked() {
                     show_host = true;
                 }
