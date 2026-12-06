@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 use vc_core::disktools::{self, DiskOp};
 use vc_core::{
-    Accelerator, BackendKind, BootOrder, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
+    Accelerator, BackendKind, BootOrder, ClipboardMode, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
     NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
 };
 
@@ -198,6 +198,9 @@ impl SettingsEditor {
                         c.display.adapter == VideoAdapter::Vmware,
                         egui::Checkbox::new(&mut c.display.accel3d, "Host GPU (experimental)"),
                     );
+                    ui.end_row();
+                    ui.label("Clipboard").on_hover_text("Text clipboard sharing while the display is open (open-vm-tools or the VirtualCraft agent in the guest)");
+                    combo!(ui, "set-clip", c.display.clipboard, ClipboardMode);
                     ui.end_row();
                     ui.label("Acceleration (QEMU)");
                     combo!(ui, "set-accel", c.backend.accelerator, Accelerator);

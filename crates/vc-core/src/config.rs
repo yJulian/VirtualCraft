@@ -96,6 +96,16 @@ labeled_enum! {
 }
 
 labeled_enum! {
+    /// Text clipboard sharing between host and guest.
+    pub enum ClipboardMode {
+        Off => ("off", "Off"),
+        HostToGuest => ("host-to-guest", "Host to guest"),
+        Both => ("both", "Both directions"),
+    }
+    default = Both
+}
+
+labeled_enum! {
     pub enum VideoAdapter {
         Std => ("std", "Standard VGA"),
         Virtio => ("virtio", "VirtIO GPU"),
@@ -339,6 +349,13 @@ pub struct Display {
     /// experimental).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accel3d: bool,
+    /// Clipboard sharing while the display is open (needs open-vm-tools or vc-agent in the guest).
+    #[serde(default, skip_serializing_if = "is_default_clipboard")]
+    pub clipboard: ClipboardMode,
+}
+
+fn is_default_clipboard(m: &ClipboardMode) -> bool {
+    *m == ClipboardMode::default()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

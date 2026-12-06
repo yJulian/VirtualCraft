@@ -75,6 +75,19 @@ pub struct GuestRpc {
     wanted: Option<(u32, u32)>,
     /// Work around GNOME keeping standard modes (see `avoid_standard_mode`).
     avoid_standard_modes: bool,
+    clipboard: Clipboard,
+}
+
+/// Text clipboard shared with the guest (see the `vc.clipboard.*` messages).
+#[derive(Default)]
+struct Clipboard {
+    /// The TCLO application of a guest agent that takes `vc.clipboard.push`.
+    app: Option<String>,
+    /// Latest text known on both sides and a counter of guest-side changes.
+    text: String,
+    serial: u64,
+    /// Chunks of a long `vc.clipboard.set` received so far.
+    partial: String,
 }
 
 impl GuestRpc {
@@ -237,6 +250,27 @@ impl GuestRpc {
                 }
                 "1 ".into()
             }
+            // Clipboard of a guest agent (apps/vc-agent): the agent announces
+            // itself, then sends its text in `part`s and a final `set`.
+            "vc.clipboard.capability" => {
+                if let (Some(app), Some(on)) = (words.next(), words.next()) {
+                    self.clipboard.app = (on == "1").then(|| app.to_string());
+                    eprintln!("guest-rpc: clipboard agent “{app}” {}", if on == "1" { "ready" } else { "off" });
+                }
+                "1 ".into()
+            }
+            "vc.clipboard.part" | "vc.clipboard.set" => {
+                let last = request.starts_with("vc.clipboard.set");
+                let body = request.split_once(' ').map_or("", |(_, b)| b);
+                if self.clipboard.partial.len() + body.len() <= 16 * 1024 * 1024 {
+                    self.clipboard.partial.push_str(body);
+                }
+                if last {
+                    let text = std::mem::take(&mut self.clipboard.partial);
+                    self.guest_clipboard_changed(text);
+                }
+                "1 ".into()
+            }
             "tools.capability.display_topology_set" => {
                 self.topology = words.next().is_some_and(|v| v != "0");
                 "1 ".into()
@@ -250,6 +284,37 @@ impl GuestRpc {
     pub fn request_resolution(&mut self, width: u32, height: u32) {
         self.wanted = Some(if self.avoid_standard_modes { avoid_standard_mode(width, height) } else { (width, height) });
         self.flush_resolution();
+    }
+
+    /// A text arrived from the guest; counts as a change unless it is what we know.
+    fn guest_clipboard_changed(&mut self, text: String) {
+        if text != self.clipboard.text {
+            self.clipboard.text = text;
+            self.clipboard.serial += 1;
+        }
+    }
+
+    /// The latest clipboard text and a counter that grows when the guest changed it.
+    pub fn clipboard_get(&self) -> (u64, &str) {
+        (self.clipboard.serial, &self.clipboard.text)
+    }
+
+    /// Whether a guest agent takes host clipboard text.
+    pub fn clipboard_supported(&self) -> bool {
+        self.clipboard.app.is_some()
+    }
+
+    /// Puts `text` on the guest clipboard (sent to an agent that announced support).
+    pub fn clipboard_set(&mut self, text: &str) -> bool {
+        self.clipboard.text = text.to_string();
+        let Some(app) = self.clipboard.app.clone() else { return false };
+        let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(app.as_str())) else {
+            return false;
+        };
+        // Only the newest text matters.
+        ch.queue.retain(|c| !c.starts_with("vc.clipboard.push "));
+        ch.queue.push(format!("vc.clipboard.push {text}"));
+        true
     }
 
     /// Whether a guest application takes resolution requests.
@@ -370,6 +435,45 @@ mod tests {
             self.call(msg::RECVSTATUS, status::SUCCESS);
             String::from_utf8(buf).unwrap()
         }
+    }
+
+    #[test]
+    fn clipboard_roundtrip() {
+        let mut rpc = GuestRpc::new(false);
+        {
+            let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
+            tclo.send("");
+            assert_eq!(tclo.receive(), "reset");
+            tclo.send("OK ATR toolbox");
+            assert_eq!(tclo.receive(), "Capabilities_Register");
+        }
+        assert!(!rpc.clipboard_set("early"));
+        {
+            let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+            rpci.send("vc.clipboard.capability toolbox 1");
+            assert_eq!(rpci.receive(), "1 ");
+            // Chunked text with a newline and non-ASCII characters.
+            rpci.send("vc.clipboard.part héllo\n");
+            assert_eq!(rpci.receive(), "1 ");
+            rpci.send("vc.clipboard.set wörld");
+            assert_eq!(rpci.receive(), "1 ");
+        }
+        assert_eq!(rpc.clipboard_get(), (1, "héllo\nwörld"));
+        // The same text again (an echo) is no change.
+        rpc.guest_clipboard_changed("héllo\nwörld".into());
+        assert_eq!(rpc.clipboard_get().0, 1);
+
+        assert!(rpc.clipboard_supported());
+        assert!(rpc.clipboard_set("from host"));
+        assert!(rpc.clipboard_set("newer"));
+        assert_eq!(rpc.clipboard_get(), (1, "newer"));
+        let id = *rpc.channels.iter().find(|(_, c)| c.tclo).unwrap().0 as u32;
+        let cookie = rpc.channels[&(id as u16)].cookie;
+        let mut tclo = Guest { rpc: &mut rpc, id, cookie };
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "vc.clipboard.push newer");
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "");
     }
 
     #[test]
