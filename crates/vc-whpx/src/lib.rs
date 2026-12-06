@@ -53,6 +53,10 @@ mod tpm;
 #[cfg(windows)]
 mod usb;
 #[cfg(windows)]
+mod xhci;
+#[cfg(windows)]
+pub mod usb_host;
+#[cfg(windows)]
 pub mod boot;
 #[cfg(windows)]
 pub mod bus;

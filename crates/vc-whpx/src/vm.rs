@@ -36,6 +36,7 @@ use crate::e1000::E1000;
 use crate::ide::{self, Ide, IdePort};
 use crate::smbios;
 use crate::usb::{self, Uhci};
+use crate::xhci::{UsbDevice, Xhci};
 use crate::devices::serial::{Serial, SerialSink, COM1_BASE, COM1_IRQ};
 use crate::flash::Flash;
 use crate::fw_cfg::{FwCfg, FW_CFG_PORT, FW_CFG_PORT_COUNT};
@@ -128,6 +129,8 @@ pub struct VmSpec {
     pub shutdown_ctrl_alt_del: bool,
     /// USB tablet (absolute pointer) on a UHCI controller.
     pub usb_tablet: bool,
+    /// xHCI controller for USB passthrough devices.
+    pub usb_xhci: bool,
     /// The guest is Windows (resolution requests need no Linux desktop workarounds).
     pub windows_guest: bool,
     /// TPM 2.0 on the CRB interface.
@@ -185,6 +188,8 @@ pub struct NetSpec {
 const MAX_DISKS: usize = 16;
 /// AHCI controller position (like the ICH9 SATA function on real boards).
 const SLOT_AHCI: u8 = 0x1F;
+/// xHCI controller (above the virtio disk slots, below the NVMe functions).
+const SLOT_XHCI: u8 = 0x16;
 /// NVMe controllers occupy the slots below the AHCI function.
 const SLOT_FIRST_NVME: u8 = 0x18;
 const MAX_NVME: usize = (SLOT_AHCI - SLOT_FIRST_NVME) as usize;
@@ -264,6 +269,7 @@ pub struct Vm {
     display: Display,
     pub(crate) flash: Option<Arc<Mutex<Flash>>>,
     usb: Option<Arc<Mutex<Uhci>>>,
+    xhci: Option<Arc<Mutex<Xhci>>>,
     shutdown_ctrl_alt_del: bool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// Media slots of the CD/DVD drives (see `change_media`).
@@ -398,6 +404,11 @@ impl Vm {
             let uhci = Uhci::new(mem.clone(), ioapic.clone(), pci::intx_gsi(1, 3));
             slots.push(PciSlot { devfn: (1 << 3) | 2, dev: uhci.clone() });
             uhci
+        });
+        let xhci = spec.usb_xhci.then(|| {
+            let x = Xhci::new(mem.clone(), partition.clone(), ioapic.clone(), pci::intx_gsi(SLOT_XHCI, 0));
+            slots.push(PciSlot { devfn: SLOT_XHCI << 3, dev: x.clone() });
+            x
         });
         let mut display = linear_fb.map_or(Display::None, Display::Linear);
         // Firmware framebuffer of the VMware adapter under OVMF (see svga.rs).
@@ -714,10 +725,33 @@ impl Vm {
             display,
             flash,
             usb,
+            xhci,
             shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,
             threads: Mutex::new(Vec::new()),
             cd_media,
         }))
+    }
+
+    /// The VM has an xHCI controller that takes passthrough devices.
+    pub fn has_xhci(&self) -> bool {
+        self.xhci.is_some()
+    }
+
+    /// Plugs a device into the xHCI root hub; returns its port number.
+    pub fn usb_attach(&self, device: Box<dyn UsbDevice>, tag: &str) -> Result<usize> {
+        let x = self.xhci.as_ref().context("the VM has no USB 3 (xHCI) controller – enable it in the VM settings and restart")?;
+        let port = x.lock().unwrap().attach(device, tag);
+        port
+    }
+
+    /// Unplugs the device attached under `tag`.
+    pub fn usb_detach(&self, tag: &str) -> bool {
+        self.xhci.as_ref().is_some_and(|x| x.lock().unwrap().detach(tag))
+    }
+
+    /// Tags and ports of the attached devices.
+    pub fn usb_attached(&self) -> Vec<(String, usize)> {
+        self.xhci.as_ref().map(|x| x.lock().unwrap().attached()).unwrap_or_default()
     }
 
     /// Inserts an ISO into CD/DVD drive `drive` (in disk order), or ejects
