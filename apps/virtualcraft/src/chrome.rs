@@ -37,8 +37,10 @@ pub fn glow_button(ui: &mut egui::Ui, text: &str, min_size: Vec2) -> egui::Respo
     let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered() && r.enabled());
     let t = ui.ctx().animate_bool_with_time(id.with("glow"), hovered, 0.18);
     // A slot below the button for the halo, filled once its rect is known.
-    // Its clip reaches past the surrounding panel, so the halo is not cut off.
-    let halo_painter = ui.painter().with_clip_rect(ui.clip_rect().expand(32.0));
+    // Its clip reaches past the surrounding panel, so the halo is not cut
+    // off (`with_clip_rect` would only narrow the clip).
+    let mut halo_painter = ui.painter().clone();
+    halo_painter.set_clip_rect(ui.clip_rect().expand(32.0));
     let halo = halo_painter.add(egui::Shape::Noop);
     let fill = Palette::ACCENT.lerp_to_gamma(Color32::WHITE, 0.14 * t);
     let button = egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(fill).min_size(min_size);
