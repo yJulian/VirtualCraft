@@ -126,7 +126,7 @@ Conventions for everyone working on this:
   `vc.clipboard.set` / pushes changes with an RPCI `vc.clipboard <text>`;
   Linux: open-vm-tools copy/paste (CPv4 over the DnD RPC channel) – larger,
   second step. GUI: toggle in Settings (off / host→guest / both).
-  **Status**: Windows (vc-agent) and the host sync are done: RPCI `vc.clipboard.capability <app> 1`, `vc.clipboard.part|set <text>` (guest→host, chunked at 48 KiB), TCLO `vc.clipboard.push <text>` (host→guest), QMP `vc-clipboard-get`/`vc-clipboard-set`. Linux (CPv4 copy/paste of vmware-user, `tools.capability.copypaste_version` / `vmx.capability.copypaste_version` over the DnD transport) is NOT implemented: it can plug into `GuestRpc::clipboard_set` / `guest_clipboard_changed` in `guest_rpc.rs`.
+  **Status**: Windows (vc-agent) and the host sync are done: RPCI `vc.clipboard.capability <app> 1`, `vc.clipboard.part|set <text>` (guest→host, chunked at 48 KiB), TCLO `vc.clipboard.push <text>` (host→guest), QMP `vc-clipboard-get`/`vc-clipboard-set`. Linux with open-vm-tools is done too (`crates/vc-whpx/src/dndcp.rs`, CP v4 over `copypaste.transport` to `toolbox-dnd`; the host answers `vmx.capability.copypaste_version` with 4, sends `Set_Option copypaste 1`, answers the guest's PING, polls `REQUEST_CLIPBOARD` once a second and pushes `RECV_CLIPBOARD`; text only, multi-packet both ways, up to ~4 MiB). Verified on Fedora 45 live (GNOME/Wayland, vmware-user runs on XWayland): guest to host, host to guest, umlauts, >64 KiB. Known quirk: the first host push after a cold boot was not pasted by GNOME Shell in three tries (later pushes work); `VC_DNDCP_TRACE=1` logs the packets.
 
 ## Wave 3
 

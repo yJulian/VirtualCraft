@@ -80,6 +80,7 @@ pub mod nat;
 pub mod pci;
 pub mod screen;
 #[cfg(windows)]
+mod dndcp;
 mod guest_rpc;
 #[cfg(windows)]
 pub mod svga;
