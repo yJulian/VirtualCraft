@@ -406,12 +406,17 @@ impl App {
             |ui| self.menus(ui, ctx),
             |ui| {
                 let ready = vc_core::Backend::info(native.as_ref()).ready;
+                // Just the bolt; the text comes on hover, details on click.
                 let (txt, col) = if ready {
-                    ("⚡ WHPX native ready", Color32::from_rgb(80, 180, 100))
+                    ("WHPX native ready", Color32::from_rgb(80, 180, 100))
                 } else {
-                    ("⚡ WHPX unavailable", Color32::from_rgb(220, 120, 60))
+                    ("WHPX unavailable", Color32::from_rgb(220, 120, 60))
                 };
-                if ui.add(egui::Label::new(RichText::new(txt).color(col).small()).sense(egui::Sense::click())).clicked() {
+                let bolt = ui
+                    .add(egui::Label::new(RichText::new("⚡").color(col).size(16.0)).sense(egui::Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(RichText::new(format!("{txt} – click for host details")).color(col));
+                if bolt.clicked() {
                     show_host = true;
                 }
             },
