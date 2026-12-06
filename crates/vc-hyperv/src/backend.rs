@@ -66,7 +66,7 @@ fn probe() -> &'static Probe {
 }
 
 const NO_ACCESS_HINT: &str = "VMs start with an elevation prompt. To avoid the prompt: add your account to the \
-     “Hyper-V Administrators” group (File → Set up Hyper-V) and sign in again.";
+     “Hyper-V Administrators” group (File > Set up Hyper-V) and sign in again.";
 
 impl Backend for HyperVBackend {
     fn kind(&self) -> BackendKind {
