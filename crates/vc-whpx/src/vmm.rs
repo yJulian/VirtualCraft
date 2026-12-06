@@ -215,7 +215,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         tcp_forwards: forwards(Protocol::Tcp),
         udp_forwards: forwards(Protocol::Udp),
         backend: match (bridged, &cfg.network.bridge_adapter) {
-            (true, Some(a)) => NetBackend::Bridged(a.clone()),
+            (true, Some(a)) => NetBackend::Bridged(a.clone(), cfg.network.bridge_mac_translation),
             _ => NetBackend::Nat,
         },
         model: match cfg.network.model {

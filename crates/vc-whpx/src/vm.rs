@@ -208,8 +208,9 @@ pub struct NetSpec {
 pub enum NetBackend {
     /// User-mode NAT (`nat.rs`), port forwards apply.
     Nat,
-    /// Npcap bridge to the named host adapter (`bridge.rs`).
-    Bridged(String),
+    /// Npcap bridge to the named host adapter (`bridge.rs`); the flag forces
+    /// MAC address translation on or off (None: on for Wi-Fi adapters).
+    Bridged(String, Option<bool>),
 }
 
 const MAX_DISKS: usize = 16;
@@ -766,8 +767,8 @@ impl Vm {
                         sink,
                     )
                     .context("start network (NAT) – forwarding port already in use?")?,
-                    NetBackend::Bridged(adapter) => {
-                        crate::bridge::spawn(adapter, cfg.mac, from_guest, sink).context("start bridged network")?
+                    NetBackend::Bridged(adapter, translate) => {
+                        crate::bridge::spawn(adapter, cfg.mac, *translate, from_guest, sink).context("start bridged network")?
                     }
                 };
                 Some(NetHandle { _thread: thread })

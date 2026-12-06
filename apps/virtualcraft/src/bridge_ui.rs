@@ -46,7 +46,7 @@ pub fn adapter_picker(ui: &mut egui::Ui, id: &str, selected: &mut Option<String>
                 if current.is_some_and(|a| a.wireless) {
                     ui.label(
                         RichText::new(
-                            "Wi-Fi adapters often drop frames from other MAC addresses: the guest may get no network. \
+                            "Wi-Fi adapter: MAC addresses are translated (IPv4 only, the guest gets its own DHCP lease). \
                              A wired adapter is more reliable.",
                         )
                         .color(WARN)
