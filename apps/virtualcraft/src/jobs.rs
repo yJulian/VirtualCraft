@@ -1,6 +1,7 @@
 //! Background jobs (start, export, import, create, ...) with progress.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -28,9 +29,31 @@ impl Progress {
     }
 }
 
+/// A flag the job checks to stop early (shared with whoever offers "Cancel").
+#[derive(Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn as_atomic(&self) -> &AtomicBool {
+        &self.0
+    }
+}
+
 pub struct Job {
     pub title: String,
     pub progress: Progress,
+    /// Set for jobs that can be cancelled.
+    pub cancel: Option<CancelFlag>,
+    /// The file a download job produces.
+    pub target: Option<PathBuf>,
     handle: Option<JoinHandle<Result<JobDone>>>,
 }
 
@@ -40,7 +63,18 @@ impl Job {
         title: impl Into<String>,
         f: impl FnOnce(Progress) -> Result<JobDone> + Send + 'static,
     ) -> Job {
-        let progress = Progress::default();
+        Self::spawn_with(ctx, title, Progress::default(), None, None, f)
+    }
+
+    /// Like [Job::spawn], with a progress and cancel flag shared with the caller.
+    pub fn spawn_with(
+        ctx: &egui::Context,
+        title: impl Into<String>,
+        progress: Progress,
+        cancel: Option<CancelFlag>,
+        target: Option<PathBuf>,
+        f: impl FnOnce(Progress) -> Result<JobDone> + Send + 'static,
+    ) -> Job {
         let p = progress.clone();
         let ctx = ctx.clone();
         let handle = std::thread::spawn(move || {
@@ -48,11 +82,11 @@ impl Job {
             ctx.request_repaint();
             r
         });
-        Job {
-            title: title.into(),
-            progress,
-            handle: Some(handle),
-        }
+        Job { title: title.into(), progress, cancel, target, handle: Some(handle) }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
     }
 
     /// Returns the result once the job has finished.

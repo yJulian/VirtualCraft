@@ -19,6 +19,7 @@ use vc_core::{
 };
 
 use crate::chrome::{self, Palette};
+use crate::jobs::{CancelFlag, Progress};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BootMode {
@@ -224,6 +225,18 @@ pub struct DownloadRequest {
     pub entry: &'static Entry,
     pub resolved: Resolved,
     pub dir: PathBuf,
+    /// Shared with the wizard, which shows them and offers "Cancel".
+    pub progress: Progress,
+    pub cancel: CancelFlag,
+}
+
+/// A catalog image being downloaded by an app job.
+struct ActiveDownload {
+    id: &'static str,
+    name: &'static str,
+    path: PathBuf,
+    progress: Progress,
+    cancel: CancelFlag,
 }
 
 /// Where the installation image comes from.
@@ -250,7 +263,7 @@ pub struct CreateDialog {
     catalog_checked: Instant,
     resolving: Option<(&'static Entry, Receiver<Result<Resolved, String>>)>,
     /// Images whose download was started from this dialog (id, final path).
-    downloading: Vec<(&'static str, PathBuf)>,
+    downloading: Vec<ActiveDownload>,
     easy: Easy,
 }
 
@@ -498,15 +511,56 @@ impl CreateDialog {
                     self.refresh_catalog();
                     return None;
                 }
-                self.downloading.push((entry.id, path));
-                Some(Outcome::Download(Box::new(DownloadRequest { entry, resolved, dir: self.iso_dir.clone() })))
+                let (progress, cancel) = (Progress::default(), CancelFlag::default());
+                self.downloading.push(ActiveDownload {
+                    id: entry.id,
+                    name: entry.name,
+                    path,
+                    progress: progress.clone(),
+                    cancel: cancel.clone(),
+                });
+                Some(Outcome::Download(Box::new(DownloadRequest { entry, resolved, dir: self.iso_dir.clone(), progress, cancel })))
             }
         }
     }
 
+    /// A row per running download: name, progress and "Cancel".
+    fn download_rows(&mut self, ui: &mut egui::Ui) {
+        if self.downloading.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        for d in &self.downloading {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(d.name).strong());
+                let cancelling = d.cancel.is_cancelled();
+                let button = ui.add_enabled(!cancelling, egui::Button::new(if cancelling { "Cancelling …" } else { "Cancel" }));
+                if button.on_hover_text("Stop the download (it can be resumed later)").clicked() {
+                    d.cancel.cancel();
+                }
+                let bar = match d.progress.fraction() {
+                    Some(f) => egui::ProgressBar::new(f).show_percentage(),
+                    None => egui::ProgressBar::new(0.0).animate(true),
+                };
+                ui.add(bar.desired_width(ui.available_width()));
+            });
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// The app reports that the download of `path` ended (done, failed or
+    /// cancelled). A missing image is no longer the VM's ISO.
+    pub fn download_ended(&mut self, path: &Path) {
+        self.downloading.retain(|d| d.path != path);
+        if !path.is_file() && opt_path(&self.req.iso).is_some_and(|p| p == path) {
+            self.req.iso.clear();
+        }
+        self.refresh_catalog();
+    }
+
     /// The chosen ISO is a download that has not finished yet.
     fn iso_pending(&self) -> bool {
-        opt_path(&self.req.iso).is_some_and(|p| self.downloading.iter().any(|(_, d)| *d == p))
+        opt_path(&self.req.iso).is_some_and(|p| self.downloading.iter().any(|d| d.path == p))
     }
 
     fn steps(&self) -> Vec<Step> {
@@ -983,13 +1037,18 @@ impl CreateDialog {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 for (e, have) in pair {
-                    let downloading = self.downloading.iter().find(|(id, _)| *id == e.id).map(|(_, p)| p);
+                    let active = self.downloading.iter().find(|d| d.id == e.id);
+                    let downloading = active.map(|d| &d.path);
                     let status = if busy == Some(e.id) {
                         "Looking up …".to_string()
                     } else if have.is_some() {
                         format!("✔ Downloaded · {}", format_size(e.size))
-                    } else if downloading.is_some() {
-                        "Downloading … (status bar)".to_string()
+                    } else if let Some(d) = active {
+                        match d.progress.fraction() {
+                            _ if d.cancel.is_cancelled() => "Cancelling …".to_string(),
+                            Some(f) => format!("Downloading … {:.0} %", f * 100.0),
+                            None => "Downloading …".to_string(),
+                        }
                     } else {
                         format!("{} · {}", e.version, format_size(e.size))
                     };
@@ -1011,6 +1070,7 @@ impl CreateDialog {
                 self.start_resolve(&ctx, e);
             }
         }
+        self.download_rows(ui);
         note(
             ui,
             "A missing image is downloaded in the background (resumable, checksum-verified) into the ISOs folder of the library. You can create the VM meanwhile, but only start it once the download has finished.",

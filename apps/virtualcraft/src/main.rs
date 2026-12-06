@@ -286,13 +286,17 @@ impl App {
         let mut finished = Vec::new();
         self.jobs.retain_mut(|j| match j.poll() {
             Some(r) => {
-                finished.push((j.title.clone(), r));
+                finished.push((j.title.clone(), j.is_cancelled(), j.target.clone(), r));
                 false
             }
             None => true,
         });
-        for (title, result) in finished {
+        for (title, cancelled, target, result) in finished {
+            if let (Some(t), Some(d)) = (&target, &mut self.create) {
+                d.download_ended(t);
+            }
             match result {
+                Err(_) if cancelled => self.toast(format!("{title}: cancelled (it resumes where it stopped when started again)"), false),
                 Ok(JobDone::Message(m)) => self.toast(m, false),
                 Ok(JobDone::Register { root, message }) => {
                     match self.lib.add(&root) {
@@ -1086,11 +1090,13 @@ impl App {
                 }
                 Some(create::Outcome::Download(d)) => {
                     let name = d.entry.name;
-                    self.spawn(ctx, format!("Download {name}"), move |p| {
-                        let cancel = std::sync::atomic::AtomicBool::new(false);
-                        let path = vc_core::catalog::download_resolved(&d.resolved, &d.dir, &cancel, &mut |done, total| p.set(done, total))?;
+                    let target = d.dir.join(&d.resolved.file);
+                    let (progress, cancel) = (d.progress.clone(), d.cancel.clone());
+                    let flag = cancel.clone();
+                    self.jobs.push(Job::spawn_with(ctx, format!("Download {name}"), progress, Some(cancel), Some(target), move |p| {
+                        let path = vc_core::catalog::download_resolved(&d.resolved, &d.dir, flag.as_atomic(), &mut |done, total| p.set(done, total))?;
                         Ok(JobDone::Message(format!("{name} downloaded: {}", path.display())))
-                    });
+                    }));
                 }
                 Some(create::Outcome::Cancel) => self.create = None,
                 None => {}
@@ -1245,6 +1251,13 @@ impl App {
                     ui.label(&j.title);
                     if let Some(f) = j.progress.fraction() {
                         ui.add(egui::ProgressBar::new(f).desired_width(160.0).show_percentage());
+                    }
+                    if let Some(c) = &j.cancel {
+                        let cancelling = c.is_cancelled();
+                        let label = if cancelling { "Cancelling …" } else { "Cancel" };
+                        if ui.add_enabled(!cancelling, egui::Button::new(label).small()).clicked() {
+                            c.cancel();
+                        }
                     }
                     ui.separator();
                 }
