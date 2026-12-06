@@ -62,6 +62,26 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 26.0;
+    // Scroll bars float over the content: a faint hairline at rest that widens
+    // (animated) when the pointer comes near, in the text color at low opacity.
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 8.0,
+        floating_width: 3.0,
+        floating_allocated_width: 0.0,
+        handle_min_length: 28.0,
+        bar_inner_margin: 3.0,
+        bar_outer_margin: 2.0,
+        foreground_color: true,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.05,
+        interact_background_opacity: 0.08,
+        dormant_handle_opacity: 0.12,
+        active_handle_opacity: 0.28,
+        interact_handle_opacity: 0.45,
+    };
+    // Slightly slower fades, so the bar eases in and out instead of popping.
+    style.animation_time = 0.18;
     let v = &mut style.visuals;
     *v = egui::Visuals::dark();
     v.panel_fill = Palette::PANEL;
