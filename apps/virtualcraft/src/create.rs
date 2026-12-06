@@ -2,6 +2,8 @@
 //! installation medium, hardware and storage to a summary.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use eframe::egui::{
@@ -9,6 +11,7 @@ use eframe::egui::{
     Shape, Stroke, StrokeKind, UiBuilder, Vec2,
 };
 use vc_backends::Backends;
+use vc_core::catalog::{self, Entry, Kind, Resolved};
 use vc_core::units::format_size;
 use vc_core::{
     BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, NetworkMode, OsType, VideoAdapter, VmBundle, VmConfig,
@@ -192,6 +195,21 @@ impl Step {
 pub enum Outcome {
     Cancel,
     Create(Box<CreateRequest>),
+    /// Start downloading a catalog image (the app runs it as a job).
+    Download(Box<DownloadRequest>),
+}
+
+pub struct DownloadRequest {
+    pub entry: &'static Entry,
+    pub resolved: Resolved,
+    pub dir: PathBuf,
+}
+
+/// Where the installation image comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IsoSource {
+    Download,
+    File,
 }
 
 pub struct CreateDialog {
@@ -205,6 +223,13 @@ pub struct CreateDialog {
     existing_names: Vec<String>,
     host_cpus: u32,
     error: Option<String>,
+    iso_dir: PathBuf,
+    iso_source: IsoSource,
+    catalog: Vec<(&'static Entry, Option<PathBuf>)>,
+    catalog_checked: Instant,
+    resolving: Option<(&'static Entry, Receiver<Result<Resolved, String>>)>,
+    /// Images whose download was started from this dialog (id, final path).
+    downloading: Vec<(&'static str, PathBuf)>,
 }
 
 const WIDTH: f32 = 900.0;
@@ -216,7 +241,7 @@ const WEAK: Color32 = Color32::from_gray(140);
 const DISK_IMAGES: &[&str] = &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi"];
 
 impl CreateDialog {
-    pub fn new(vm_dir: &Path, existing_names: Vec<String>) -> Self {
+    pub fn new(vm_dir: &Path, existing_names: Vec<String>, iso_dir: PathBuf) -> Self {
         let host_cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
         CreateDialog {
             req: CreateRequest {
@@ -252,7 +277,74 @@ impl CreateDialog {
             existing_names,
             host_cpus,
             error: None,
+            catalog: catalog::list(&iso_dir),
+            iso_dir,
+            iso_source: IsoSource::Download,
+            catalog_checked: Instant::now(),
+            resolving: None,
+            downloading: Vec::new(),
         }
+    }
+
+    fn refresh_catalog(&mut self) {
+        self.catalog = catalog::list(&self.iso_dir);
+        self.catalog_checked = Instant::now();
+    }
+
+    /// Fills ISO, system type and (unless typed by the user) the name from a catalog entry.
+    fn use_image(&mut self, entry: &Entry, path: &Path) {
+        self.req.iso = path.display().to_string();
+        if self.template == Some(Template::Other) {
+            self.req.os = if entry.kind == Kind::Bsd { OsType::Bsd } else { OsType::Linux };
+        }
+        if !self.name_edited {
+            self.req.name = self.unique_name(entry.name);
+        }
+        self.error = None;
+    }
+
+    /// Looks up file name and checksum in the background (one small request).
+    fn start_resolve(&mut self, ctx: &egui::Context, entry: &'static Entry) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(catalog::resolve(entry).map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        self.resolving = Some((entry, rx));
+    }
+
+    /// Picks up the answer of the background lookup; a missing image becomes a download.
+    fn poll_resolve(&mut self) -> Option<Outcome> {
+        let (entry, rx) = self.resolving.as_ref()?;
+        let entry: &'static Entry = entry;
+        let res = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("The lookup failed".to_string()),
+            Ok(r) => r,
+        };
+        self.resolving = None;
+        match res {
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+            Ok(resolved) => {
+                let path = self.iso_dir.join(&resolved.file);
+                self.use_image(entry, &path);
+                if path.is_file() {
+                    self.refresh_catalog();
+                    return None;
+                }
+                self.downloading.push((entry.id, path));
+                Some(Outcome::Download(Box::new(DownloadRequest { entry, resolved, dir: self.iso_dir.clone() })))
+            }
+        }
+    }
+
+    /// The chosen ISO is a download that has not finished yet.
+    fn iso_pending(&self) -> bool {
+        opt_path(&self.req.iso).is_some_and(|p| self.downloading.iter().any(|(_, d)| *d == p))
     }
 
     fn steps(&self) -> Vec<Step> {
@@ -312,6 +404,7 @@ impl CreateDialog {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         let text = path.display().to_string();
         if ext == "iso" {
+            self.iso_source = IsoSource::File;
             if self.template.is_none_or(|t| !t.uses_iso()) {
                 self.select_template(Template::Linux);
             }
@@ -351,6 +444,7 @@ impl CreateDialog {
                     check_file(&r.initrd, "the initrd", false)?;
                 }
                 Some(Template::ExistingDisk) => check_file(&r.existing, "the disk image", true)?,
+                _ if self.iso_pending() => {}
                 _ => check_file(&r.iso, "the ISO image", false)?,
             },
             Step::Hardware => {}
@@ -409,7 +503,13 @@ impl CreateDialog {
 
     /// Shows the wizard; returns what the user decided, if anything.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Outcome> {
-        let mut outcome = None;
+        let mut outcome = self.poll_resolve();
+        if self.resolving.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        if self.step == Step::Media && self.catalog_checked.elapsed() > Duration::from_secs(2) {
+            self.refresh_catalog();
+        }
         let frame = egui::Frame::new()
             .fill(Palette::PANEL)
             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -622,6 +722,11 @@ impl CreateDialog {
 
     fn page_media(&mut self, ui: &mut egui::Ui) {
         let Some(t) = self.template else { return };
+        let catalog_page = matches!(t, Template::Linux | Template::Other);
+        if catalog_page {
+            self.iso_source_picker(ui, t);
+        }
+        let show_file = !catalog_page || self.iso_source == IsoSource::File;
         let r = &mut self.req;
         match t {
             Template::LinuxKernel => {
@@ -661,13 +766,14 @@ impl CreateDialog {
                 note(ui, "Choose BIOS for systems installed before UEFI, e.g. Windows XP or old Linux images.");
             }
             _ => {
-                let changed = card(ui, Icon::Disc, |ui| {
-                    field_label(ui, "ISO image");
-                    let c = file_field(ui, &mut r.iso, Some(("ISO image", &["iso", "img"])), "Path to the .iso file");
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("Leave it empty to attach an image later (Settings > Boot).").small().color(WEAK));
-                    c
-                });
+                let changed = show_file
+                    && card(ui, Icon::Disc, |ui| {
+                        field_label(ui, "ISO image");
+                        let c = file_field(ui, &mut r.iso, Some(("ISO image", &["iso", "img"])), "Path to the .iso file");
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Leave it empty to attach an image later (Settings > Boot).").small().color(WEAK));
+                        c
+                    });
                 if t == Template::Other {
                     section(ui, "System");
                     segmented(ui, &mut r.os, &[(OsType::Bsd, "BSD"), (OsType::Linux, "Linux"), (OsType::Other, "Other")]);
@@ -689,6 +795,58 @@ impl CreateDialog {
                 }
             }
         }
+    }
+
+    /// "Download" (catalog tiles) or "ISO file" for the Linux and BSD templates.
+    fn iso_source_picker(&mut self, ui: &mut egui::Ui, t: Template) {
+        segmented(ui, &mut self.iso_source, &[(IsoSource::Download, "Download"), (IsoSource::File, "ISO file")]);
+        if self.iso_source != IsoSource::Download {
+            return;
+        }
+        let mut entries: Vec<(&'static Entry, Option<PathBuf>)> =
+            self.catalog.iter().filter(|(e, _)| t == Template::Other || e.kind == Kind::Linux).cloned().collect();
+        entries.sort_by_key(|(e, _)| (t == Template::Other && e.kind == Kind::Linux) as u8);
+        let current = opt_path(&self.req.iso);
+        let busy = self.resolving.as_ref().map(|(e, _)| e.id);
+        ui.add_space(8.0);
+        let w = (ui.available_width() - 10.0) / 2.0;
+        let mut picked = None;
+        for pair in entries.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for (e, have) in pair {
+                    let downloading = self.downloading.iter().find(|(id, _)| *id == e.id).map(|(_, p)| p);
+                    let status = if busy == Some(e.id) {
+                        "Looking up …".to_string()
+                    } else if have.is_some() {
+                        format!("✔ Downloaded · {}", format_size(e.size))
+                    } else if downloading.is_some() {
+                        "Downloading … (status bar)".to_string()
+                    } else {
+                        format!("{} · {}", e.version, format_size(e.size))
+                    };
+                    let subtitle = if have.is_some() { format!("{} · {status}", e.version) } else { status };
+                    let selected = current.is_some() && (current.as_ref() == have.as_ref() || current.as_ref() == downloading);
+                    let icon = if e.kind == Kind::Bsd { Icon::Disc } else { Icon::Penguin };
+                    if tile(ui, Vec2::new(w, 62.0), selected, icon, e.name, &subtitle).clicked() {
+                        picked = Some((*e, have.clone(), downloading.cloned()));
+                    }
+                }
+            });
+            ui.add_space(2.0);
+        }
+        if let Some((e, have, downloading)) = picked {
+            if let Some(p) = have.or(downloading) {
+                self.use_image(e, &p);
+            } else if self.resolving.is_none() {
+                let ctx = ui.ctx().clone();
+                self.start_resolve(&ctx, e);
+            }
+        }
+        note(
+            ui,
+            "A missing image is downloaded in the background (resumable, checksum-verified) into the ISOs folder of the library. You can create the VM meanwhile, but only start it once the download has finished.",
+        );
     }
 
     fn page_hardware(&mut self, ui: &mut egui::Ui) {

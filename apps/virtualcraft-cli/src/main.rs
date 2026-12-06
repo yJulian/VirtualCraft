@@ -141,6 +141,9 @@ enum Command {
     /// Shows the CA certificate that signs the EK certificates of native
     /// TPMs (for attestation verifiers that should trust them)
     TpmCa,
+    /// Catalog of installation images (Fedora, Ubuntu, Debian, ...)
+    #[command(subcommand)]
+    Iso(IsoCommand),
     /// Removes a VM from the library
     Remove {
         vm: String,
@@ -273,6 +276,17 @@ struct SetArgs {
     graphical: bool,
     #[arg(long)]
     network: Option<NetworkMode>,
+}
+
+#[derive(Subcommand)]
+enum IsoCommand {
+    /// Lists the catalog and which images are already downloaded
+    List,
+    /// Downloads an image into <library>/ISOs (resumable, checksum-verified)
+    Download {
+        /// Catalog id (see `iso list`)
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -977,6 +991,28 @@ fn run(cli: Cli) -> Result<()> {
             let ca = vc_tpm::EkCa::load_or_create(lib.base_dir())?;
             println!("{}", lib.base_dir().join(vc_tpm::CA_CERT_FILE).display());
             print!("{}", ca.certificate_pem());
+        }
+
+        Command::Iso(cmd) => {
+            let dir = vc_core::catalog::iso_dir(lib.base_dir());
+            match cmd {
+                IsoCommand::List => {
+                    println!("{:<20} {:<26} {:<10} {:>9}  Status", "ID", "Name", "Version", "Size");
+                    for (e, have) in vc_core::catalog::list(&dir) {
+                        let status = have.map_or_else(|| "-".to_string(), |p| format!("downloaded: {}", p.display()));
+                        println!("{:<20} {:<26} {:<10} {:>9}  {status}", e.id, e.name, e.version, format_size(e.size));
+                    }
+                }
+                IsoCommand::Download { id } => {
+                    let entry = vc_core::catalog::find(&id)
+                        .with_context(|| format!("unknown image “{id}” – see `virtualcraft-cli iso list`"))?;
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let mut print = progress_printer(entry.name);
+                    let path = vc_core::catalog::download(entry, &dir, &cancel, &mut print)?;
+                    eprintln!();
+                    println!("{}", path.display());
+                }
+            }
         }
 
         Command::Remove { vm, delete_files } => {

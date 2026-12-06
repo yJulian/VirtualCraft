@@ -16,4 +16,5 @@ directories.workspace = true
 tar.workspace = true
 flate2.workspace = true
 sha2.workspace = true
+ureq.workspace = true
 vc-disk.workspace = true

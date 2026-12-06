@@ -9,6 +9,7 @@
 pub mod assoc;
 pub mod backend;
 pub mod bundle;
+pub mod catalog;
 pub mod clone;
 pub mod config;
 pub mod disktools;
