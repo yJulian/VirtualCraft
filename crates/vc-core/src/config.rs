@@ -242,6 +242,19 @@ pub struct VmConfig {
     pub backend: BackendSettings,
     #[serde(default, rename = "disk")]
     pub disks: Vec<Disk>,
+    /// Host folders shared with the guest (virtio-fs).
+    #[serde(default, rename = "share", skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<SharedFolder>,
+}
+
+/// A host directory exposed to the guest as a virtio-fs file system.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SharedFolder {
+    /// Mount tag (`mount -t virtiofs <tag> /mnt/x`).
+    pub tag: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
 }
 
 impl VmConfig {
@@ -260,6 +273,7 @@ impl VmConfig {
             network: Network::default(),
             backend: BackendSettings::default(),
             disks: Vec::new(),
+            shares: Vec::new(),
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;
