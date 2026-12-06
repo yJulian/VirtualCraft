@@ -17,6 +17,8 @@ impl Palette {
     pub const TITLE: Color32 = Color32::from_rgb(0x17, 0x19, 0x1D);
     pub const BORDER: Color32 = Color32::from_rgb(0x34, 0x38, 0x40);
     pub const ACCENT: Color32 = Color32::from_rgb(0x4C, 0x8D, 0xF6);
+    /// Fill of the main-action buttons: the accent, toned down for the dark theme.
+    pub const PRIMARY: Color32 = Color32::from_rgb(0x3D, 0x6D, 0xB8);
     pub const TEXT: Color32 = Color32::from_rgb(0xDD, 0xE1, 0xE8);
     pub const CLOSE: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
     pub const DANGER: Color32 = Color32::from_rgb(0xC8, 0x45, 0x3C);
@@ -25,7 +27,7 @@ impl Palette {
 
 /// The accent-colored button for the main action of a view or dialog.
 pub fn primary_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(Palette::ACCENT)
+    egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(Palette::PRIMARY)
 }
 
 /// The accent button for the main action; a little lighter on hover.
@@ -35,7 +37,7 @@ pub fn glow_button(ui: &mut egui::Ui, text: &str, min_size: Vec2) -> egui::Respo
     let id = ui.next_auto_id();
     let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered() && r.enabled());
     let t = ui.ctx().animate_bool_with_time(id.with("hover"), hovered, 0.18);
-    let fill = Palette::ACCENT.lerp_to_gamma(Color32::WHITE, 0.12 * t);
+    let fill = Palette::PRIMARY.lerp_to_gamma(Color32::WHITE, 0.10 * t);
     ui.add(egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(fill).min_size(min_size))
 }
 
