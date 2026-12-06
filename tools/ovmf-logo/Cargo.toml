@@ -1,0 +1,12 @@
+[package]
+name = "ovmf-logo"
+description = "Replaces the boot logo inside the bundled OVMF_CODE.fd (see firmware/README.md)"
+version = "0.1.0"
+edition = "2021"
+
+# Not a member of the VirtualCraft workspace: only needed to regenerate firmware/OVMF_CODE.fd.
+[workspace]
+
+[dependencies]
+xz2 = { version = "0.1", features = ["static"] }
+anyhow = "1"
