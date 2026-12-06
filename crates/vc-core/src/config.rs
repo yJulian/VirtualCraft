@@ -407,6 +407,9 @@ pub struct Network {
     /// Host adapter for `Bridged` (Npcap device name, e.g. `\Device\NPF_{GUID}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_adapter: Option<String>,
+    /// MAC address translation for bridging (None: automatic, on for Wi-Fi adapters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_mac_translation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

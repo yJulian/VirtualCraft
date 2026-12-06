@@ -8,19 +8,22 @@
 //! (plus broadcast and multicast) to the NIC model through the same
 //! [`FrameSink`] the NAT backend uses.
 //!
-//! Wi-Fi: many drivers or access points drop frames whose source MAC is not
-//! the adapter's own, so bridging a wireless adapter often does not work.
+//! Wi-Fi: drivers and access points drop frames whose source MAC is not the
+//! adapter's own, so wireless adapters use MAC address translation
+//! (`bridge_wifi.rs`, automatic or forced by `network.bridge_mac_translation`).
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::bridge_wifi::MacTranslator;
 use crate::nat::FrameSink;
 
 pub const NPCAP_URL: &str = "https://npcap.com";
@@ -349,13 +352,64 @@ fn for_guest(frame: &[u8], mac: &[u8; 6]) -> bool {
     frame.len() >= 14 && frame[6..12] != mac[..] && (frame[0] & 1 == 1 || frame[0..6] == mac[..])
 }
 
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn SendARP(dest: u32, src: u32, mac: *mut u32, len: *mut u32) -> u32;
+}
+
+/// Resolves `target` with the host's own ARP (the Wi-Fi driver does not pass
+/// ARP replies to the capture) and answers the guest's request.
+fn resolve_for_guest(tr: Arc<Mutex<MacTranslator>>, sink: Arc<Mutex<FrameSink>>, target: Ipv4Addr, guest_ip: Ipv4Addr) {
+    let _ = std::thread::Builder::new().name("bridge-arp".into()).spawn(move || {
+        let mut mac = [0u32; 2];
+        let mut len = 6u32;
+        // SAFETY: `mac` has room for the 6-byte hardware address.
+        let r = unsafe { SendARP(u32::from_ne_bytes(target.octets()), 0, mac.as_mut_ptr(), &mut len) };
+        if r == 0 && len == 6 {
+            let b: [u8; 8] = unsafe { std::mem::transmute(mac) };
+            let reply = tr.lock().map(|t| t.arp_reply(target, [b[0], b[1], b[2], b[3], b[4], b[5]], guest_ip));
+            if let (Ok(frame), Ok(sink)) = (reply, sink.lock()) {
+                sink(frame);
+            }
+        }
+    });
+}
+
+/// `VC_BRIDGE_TRACE=1`: logs ARP frames and the decision of the translator.
+/// `VC_BRIDGE_TRACE=1`: logs ICMP and ARP frames with the translator's decision.
+fn trace(dir: &str, f: &[u8], pass: bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VC_BRIDGE_TRACE").is_some()) || f.len() < 34 {
+        return;
+    }
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    if f[12..14] == [8, 0] && f[23] == 1 {
+        eprintln!("bridge {dir} ICMP {} -> {} dstmac={} pass={pass}", Ipv4Addr::new(f[26], f[27], f[28], f[29]), Ipv4Addr::new(f[30], f[31], f[32], f[33]), hex(&f[0..6]));
+    } else if f[12..14] == [8, 6] {
+        eprintln!("bridge {dir} ARP dst={} src={} {} pass={pass}", hex(&f[0..6]), hex(&f[6..12]), hex(&f[14..f.len().min(42)]));
+    }
+}
+
 /// Starts the bridge. Ends when the `from_guest` channel closes.
-pub fn spawn(adapter: &str, mac: [u8; 6], from_guest: Receiver<Vec<u8>>, to_guest: FrameSink) -> Result<JoinHandle<()>> {
+pub fn spawn(adapter: &str, mac: [u8; 6], translate: Option<bool>, from_guest: Receiver<Vec<u8>>, to_guest: FrameSink) -> Result<JoinHandle<()>> {
+    let to_guest = Arc::new(Mutex::new(to_guest));
     let handle = Arc::new(Handle::open(adapter)?);
     let stop = Arc::new(AtomicBool::new(false));
+    // Wi-Fi: translate MAC addresses (automatic for wireless adapters).
+    let info = list_adapters().ok().and_then(|l| l.into_iter().find(|a| a.name == adapter));
+    let translator = match (translate, info) {
+        (Some(false), _) => None,
+        (forced, Some(a)) if forced == Some(true) || a.wireless => a.mac.map(|host| {
+            eprintln!("bridge: Wi-Fi MAC address translation active (host MAC {})", host.map(|b| format!("{b:02x}")).join(":"));
+            Arc::new(Mutex::new(MacTranslator::new(host, mac)))
+        }),
+        _ => None,
+    };
 
     let rx_handle = handle.clone();
     let rx_stop = stop.clone();
+    let rx_tr = translator.clone();
+    let rx_sink = to_guest.clone();
     std::thread::Builder::new().name("bridge-rx".into()).spawn(move || {
         while !rx_stop.load(Ordering::Relaxed) {
             let mut hdr: *mut PktHdr = std::ptr::null_mut();
@@ -366,8 +420,19 @@ pub fn spawn(adapter: &str, mac: [u8; 6], from_guest: Receiver<Vec<u8>>, to_gues
                 1 => {
                     // SAFETY: pcap guarantees `caplen` bytes at `data`.
                     let frame = unsafe { std::slice::from_raw_parts(data, (*hdr).caplen as usize) };
-                    if for_guest(frame, &mac) {
-                        to_guest(frame.to_vec());
+                    if let Some(tr) = &rx_tr {
+                        let mut f = frame.to_vec();
+                        let pass = tr.lock().map_or(false, |mut t| t.incoming(&mut f));
+                        trace("rx", frame, pass);
+                        if pass {
+                            if let Ok(sink) = rx_sink.lock() {
+                                sink(f);
+                            }
+                        }
+                    } else if for_guest(frame, &mac) {
+                        if let Ok(sink) = rx_sink.lock() {
+                            sink(frame.to_vec());
+                        }
                     }
                 }
                 0 => {}
@@ -381,7 +446,36 @@ pub fn spawn(adapter: &str, mac: [u8; 6], from_guest: Receiver<Vec<u8>>, to_gues
 
     Ok(std::thread::Builder::new().name("bridge-tx".into()).spawn(move || {
         let mut failed = 0u32;
-        while let Ok(frame) = from_guest.recv() {
+        let announce_every = Duration::from_secs(5);
+        let mut last_announce = Instant::now();
+        loop {
+            let mut frame = match from_guest.recv_timeout(announce_every) {
+                Ok(f) => f,
+                Err(RecvTimeoutError::Timeout) => Vec::new(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if let Some(tr) = &translator {
+                if last_announce.elapsed() >= announce_every {
+                    last_announce = Instant::now();
+                    let frames = tr.lock().map(|t| t.announcements()).unwrap_or_default();
+                    for a in frames {
+                        handle.send(&a);
+                    }
+                }
+                if frame.is_empty() {
+                    continue;
+                }
+                let (pass, wanted) = tr.lock().map_or((false, Vec::new()), |mut t| (t.outgoing(&mut frame), t.take_resolve()));
+                trace("tx", &frame, pass);
+                for (target, guest_ip) in wanted {
+                    resolve_for_guest(tr.clone(), to_guest.clone(), target, guest_ip);
+                }
+                if !pass {
+                    continue;
+                }
+            } else if frame.is_empty() {
+                continue;
+            }
             if !handle.send(&frame) {
                 // Wi-Fi drivers typically refuse foreign source MACs; do not flood the log.
                 if failed % 500 == 0 {
@@ -414,6 +508,26 @@ mod tests {
         f[0..6].copy_from_slice(&[0xFF; 6]);
         f[6..12].copy_from_slice(&mac);
         assert!(!for_guest(&f, &mac));
+    }
+
+    /// Manual: summary of the frames captured on the Wi-Fi adapter for 8 s.
+    #[test]
+    #[ignore]
+    fn capture_wifi() {
+        let a = list_adapters().unwrap().into_iter().find(|a| a.wireless && a.ipv4.is_some_and(|i| !i.is_link_local())).unwrap();
+        let h = Handle::open(&a.name).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < end {
+            let mut hdr: *mut PktHdr = std::ptr::null_mut();
+            let mut data: *const u8 = std::ptr::null();
+            if unsafe { (h.api.next_ex)(h.raw, &mut hdr, &mut data) } == 1 {
+                let f = unsafe { std::slice::from_raw_parts(data, (*hdr).caplen as usize) };
+                if f.len() >= 14 {
+                    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                    eprintln!("F dst={} src={} type={:02x}{:02x} len={}", hex(&f[0..6]), hex(&f[6..12]), f[12], f[13], f.len());
+                }
+            }
+        }
     }
 
     /// Lists the adapters when Npcap is installed (read-only, no capture).
