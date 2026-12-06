@@ -230,7 +230,7 @@ impl App {
 
     fn open_create(&mut self) {
         let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
-        self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names));
+        self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names, vc_core::catalog::iso_dir(self.lib.base_dir())));
     }
 
     fn pick_package(&mut self, ctx: &egui::Context) {
@@ -1048,6 +1048,14 @@ impl App {
                     self.spawn(ctx, format!("Create “{name}”"), move |_| {
                         let root = create::execute(&req, &backends)?;
                         Ok(JobDone::Register { root, message: format!("VM “{name}” created") })
+                    });
+                }
+                Some(create::Outcome::Download(d)) => {
+                    let name = d.entry.name;
+                    self.spawn(ctx, format!("Download {name}"), move |p| {
+                        let cancel = std::sync::atomic::AtomicBool::new(false);
+                        let path = vc_core::catalog::download_resolved(&d.resolved, &d.dir, &cancel, &mut |done, total| p.set(done, total))?;
+                        Ok(JobDone::Message(format!("{name} downloaded: {}", path.display())))
                     });
                 }
                 Some(create::Outcome::Cancel) => self.create = None,

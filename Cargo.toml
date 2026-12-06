@@ -41,6 +41,7 @@ directories = "5"
 tar = "0.4"
 flate2 = "1"
 sha2 = "0.10"
+ureq = "2"
 sha1 = "0.10"
 getrandom = "0.2"
 clap = { version = "4", features = ["derive"] }
