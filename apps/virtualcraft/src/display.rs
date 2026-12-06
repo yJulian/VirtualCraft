@@ -1,9 +1,12 @@
 //! Live display preview with keyboard/mouse input forwarding.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use anyhow::Context as _;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Event, Modifiers, PointerButton, Rect, RichText, Sense, Vec2};
@@ -119,15 +122,48 @@ struct Picture {
 /// How long the window size must stay unchanged before the guest is asked to follow.
 const RESIZE_DELAY: Duration = Duration::from_millis(300);
 
+/// How the picture is scaled in the window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zoom {
+    Fit,
+    /// One guest pixel per screen pixel.
+    X1,
+    X2,
+}
+
+/// View settings per VM (by bundle path), kept while the app runs.
+static PREFS: LazyLock<Mutex<HashMap<PathBuf, (Zoom, bool)>>> = LazyLock::new(Default::default);
+
+/// What a toolbar job reports back.
+enum Done {
+    Notice(String, bool),
+    Clipboard(egui::ColorImage),
+    /// The ISO now in the drive.
+    Iso(Option<PathBuf>),
+}
+
+/// Pictures\VirtualCraft (home directory as the fallback).
+fn screenshot_dir() -> PathBuf {
+    let dirs = directories::UserDirs::new();
+    let base = dirs.as_ref().and_then(|d| d.picture_dir().map(PathBuf::from)).or_else(|| dirs.as_ref().map(|d| d.home_dir().to_path_buf()));
+    base.unwrap_or_else(|| PathBuf::from(".")).join("VirtualCraft")
+}
+
 pub struct DisplayView {
     pub root: PathBuf,
+    vm: VmBundle,
+    /// Toolbar jobs report here.
+    jobs: (Sender<Done>, Receiver<Done>),
+    notices: VecDeque<(String, bool)>,
+    /// The ISO in the CD/DVD drive.
+    iso: Option<PathBuf>,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     input: Sender<Msg>,
     texture: Option<egui::TextureHandle>,
     capture: bool,
     mods: Modifiers,
-    scale_to_fit: bool,
+    zoom: Zoom,
     /// Ask the guest to adopt the size of the display area.
     auto_resize: bool,
     /// Display area size (pixels) and since when it is unchanged; the size last requested.
@@ -156,16 +192,21 @@ impl DisplayView {
             gpu_capable: None,
         };
         std::thread::spawn(move || worker.run());
+        let (zoom, auto_resize) = PREFS.lock().unwrap().get(&vm.root).copied().unwrap_or((Zoom::Fit, true));
         DisplayView {
             root: vm.root.clone(),
+            vm: vm.clone(),
+            jobs: mpsc::channel(),
+            notices: VecDeque::new(),
+            iso: vm.config.boot.iso.clone(),
             shared,
             stop,
             input: tx,
             texture: None,
             capture: false,
             mods: Modifiers::default(),
-            scale_to_fit: true,
-            auto_resize: true,
+            zoom,
+            auto_resize,
             area: None,
             requested: None,
             gpu: GpuView::new(),
@@ -270,6 +311,7 @@ impl DisplayView {
             }
         }
 
+        self.poll_jobs(ui.ctx());
         // Full screen shows nothing but the picture (fitted to the screen).
         if !self.fullscreen {
             self.toolbar(ui, size);
@@ -302,8 +344,13 @@ impl DisplayView {
             let ctx = ui.ctx().clone();
             self.follow_area(&ctx, avail, size);
         }
-        let fit = self.scale_to_fit || self.fullscreen;
-        let scale = if fit { (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1) } else { 1.0 };
+        let ppp = ui.ctx().pixels_per_point();
+        let scale = match self.zoom {
+            _ if self.fullscreen => (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1),
+            Zoom::Fit => (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.1),
+            Zoom::X1 => 1.0 / ppp,
+            Zoom::X2 => 2.0 / ppp,
+        };
         let size = tex_size * scale;
         let picture = Picture { gpu_frame, cursor, tex_id: self.texture.as_ref().map(|t| t.id()), scale };
         let (rect, response) = if self.fullscreen {
@@ -343,28 +390,159 @@ impl DisplayView {
         std::mem::take(&mut self.fullscreen_request)
     }
 
+    /// A message for the app's toast area (cleared by reading it).
+    pub fn take_notice(&mut self) -> Option<(String, bool)> {
+        self.notices.pop_front()
+    }
+
+    /// Presses the keys in order and releases them in reverse (a chord).
+    fn send_chord(&self, keys: &[&str]) {
+        let down = keys.iter().map(|q| Self::key(q, true));
+        let up = keys.iter().rev().map(|q| Self::key(q, false));
+        self.send(down.chain(up).collect());
+    }
+
+    /// Results of the jobs the toolbar started (screenshot, ISO change).
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.jobs.1.try_recv() {
+            match done {
+                Done::Notice(text, error) => self.notices.push_back((text, error)),
+                Done::Clipboard(img) => ctx.copy_image(img),
+                Done::Iso(iso) => self.iso = iso,
+            }
+        }
+    }
+
+    fn screenshot(&self, ctx: &egui::Context) {
+        let vm = self.vm.clone();
+        let (tx, ctx) = (self.jobs.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let done = (|| -> anyhow::Result<(PathBuf, Option<egui::ColorImage>)> {
+                let dir = screenshot_dir();
+                std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+                let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+                let name: String = vm.config.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+                let path = dir.join(format!("{name}_{stamp}.png"));
+                runtime::screenshot(&vm, &path)?;
+                // The clipboard wants pixels: a second dump, decoded here.
+                let ppm = vm.runtime_dir().join(format!("shot-{}.ppm", std::process::id()));
+                let image = runtime::screenshot(&vm, &ppm)
+                    .and_then(|_| Ok(runtime::parse_ppm(&std::fs::read(&ppm)?)?))
+                    .ok()
+                    .map(|f| egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba));
+                let _ = std::fs::remove_file(&ppm);
+                Ok((path, image))
+            })();
+            match done {
+                Ok((path, image)) => {
+                    let copied = image.is_some();
+                    if let Some(img) = image {
+                        let _ = tx.send(Done::Clipboard(img));
+                    }
+                    let note = if copied { ", copied to the clipboard" } else { "" };
+                    let _ = tx.send(Done::Notice(format!("Screenshot saved to {}{note}", path.display()), false));
+                }
+                Err(e) => {
+                    let _ = tx.send(Done::Notice(format!("Screenshot failed: {e:#}"), true));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Inserts `iso` into the VM's drive (`None` ejects) in the background.
+    fn change_iso(&self, ctx: &egui::Context, iso: Option<PathBuf>) {
+        let vm = self.vm.clone();
+        let (tx, ctx) = (self.jobs.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            match runtime::change_media(&vm, iso.as_deref()) {
+                Ok(text) => {
+                    let _ = tx.send(Done::Iso(iso));
+                    let _ = tx.send(Done::Notice(text, false));
+                }
+                Err(e) => {
+                    let _ = tx.send(Done::Notice(format!("CD/DVD: {e:#}"), true));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, size: Option<(u32, u32)>) {
+        let ctx = ui.ctx().clone();
+        let before = (self.zoom, self.auto_resize);
         ui.horizontal(|ui| {
+            if ui.button("Ctrl+Alt+Del").on_hover_text("Send Ctrl+Alt+Del to the VM").clicked() {
+                self.send_ctrl_alt_del();
+            }
+            ui.menu_button("Keys", |ui| {
+                let chord =|ui: &mut egui::Ui, label: &str, keys: &[&str]| {
+                    if ui.button(label).clicked() {
+                        self.send_chord(keys);
+                        ui.close_menu();
+                    }
+                };
+                for (n, f) in ["f1", "f2", "f3", "f4", "f5", "f6", "f7"].into_iter().enumerate() {
+                    chord(ui, &format!("Ctrl+Alt+F{}", n + 1), &["ctrl", "alt", f]);
+                }
+                ui.separator();
+                chord(ui, "Alt+Tab", &["alt", "tab"]);
+                chord(ui, "Win", &["meta_l"]);
+                chord(ui, "Alt+F4", &["alt", "f4"]);
+                chord(ui, "PrintScreen", &["print"]);
+            })
+            .response
+            .on_hover_text("Key combinations the host would otherwise keep for itself");
+            if ui.button("Screenshot").on_hover_text("Save a PNG to Pictures\\VirtualCraft and copy it to the clipboard").clicked() {
+                self.screenshot(&ctx);
+            }
+            ui.menu_button("View", |ui| {
+                for (zoom, label) in [(Zoom::Fit, "Fit to window"), (Zoom::X1, "100 %"), (Zoom::X2, "200 %")] {
+                    if ui.radio_value(&mut self.zoom, zoom, label).clicked() {
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                ui.checkbox(&mut self.auto_resize, "Resize guest with window").on_hover_text(
+                    "Asks the guest to use the window size as its resolution (Linux with open-vm-tools on the VMware SVGA adapter)",
+                );
+            });
+            ui.menu_button("CD/DVD", |ui| {
+                match &self.iso {
+                    Some(p) => ui.label(RichText::new(p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())).strong()),
+                    None => ui.label(RichText::new("No disc").weak()),
+                };
+                if ui.button("Choose ISO …").clicked() {
+                    ui.close_menu();
+                    let mut dialog = rfd::FileDialog::new().add_filter("Disc image", &["iso", "img"]);
+                    if let Some(dir) = self.iso.as_deref().and_then(|p| p.parent()) {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(p) = dialog.pick_file() {
+                        self.change_iso(&ctx, Some(p));
+                    }
+                }
+                if ui.add_enabled(self.iso.is_some(), egui::Button::new("Eject")).clicked() {
+                    ui.close_menu();
+                    self.change_iso(&ctx, None);
+                }
+            });
             if ui.button("Full screen").on_hover_text(&format!("Show only the VM, on the whole screen ({FULLSCREEN_HOTKEY} to leave)")).clicked() {
                 self.fullscreen_request = true;
             }
-            if ui.button("Send Ctrl+Alt+Del").clicked() {
-                self.send_ctrl_alt_del();
-            }
-            ui.checkbox(&mut self.scale_to_fit, "Fit to window");
-            ui.checkbox(&mut self.auto_resize, "Resize guest with window").on_hover_text(
-                "Asks the guest to use the window size as its resolution (Linux with open-vm-tools on the VMware SVGA adapter)",
-            );
             if let Some((w, h)) = size {
                 ui.label(RichText::new(format!("{w}×{h}")).weak());
             }
             ui.separator();
             if self.capture {
-                ui.label(RichText::new("⌨ Input is sent to the VM – press Ctrl+Alt to release").color(Color32::from_rgb(230, 160, 40)));
+                ui.label(RichText::new("Input goes to the VM – press Ctrl+Alt to release").color(Color32::from_rgb(230, 160, 40)));
             } else {
                 ui.label(RichText::new("Click the display to send keyboard and mouse to the VM").weak());
             }
         });
+        if (self.zoom, self.auto_resize) != before {
+            PREFS.lock().unwrap().insert(self.root.clone(), (self.zoom, self.auto_resize));
+        }
     }
 
     /// One pointer, as with mouse integration in VirtualBox/VMware: while

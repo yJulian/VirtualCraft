@@ -327,6 +327,41 @@ pub fn screenshot(vm: &VmBundle, path: &Path) -> Result<()> {
     q.execute("screendump", Some(args)).map(drop)
 }
 
+/// Inserts an ISO into the VM's first CD/DVD drive (`None` ejects) and keeps
+/// it as `boot.iso`, so the choice survives a restart. Returns a short
+/// description of what happened. Without a running VM only the config changes;
+/// a running VM without a CD/DVD drive gets the ISO at its next start.
+pub fn change_media(vm: &VmBundle, iso: Option<&Path>) -> Result<String> {
+    let mut vm = VmBundle::open(&vm.root)?;
+    let live = match load(&vm) {
+        Some(info) if info.backend != BackendKind::Native => {
+            bail!("Changing the CD/DVD of a running VM needs the native backend – shut “{}” down first", vm.config.name)
+        }
+        Some(_) => true,
+        None => false,
+    };
+    let abs = iso.map(std::path::absolute).transpose()?;
+    let mut note = None;
+    if live {
+        let mut q = control(&vm)?;
+        q.set_timeout(Duration::from_secs(5))?;
+        let args = json!({ "drive": 0, "path": abs.as_ref().map(|p| p.to_string_lossy().into_owned()) });
+        if let Err(e) = q.execute("vc-media", Some(args)) {
+            if !format!("{e:#}").contains("no such CD/DVD drive") {
+                return Err(e);
+            }
+            note = Some("The VM has no CD/DVD drive yet; the image is used at the next start");
+        }
+    }
+    vm.config.boot.iso = abs;
+    vm.save()?;
+    Ok(match (iso, note) {
+        (_, Some(n)) => n.to_string(),
+        (Some(p), _) => format!("Inserted {}", p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())),
+        (None, _) => "Ejected the CD/DVD".to_string(),
+    })
+}
+
 /// Connects to the guest's serial console.
 pub fn open_console(vm: &VmBundle) -> Result<TcpStream> {
     let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;

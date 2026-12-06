@@ -12,7 +12,7 @@
 //!   the 8259 PIC, a PIIX3 IDE controller and a legacy VGA.
 
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -263,6 +263,8 @@ pub struct Vm {
     usb: Option<Arc<Mutex<Uhci>>>,
     shutdown_ctrl_alt_del: bool,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Media slots of the CD/DVD drives (see `change_media`).
+    cd_media: Vec<crate::ata::MediaSlot>,
 }
 
 struct NetHandle {
@@ -450,6 +452,7 @@ impl Vm {
         let mut boot_order = String::new();
         let mut writable_disks = Vec::new();
         let mut sata = Vec::new();
+        let mut cd_media = Vec::new();
         // IDE: primary master/slave, secondary master/slave
         let mut ide_drives: [Option<AtaDrive>; 4] = Default::default();
         let mut virtio_slot = SLOT_FIRST_DISK;
@@ -471,8 +474,11 @@ impl Vm {
                     .find(|&p| ide_drives[p].is_none())
                     .context("at most 4 IDE drives are supported")?;
                 let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
-                ide_drives[pos] =
-                    Some(AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1])));
+                let drive = AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]));
+                if d.cdrom {
+                    cd_media.push(drive.media_slot());
+                }
+                ide_drives[pos] = Some(drive);
                 boot_order.push_str(&format!("/pci@i0cf8/ide@1,1/drive@{:x}/disk@{:x}\n", pos / 2, pos % 2));
             } else if d.bus == DiskBus::Sata || d.cdrom {
                 let port = sata.len();
@@ -480,7 +486,11 @@ impl Vm {
                     anyhow::bail!("at most {} SATA drives are supported", ahci::MAX_PORTS);
                 }
                 let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
-                sata.push(AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1])));
+                let drive = AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]));
+                if d.cdrom {
+                    cd_media.push(drive.media_slot());
+                }
+                sata.push(drive);
                 boot_order.push_str(&format!("/pci@i0cf8/pci8086,2922@{SLOT_AHCI:x}/drive@{port:x}/disk@0\n"));
             } else if d.bus == DiskBus::Nvme {
                 if nvme_count >= MAX_NVME {
@@ -695,7 +705,19 @@ impl Vm {
             usb,
             shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,
             threads: Mutex::new(Vec::new()),
+            cd_media,
         }))
+    }
+
+    /// Inserts an ISO into CD/DVD drive `drive` (in disk order), or ejects
+    /// with `None`. The guest sees the change on its next command.
+    pub fn change_media(&self, drive: usize, path: Option<&Path>) -> Result<()> {
+        let slot = self.cd_media.get(drive).context("the VM has no such CD/DVD drive")?;
+        let image = path
+            .map(|p| vc_disk::open(p, vc_disk::NativeFormat::Raw, true).with_context(|| format!("open {}", p.display())))
+            .transpose()?;
+        *slot.lock().unwrap() = Some(image);
+        Ok(())
     }
 
     /// Starts all vCPU threads.
