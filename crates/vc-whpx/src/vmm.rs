@@ -502,6 +502,14 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let (Some(w), Some(h)) = (size("width"), size("height")) else { bail!("width/height missing or out of range") };
             Ok(json!({ "supported": vm.request_resolution(w as u32, h as u32) }))
         }
+        "vc-clipboard-get" => {
+            let (serial, text, supported) = need_vm()?.clipboard_get();
+            Ok(json!({ "serial": serial, "text": text, "supported": supported }))
+        }
+        "vc-clipboard-set" => {
+            let text = args.get("text").and_then(Value::as_str).context("text missing")?;
+            Ok(json!({ "supported": need_vm()?.clipboard_set(text) }))
+        }
         "input-send-event" => {
             let vm = need_vm()?;
             let events = args.get("events").and_then(Value::as_array).cloned().unwrap_or_default();

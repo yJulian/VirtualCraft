@@ -950,6 +950,18 @@ impl Vm {
         rpc.request_resolution(width, height);
         rpc.resolution_supported()
     }
+
+    /// The guest clipboard text with a counter of guest-side changes.
+    pub fn clipboard_get(&self) -> (u64, String, bool) {
+        let rpc = self.shared.guest_rpc.lock().unwrap();
+        let (serial, text) = rpc.clipboard_get();
+        (serial, text.to_string(), rpc.clipboard_supported())
+    }
+
+    /// Puts text on the guest clipboard; false if no guest agent takes it.
+    pub fn clipboard_set(&self, text: &str) -> bool {
+        self.shared.guest_rpc.lock().unwrap().clipboard_set(text)
+    }
 }
 
 // The NAT thread only holds weak references to the NIC: the NIC owns the

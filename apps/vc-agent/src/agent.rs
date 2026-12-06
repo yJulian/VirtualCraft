@@ -3,6 +3,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::time::Duration;
 
+#[path = "clipboard.rs"]
+mod clipboard;
+
 // ---------------------------------------------------------------------------
 // Backdoor and message channels (open-vm-tools lib/message)
 // ---------------------------------------------------------------------------
@@ -344,11 +347,20 @@ fn handle(command: &str) -> String {
                     "tools.capability.resolution_set 1",
                     "tools.capability.display_topology_set 1",
                     "tools.capability.resolution_server toolbox 1",
+                    "vc.clipboard.capability toolbox 1",
                 ] {
                     rpci.request(cap);
                 }
             }
             "OK ".into()
+        }
+        "vc.clipboard.push" => {
+            let text = command.split_once(' ').map_or("", |(_, t)| t);
+            if clipboard::set_text(text) {
+                "OK ".into()
+            } else {
+                "ERROR Clipboard busy".into()
+            }
         }
         "Resolution_Set" | "DisplayTopology_Set" => match parse_size(command) {
             Some((w, h)) => match set_resolution(w, h) {
@@ -372,6 +384,7 @@ pub fn run() {
         log("not running on a VirtualCraft/VMware-compatible platform");
         return;
     }
+    clipboard::start();
     loop {
         let Some(tclo) = Channel::open(TCLO) else {
             std::thread::sleep(Duration::from_secs(5));

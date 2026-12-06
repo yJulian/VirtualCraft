@@ -394,6 +394,42 @@ pub fn open_display(vm: &VmBundle) -> Result<Box<dyn DisplaySession>> {
     })
 }
 
+/// A VM's shared text clipboard (native backend: `vc-clipboard-get/-set` over QMP).
+pub struct ClipboardLink {
+    qmp: Qmp,
+}
+
+/// The guest's clipboard text, a counter that grows when the guest changed
+/// it, and whether a guest agent is there to take host text.
+pub struct GuestClipboard {
+    pub serial: u64,
+    pub text: String,
+    pub supported: bool,
+}
+
+impl ClipboardLink {
+    pub fn open(vm: &VmBundle) -> Result<Self> {
+        let mut qmp = control(vm)?;
+        qmp.set_timeout(Duration::from_secs(5))?;
+        Ok(ClipboardLink { qmp })
+    }
+
+    pub fn get(&mut self) -> Result<GuestClipboard> {
+        let r = self.qmp.execute("vc-clipboard-get", None)?;
+        Ok(GuestClipboard {
+            serial: r["serial"].as_u64().unwrap_or(0),
+            text: r["text"].as_str().unwrap_or_default().to_string(),
+            supported: r["supported"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// Puts text on the guest clipboard; false if the guest cannot take it yet.
+    pub fn set(&mut self, text: &str) -> Result<bool> {
+        let r = self.qmp.execute("vc-clipboard-set", Some(json!({ "text": text })))?;
+        Ok(r["supported"].as_bool().unwrap_or(false))
+    }
+}
+
 /// Polls the picture with `screendump`.
 struct QmpDisplay {
     qmp: Qmp,

@@ -192,6 +192,7 @@ impl DisplayView {
             gpu_capable: None,
         };
         std::thread::spawn(move || worker.run());
+        crate::clipboard::spawn(vm, stop.clone());
         let (zoom, auto_resize) = PREFS.lock().unwrap().get(&vm.root).copied().unwrap_or((Zoom::Fit, true));
         DisplayView {
             root: vm.root.clone(),
