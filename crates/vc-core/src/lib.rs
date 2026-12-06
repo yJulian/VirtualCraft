@@ -10,6 +10,7 @@ pub mod assoc;
 pub mod backend;
 pub mod bundle;
 pub mod config;
+pub mod disktools;
 pub mod framebuffer;
 pub mod library;
 pub mod package;

@@ -248,6 +248,7 @@ pub struct VhdxDisk {
     physical_sector_size: u32,
     chunk_ratio: u64,
     bat_offset: u64,
+    bat_len: u64,
     bat: Vec<u64>,
     metadata_offset: u64,
     metadata_len: u64,
@@ -268,6 +269,7 @@ pub struct VhdxInfo {
     pub virtual_size: u64,
     pub block_size: u64,
     pub logical_sector_size: u32,
+    pub physical_sector_size: u32,
     pub allocated_blocks: usize,
     pub parent: Option<PathBuf>,
 }
@@ -421,6 +423,7 @@ impl VhdxDisk {
             physical_sector_size,
             chunk_ratio,
             bat_offset,
+            bat_len,
             bat,
             metadata_offset,
             metadata_len,
@@ -440,6 +443,7 @@ impl VhdxDisk {
             virtual_size: self.virtual_size,
             block_size: self.block_size,
             logical_sector_size: self.logical_sector_size,
+            physical_sector_size: self.physical_sector_size,
             allocated_blocks: (0..self.data_blocks())
                 .filter(|&b| self.payload_state(b).0 == PAYLOAD_FULLY_PRESENT)
                 .count(),
@@ -690,6 +694,21 @@ impl DiskImage for VhdxDisk {
     fn is_read_only(&self) -> bool {
         self.read_only
     }
+
+    /// False only when the range certainly reads as zeros (not allocated in
+    /// this layer or any parent), so copy tools can skip it without reading.
+    fn may_have_data(&self, offset: u64, len: u64) -> bool {
+        let first = offset / self.block_size;
+        let last = (offset + len).div_ceil(self.block_size).min(self.data_blocks());
+        (first..last).any(|b| match self.payload_state(b).0 {
+            PAYLOAD_FULLY_PRESENT | PAYLOAD_PARTIALLY_PRESENT => true,
+            PAYLOAD_ZERO => false,
+            _ => self.parent.as_ref().is_some_and(|p| {
+                let (start, blen) = self.block_range(b);
+                p.may_have_data(start, blen)
+            }),
+        })
+    }
 }
 
 /// Size parameters of a new VHDX file.
@@ -804,6 +823,99 @@ pub fn create_dynamic(path: &Path, size: u64, block_size: u32) -> Result<()> {
             parent: None,
         },
     )
+}
+
+/// Creates an empty dynamic VHDX with the geometry of an existing disk.
+pub fn create_dynamic_like(path: &Path, size: u64, block_size: u32, logical_sector: u32, physical_sector: u32) -> Result<()> {
+    if size == 0 {
+        bail!("disk size must be greater than 0");
+    }
+    create_file(
+        path,
+        &Layout {
+            size: align_up(size, MB),
+            block_size: block_size as u64,
+            logical_sector,
+            physical_sector,
+            parent: None,
+        },
+    )
+}
+
+/// Grows the virtual size of a dynamic VHDX to `new_size` (rounded up to
+/// 1 MiB) and returns the resulting size. Shrinking and differencing or
+/// fixed disks are refused. The BAT grows in place when its region has room,
+/// otherwise it is moved to the end of the file (region tables updated in
+/// both copies); only then is the size metadata switched, so an interrupted
+/// resize leaves a valid disk of the old size.
+pub fn grow(path: &Path, new_size: u64) -> Result<u64> {
+    let mut d = VhdxDisk::open(path, false)?;
+    if d.has_parent {
+        bail!("{} is a differencing disk and cannot be resized", path.display());
+    }
+    let params = item(&d.items, FILE_PARAMETERS_GUID).context("VHDX: FileParameters missing")?;
+    if le32(params, 4) & 1 != 0 {
+        bail!("{} is a fixed disk and cannot be resized", path.display());
+    }
+    let new_size = align_up(new_size, MB);
+    if new_size < d.virtual_size {
+        bail!("shrinking a disk is not supported ({} -> {} bytes)", d.virtual_size, new_size);
+    }
+    if new_size == d.virtual_size {
+        return Ok(new_size);
+    }
+    d.refresh_headers(true)?;
+
+    let old_entries = d.bat.len();
+    let new_entries = bat_entries(new_size.div_ceil(d.block_size), d.chunk_ratio, false) as usize;
+    let mut raw_bat: Vec<u8> = d.bat.iter().flat_map(|e| e.to_le_bytes()).collect();
+    raw_bat.resize(new_entries * 8, 0);
+    if raw_bat.len() as u64 <= d.bat_len {
+        write_all_at(&mut d.file, d.bat_offset + old_entries as u64 * 8, &raw_bat[old_entries * 8..])?;
+    } else {
+        // Move the BAT behind the current end of the file.
+        let new_len = align_up(raw_bat.len() as u64, MB);
+        let new_off = d.file_end;
+        d.file.set_len(new_off + new_len)?;
+        d.file_end = new_off + new_len;
+        write_all_at(&mut d.file, new_off, &raw_bat)?;
+        d.file.sync_data()?;
+        let mut region = vec![0u8; REGION_SIZE];
+        let mut found = false;
+        for &off in &REGION_OFFSETS {
+            read_exact_at(&mut d.file, off, &mut region)?;
+            if &region[0..4] == b"regi" && checksum_ok(&region) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            bail!("VHDX region table corrupted");
+        }
+        for i in 0..le32(&region, 8) as usize {
+            let e = &mut region[16 + i * 32..16 + (i + 1) * 32];
+            if e[0..16] == guid(BAT_GUID) {
+                e[16..24].copy_from_slice(&new_off.to_le_bytes());
+                e[24..28].copy_from_slice(&(new_len as u32).to_le_bytes());
+            }
+        }
+        set_checksum(&mut region);
+        for &off in &REGION_OFFSETS {
+            write_all_at(&mut d.file, off, &region)?;
+        }
+    }
+    d.file.sync_data()?;
+
+    let mut items = d.items.clone();
+    let size_item = items
+        .iter_mut()
+        .find(|(g, _, _)| *g == guid(VIRTUAL_DISK_SIZE_GUID))
+        .context("VHDX: size missing")?;
+    size_item.1 = new_size.to_le_bytes().to_vec();
+    let md = build_metadata(&items, d.metadata_len as usize)?;
+    write_all_at(&mut d.file, d.metadata_offset, &md)?;
+    d.file.sync_all()?;
+    Ok(new_size)
 }
 
 /// Creates an empty differencing VHDX on top of `parent` (which must not

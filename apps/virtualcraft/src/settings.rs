@@ -1,8 +1,10 @@
 //! Settings editor for a stopped VM.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
+use vc_core::disktools::{self, DiskOp};
 use vc_core::{
     Accelerator, BackendKind, BootOrder, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
     NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
@@ -11,6 +13,8 @@ use vc_core::{
 pub enum SettingsAction {
     Save(VmConfig),
     AddDisk { size_gib: u64, format: DiskFormat },
+    /// Resize, compact or convert the saved disk `index` (runs as a job).
+    DiskTool { index: usize, op: DiskOp },
 }
 
 pub struct SettingsEditor {
@@ -18,6 +22,29 @@ pub struct SettingsEditor {
     original: VmConfig,
     new_disk_gib: u64,
     new_disk_format: DiskFormat,
+    bundle: VmBundle,
+    /// Per saved disk: why the disk tools are unavailable (checked now and then).
+    tool_blockers: Vec<Option<String>>,
+    blockers_checked: Instant,
+    /// Inline resize dialog: disk index, its current size, the wanted size in GiB.
+    resize: Option<(usize, u64, u64)>,
+}
+
+const GIB: u64 = 1 << 30;
+
+/// Menu entry that is disabled (with the reason as hover text) when `reason` is set.
+fn tool_item(ui: &mut egui::Ui, label: &str, reason: Option<&str>) -> bool {
+    let r = ui.add_enabled(reason.is_none(), egui::Button::new(label));
+    match reason {
+        Some(text) => r.on_disabled_hover_text(text),
+        None => r,
+    }
+    .clicked()
+}
+
+fn show_in_folder(path: &std::path::Path) {
+    let native: PathBuf = path.components().collect();
+    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", native.display())).spawn();
 }
 
 fn opt_path_edit(ui: &mut egui::Ui, value: &mut Option<PathBuf>, enabled: bool) {
@@ -57,12 +84,25 @@ macro_rules! combo {
 
 impl SettingsEditor {
     pub fn new(vm: &VmBundle) -> Self {
-        SettingsEditor {
+        let mut e = SettingsEditor {
             cfg: vm.config.clone(),
             original: vm.config.clone(),
             new_disk_gib: 16,
             new_disk_format: DiskFormat::Vhdx,
-        }
+            bundle: vm.clone(),
+            tool_blockers: Vec::new(),
+            blockers_checked: Instant::now(),
+            resize: None,
+        };
+        e.check_tools();
+        e
+    }
+
+    fn check_tools(&mut self) {
+        self.tool_blockers = (0..self.bundle.config.disks.len())
+            .map(|i| disktools::blocker(&self.bundle, i).unwrap_or_else(|e| Some(format!("{e:#}"))))
+            .collect();
+        self.blockers_checked = Instant::now();
     }
 
     /// Picks up external changes (e.g. from the CLI) when nothing was edited.
@@ -70,6 +110,10 @@ impl SettingsEditor {
         if self.cfg == self.original && vm.config != self.original {
             self.cfg = vm.config.clone();
             self.original = vm.config.clone();
+        }
+        if vm.config != self.bundle.config || self.blockers_checked.elapsed() > Duration::from_secs(3) {
+            self.bundle = vm.clone();
+            self.check_tools();
         }
     }
 
@@ -183,6 +227,7 @@ impl SettingsEditor {
                 ui.add_space(8.0);
                 ui.heading("Disks");
                 let mut remove = None;
+                let mut tool: Option<(usize, DiskOp)> = None;
                 egui::Grid::new("set-disks").num_columns(4).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
                     for (i, d) in c.disks.iter_mut().enumerate() {
                         ui.label(d.file.display().to_string());
@@ -194,12 +239,61 @@ impl SettingsEditor {
                             if ui.button("Detach").on_hover_text("The file is kept").clicked() {
                                 remove = Some(i);
                             }
+                            let reason = if dirty {
+                                Some("Save or discard your changes first".to_string())
+                            } else {
+                                self.tool_blockers.get(i).cloned().flatten()
+                            };
+                            ui.menu_button("Tools", |ui| {
+                                let is_vhdx = d.format == DiskFormat::Vhdx;
+                                if tool_item(ui, "Resize …", reason.as_deref()) {
+                                    let cur = disktools::virtual_size(&self.bundle, i).unwrap_or(0);
+                                    self.resize = Some((i, cur, cur / GIB + 1));
+                                    ui.close_menu();
+                                }
+                                let compact_reason = reason.as_deref().or((!is_vhdx).then_some("Only VHDX images can be compacted"));
+                                if tool_item(ui, "Compact", compact_reason) {
+                                    tool = Some((i, DiskOp::Compact));
+                                    ui.close_menu();
+                                }
+                                let to = if is_vhdx { DiskFormat::Raw } else { DiskFormat::Vhdx };
+                                if tool_item(ui, &format!("Convert to {}", to.id().to_uppercase()), reason.as_deref()) {
+                                    tool = Some((i, DiskOp::Convert { to }));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Show in folder").clicked() {
+                                    show_in_folder(&self.bundle.resolve(&d.file));
+                                    ui.close_menu();
+                                }
+                            });
                         });
                         ui.end_row();
                     }
                 });
                 if let Some(i) = remove {
                     c.disks.remove(i);
+                }
+                if let Some((index, current, gib)) = &mut self.resize {
+                    let min = *current / GIB + 1;
+                    *gib = (*gib).max(min);
+                    let mut close = false;
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Resize disk {index} (now {}) to", vc_core::units::format_size(*current)));
+                        ui.add(egui::DragValue::new(gib).range(min..=1_048_576).suffix(" GiB"));
+                        if ui.button("Resize").on_hover_text("Growing only; the guest must extend its partitions").clicked() {
+                            tool = Some((*index, DiskOp::Resize { new_bytes: *gib * GIB }));
+                            close = true;
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
+                    if close {
+                        self.resize = None;
+                    }
+                }
+                if let Some((index, op)) = tool {
+                    action = Some(SettingsAction::DiskTool { index, op });
+                    self.resize = None;
                 }
                 ui.horizontal(|ui| {
                     ui.label("New disk:");
