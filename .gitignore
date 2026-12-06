@@ -1,2 +1,3 @@
 /target
 *.vcraft.partial
+/tools/ovmf-logo/target
