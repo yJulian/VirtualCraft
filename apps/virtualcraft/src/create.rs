@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 use vc_backends::Backends;
 use vc_core::catalog::{self, Entry, Kind, Resolved};
+use vc_core::unattend::{self, HostDefaults, UbuntuSetup, WindowsSetup};
 use vc_core::units::format_size;
 use vc_core::{
     BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, NetworkMode, OsType, VideoAdapter, VmBundle, VmConfig,
@@ -62,6 +63,23 @@ pub struct CreateRequest {
     pub network: NetworkMode,
     pub bridge_adapter: Option<String>,
     pub location: String,
+    /// Unattended installation ("Easy install"); needs an ISO.
+    pub unattend: Option<UnattendRequest>,
+}
+
+/// What the generated setup disc should install.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UnattendTarget {
+    Windows { windows11: bool },
+    Ubuntu { desktop: bool },
+}
+
+#[derive(Clone)]
+pub struct UnattendRequest {
+    pub target: UnattendTarget,
+    pub user: String,
+    pub password: String,
+    pub computer_name: String,
 }
 
 /// The starting points offered as tiles on the first page.
@@ -233,6 +251,19 @@ pub struct CreateDialog {
     resolving: Option<(&'static Entry, Receiver<Result<Resolved, String>>)>,
     /// Images whose download was started from this dialog (id, final path).
     downloading: Vec<(&'static str, PathBuf)>,
+    easy: Easy,
+}
+
+/// State of the "Easy install" card.
+struct Easy {
+    /// `None`: the default (on for Windows).
+    choice: Option<bool>,
+    user: String,
+    password: String,
+    repeat: String,
+    computer: String,
+    computer_edited: bool,
+    host: HostDefaults,
 }
 
 const WIDTH: f32 = 900.0;
@@ -274,6 +305,7 @@ impl CreateDialog {
                 network: NetworkMode::User,
                 bridge_adapter: None,
                 location: vm_dir.display().to_string(),
+                unattend: None,
             },
             template: None,
             step: Step::System,
@@ -288,6 +320,131 @@ impl CreateDialog {
             catalog_checked: Instant::now(),
             resolving: None,
             downloading: Vec::new(),
+            easy: Easy {
+                choice: None,
+                user: String::new(),
+                password: String::new(),
+                repeat: String::new(),
+                computer: String::new(),
+                computer_edited: false,
+                host: HostDefaults::detect(),
+            },
+        }
+    }
+
+    /// What "Easy install" would set up for the current template and ISO.
+    fn easy_target(&self) -> Option<UnattendTarget> {
+        match self.template? {
+            Template::Windows11 => Some(UnattendTarget::Windows { windows11: true }),
+            Template::Windows10 => Some(UnattendTarget::Windows { windows11: false }),
+            Template::Linux => {
+                let name = file_name(&self.req.iso)?.to_ascii_lowercase();
+                (name.contains("ubuntu") && self.req.firmware == Firmware::Uefi)
+                    .then_some(UnattendTarget::Ubuntu { desktop: !name.contains("server") })
+            }
+            _ => None,
+        }
+    }
+
+    /// Easy install is switched on and possible (it needs an ISO to boot).
+    fn easy_active(&self) -> Option<UnattendTarget> {
+        let target = self.easy_target()?;
+        opt_path(&self.req.iso)?;
+        let default = matches!(target, UnattendTarget::Windows { .. });
+        self.easy.choice.unwrap_or(default).then_some(target)
+    }
+
+    fn easy_computer_name(&self, target: UnattendTarget) -> String {
+        if self.easy.computer_edited {
+            return self.easy.computer.trim().to_string();
+        }
+        let max = if matches!(target, UnattendTarget::Windows { .. }) { 15 } else { 63 };
+        unattend::sanitize_computer_name(self.req.name.trim(), max)
+    }
+
+    fn unattend_request(&self) -> Option<UnattendRequest> {
+        let target = self.easy_active()?;
+        Some(UnattendRequest {
+            target,
+            user: self.easy.user.trim().to_string(),
+            password: self.easy.password.clone(),
+            computer_name: self.easy_computer_name(target),
+        })
+    }
+
+    fn validate_easy(&self) -> Result<(), String> {
+        let Some(target) = self.easy_active() else { return Ok(()) };
+        let user = self.easy.user.trim();
+        let windows = matches!(target, UnattendTarget::Windows { .. });
+        if windows {
+            unattend::validate_windows_user(user)?;
+        } else {
+            unattend::validate_linux_user(user)?;
+        }
+        if self.easy.password.is_empty() {
+            return Err("Easy install: enter a password".into());
+        }
+        if self.easy.password != self.easy.repeat {
+            return Err("Easy install: the passwords do not match".into());
+        }
+        unattend::validate_computer_name(&self.easy_computer_name(target), if windows { 15 } else { 63 })
+    }
+
+    /// The "Easy install" card on the installation page.
+    fn easy_card(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.easy_target() else { return };
+        let windows = matches!(target, UnattendTarget::Windows { .. });
+        if self.easy.user.is_empty() {
+            let u = self.easy.host.user.clone();
+            self.easy.user = if windows {
+                u
+            } else {
+                u.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
+            };
+        }
+        if !self.easy.computer_edited {
+            self.easy.computer = self.easy_computer_name(target);
+        }
+        let mut on = self.easy.choice.unwrap_or(windows);
+        let have_iso = opt_path(&self.req.iso).is_some();
+        let e = &mut self.easy;
+        section(ui, "Easy install");
+        card(ui, if windows { Icon::Windows(Palette::ACCENT) } else { Icon::Penguin }, |ui| {
+            let label = if windows { "Install Windows without questions" } else { "Install Ubuntu without questions (autoinstall)" };
+            ui.add_enabled(have_iso, egui::Checkbox::new(&mut on, label)).on_disabled_hover_text("Choose an ISO image first");
+            if on && have_iso {
+                ui.add_space(6.0);
+                egui::Grid::new("easy-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("User name");
+                    ui.add(egui::TextEdit::singleline(&mut e.user).desired_width(240.0));
+                    ui.end_row();
+                    ui.label("Password");
+                    ui.add(egui::TextEdit::singleline(&mut e.password).password(true).desired_width(240.0));
+                    ui.end_row();
+                    ui.label("Repeat password");
+                    ui.add(egui::TextEdit::singleline(&mut e.repeat).password(true).desired_width(240.0));
+                    ui.end_row();
+                    ui.label("Computer name");
+                    if ui.add(egui::TextEdit::singleline(&mut e.computer).desired_width(240.0)).changed() {
+                        e.computer_edited = true;
+                    }
+                    ui.end_row();
+                });
+            }
+        });
+        self.easy.choice = Some(on);
+        if on && have_iso {
+            if windows {
+                note(
+                    ui,
+                    "Disk 0 is erased and partitioned automatically, a local administrator account is created and logon is automatic once. Windows Pro is installed with the generic installation key (not activated). The guest agent is installed if the guest additions disc is attached. The setup disc is a second DVD drive: detach it under Settings > Disks when the installation is done.",
+                );
+            } else {
+                note(
+                    ui,
+                    "Uses cloud-init autoinstall from a second DVD drive labelled CIDATA (whole disk, direct layout). The Ubuntu installer asks once 'Continue with autoinstall?' - answer yes. Detach the setup disc under Settings > Disks afterwards.",
+                );
+            }
         }
     }
 
@@ -449,8 +606,11 @@ impl CreateDialog {
                     check_file(&r.initrd, "the initrd", false)?;
                 }
                 Some(Template::ExistingDisk) => check_file(&r.existing, "the disk image", true)?,
-                _ if self.iso_pending() => {}
-                _ => check_file(&r.iso, "the ISO image", false)?,
+                _ if self.iso_pending() => self.validate_easy()?,
+                _ => {
+                    check_file(&r.iso, "the ISO image", false)?;
+                    self.validate_easy()?;
+                }
             },
             Step::Hardware => {}
             Step::Storage => {
@@ -495,7 +655,9 @@ impl CreateDialog {
                 return;
             }
         }
-        *outcome = Some(Outcome::Create(Box::new(self.req.clone())));
+        let mut req = self.req.clone();
+        req.unattend = self.unattend_request();
+        *outcome = Some(Outcome::Create(Box::new(req)));
     }
 
     fn back(&mut self) {
@@ -798,6 +960,7 @@ impl CreateDialog {
                 if changed {
                     self.name_from_iso();
                 }
+                self.easy_card(ui);
             }
         }
     }
@@ -1066,7 +1229,7 @@ impl CreateDialog {
             DiskChoice::None => "No disk".into(),
         };
         let storage_step = if t == Template::ExistingDisk { Step::Media } else { Step::Storage };
-        let rows: Vec<(&str, String, Step)> = vec![
+        let mut rows: Vec<(&str, String, Step)> = vec![
             ("System", format!("{} ({})", t.title(), r.os.label()), Step::System),
             ("Boot", firmware, Step::Media),
             (if t == Template::LinuxKernel { "Kernel" } else if t == Template::ExistingDisk { "Disk image" } else { "ISO image" }, media, Step::Media),
@@ -1076,6 +1239,9 @@ impl CreateDialog {
             ("Backend", r.backend.label().into(), Step::Hardware),
             ("Storage", storage, storage_step),
         ];
+        if self.easy_active().is_some() {
+            rows.insert(3, ("Easy install", format!("user {}", self.easy.user.trim()), Step::Media));
+        }
         let mut go = None;
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
@@ -1359,6 +1525,53 @@ fn copy_into(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
     Ok(bundle.relativize(&target))
 }
 
+/// Generates the setup disc (`autounattend.xml` or cloud-init data) at `path`.
+///
+/// The disc holds the password (Windows needs it in the XML), so it lives only
+/// in the VM bundle; the wizard tells the user to detach it after the install.
+fn write_setup_disc(u: &UnattendRequest, req: &CreateRequest, path: &Path) -> Result<()> {
+    let host = HostDefaults::detect();
+    let (label, files) = match u.target {
+        UnattendTarget::Windows { windows11 } => {
+            let setup = WindowsSetup {
+                user: u.user.clone(),
+                password: u.password.clone(),
+                full_name: None,
+                computer_name: u.computer_name.clone(),
+                locale: host.locale.clone(),
+                keyboard: host.keyboard.clone(),
+                time_zone: host.time_zone.clone(),
+                product_key: None,
+                uefi: req.firmware == Firmware::Uefi,
+                windows11,
+                // Our TPM and UEFI satisfy Windows 11; only without a TPM the checks are lifted.
+                bypass_hardware_checks: windows11 && !req.tpm,
+            };
+            // A vc-agent.exe next to the application is put on the disc as a fallback.
+            let agent = std::env::current_exe().ok().and_then(|e| std::fs::read(e.with_file_name("vc-agent.exe")).ok());
+            ("VCSETUP", unattend::windows_files(&setup, agent))
+        }
+        UnattendTarget::Ubuntu { desktop } => {
+            let (locale, keyboard_layout, time_zone) = UbuntuSetup::from_host(&host);
+            let setup = UbuntuSetup {
+                user: u.user.clone(),
+                password: u.password.clone(),
+                full_name: None,
+                hostname: u.computer_name.clone(),
+                locale,
+                keyboard_layout,
+                time_zone,
+                desktop,
+                ssh: !desktop,
+            };
+            ("CIDATA", unattend::ubuntu_files(&setup))
+        }
+    };
+    let iso = unattend::build_iso(label, files)?;
+    std::fs::create_dir_all(path.parent().context("invalid path")?)?;
+    std::fs::write(path, iso).with_context(|| format!("write {}", path.display()))
+}
+
 /// Creates the VM described by `req` (runs in a background job).
 pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
     if req.name.trim().is_empty() {
@@ -1393,6 +1606,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
             }
         }
     }
+    let cfg_has_iso = cfg.boot.iso.is_some();
     let mut bundle = VmBundle::create(Path::new(req.location.trim()), cfg)?;
     let result = (|| -> Result<()> {
         if req.mode == BootMode::Kernel {
@@ -1421,6 +1635,17 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
                 bundle.config.disks.push(Disk { file, format, interface, readonly: false, cdrom: false });
             }
             DiskChoice::None => {}
+        }
+        if let (Some(u), BootMode::Firmware, true) = (&req.unattend, req.mode, cfg_has_iso) {
+            let path = bundle.root.join("unattend").join("unattend.iso");
+            write_setup_disc(u, req, &path)?;
+            bundle.config.disks.push(Disk {
+                file: bundle.relativize(&path),
+                format: DiskFormat::Raw,
+                interface: bundle.config.default_disk_interface(),
+                readonly: true,
+                cdrom: true,
+            });
         }
         bundle.save()
     })();

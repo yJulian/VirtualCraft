@@ -14,6 +14,7 @@ pub mod clone;
 pub mod config;
 pub mod disktools;
 pub mod framebuffer;
+pub mod iso9660;
 pub mod library;
 pub mod package;
 pub mod process;
@@ -21,6 +22,7 @@ pub mod qmp;
 pub mod runtime;
 pub mod snapshot;
 pub mod stats;
+pub mod unattend;
 pub mod units;
 mod util;
 
