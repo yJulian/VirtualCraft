@@ -4206,6 +4206,7 @@ dependencies = [
  "serde_json",
  "vc-backends",
  "vc-core",
+ "vc-disk",
  "vc-tpm",
  "winresource",
 ]

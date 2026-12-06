@@ -10,6 +10,7 @@ use anyhow::{bail, Result};
 pub mod copy;
 pub mod crc32c;
 pub mod raw;
+pub mod tools;
 pub mod vhdx;
 
 /// Random access to the virtual contents of a disk image.
@@ -20,6 +21,11 @@ pub trait DiskImage: Send {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
     fn is_read_only(&self) -> bool;
+    /// False only when `offset..offset+len` certainly reads as zeros, so copy
+    /// tools can skip it without reading (sparse images know this cheaply).
+    fn may_have_data(&self, _offset: u64, _len: u64) -> bool {
+        true
+    }
 }
 
 /// Image formats this crate can open natively.

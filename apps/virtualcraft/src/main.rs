@@ -1058,6 +1058,14 @@ impl App {
                 });
                 self.settings.remove(&vm.root);
             }
+            SettingsAction::DiskTool { index, op } => {
+                let mut b = vm.clone();
+                self.spawn(ctx, op.title(), move |p| {
+                    let message = vc_core::disktools::run(&mut b, index, &op, &mut |done, total| p.set(done, total))?;
+                    Ok(JobDone::Message(message))
+                });
+                self.settings.remove(&vm.root);
+            }
         }
     }
 

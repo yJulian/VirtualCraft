@@ -305,6 +305,110 @@ enum DiskCommand {
         #[arg(long)]
         format: Option<DiskFormat>,
     },
+    /// Shows format, sizes and parent of a disk (a VM disk by index, or an image file)
+    Info {
+        /// VM name/ID or path of an image file
+        target: String,
+        /// Disk index when `target` is a VM (default: all disks)
+        index: Option<usize>,
+    },
+    /// Grows a disk (VM powered off; shrinking is not supported)
+    Resize {
+        /// VM name/ID or path of an image file
+        target: String,
+        /// Disk index when `target` is a VM
+        index: Option<usize>,
+        /// New size, e.g. 80G
+        #[arg(long)]
+        size: String,
+    },
+    /// Rewrites a VHDX without unused and all-zero blocks
+    Compact {
+        /// VM name/ID or path of an image file
+        target: String,
+        /// Disk index when `target` is a VM
+        index: Option<usize>,
+    },
+    /// Converts between RAW and VHDX (the old image is kept)
+    Convert {
+        /// VM name/ID or path of an image file
+        target: String,
+        /// Disk index when `target` is a VM
+        index: Option<usize>,
+        /// Target format: vhdx or raw
+        #[arg(long)]
+        to: DiskFormat,
+        /// Output file (image files only; default: same name with the new extension)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Merges a differencing chain into a standalone dynamic VHDX
+    Flatten { source: PathBuf, output: PathBuf },
+}
+
+/// What a `disk` tool command works on.
+enum DiskTarget {
+    Vm(Box<VmBundle>, usize),
+    Image(PathBuf),
+}
+
+fn disk_target(lib: &Library, target: &str, index: Option<usize>) -> Result<DiskTarget> {
+    match index {
+        Some(i) => {
+            let b = lib.find(target)?;
+            ensure_stopped(&b)?;
+            Ok(DiskTarget::Vm(Box::new(b), i))
+        }
+        None if Path::new(target).is_file() => Ok(DiskTarget::Image(PathBuf::from(target))),
+        None => bail!("“{target}” is not an image file; for a VM give the disk index too (see `disk info <vm>`)"),
+    }
+}
+
+fn print_disk_info(label: &str, path: &Path) -> Result<()> {
+    let i = vc_disk::tools::info(path)?;
+    println!("{label}");
+    println!("  File:        {}", path.display());
+    println!("  Format:      {}", if i.format == vc_disk::NativeFormat::Vhdx { "VHDX" } else { "RAW" });
+    println!("  Virtual:     {}", format_size(i.virtual_size));
+    println!("  On host:     {}", format_size(i.file_size));
+    if let (Some(b), Some(n)) = (i.block_size, i.allocated_blocks) {
+        println!("  Blocks:      {n} allocated ({} each)", format_size(b));
+    }
+    if let Some(p) = i.parent {
+        println!("  Parent:      {}", p.display());
+    }
+    Ok(())
+}
+
+fn disk_tool(lib: &Library, target: &str, index: Option<usize>, op: vc_core::disktools::DiskOp, output: Option<PathBuf>) -> Result<()> {
+    use vc_core::disktools::DiskOp;
+    let mut progress = progress_printer("Working");
+    match disk_target(lib, target, index)? {
+        DiskTarget::Vm(mut b, i) => {
+            let msg = vc_core::disktools::run(&mut b, i, &op, &mut progress)?;
+            println!("{msg}");
+        }
+        DiskTarget::Image(path) => match op {
+            DiskOp::Resize { new_bytes } => {
+                let size = vc_disk::tools::resize(&path, new_bytes)?;
+                println!("{} is now {}.", path.display(), format_size(size));
+            }
+            DiskOp::Compact => {
+                let r = vc_disk::tools::compact(&path, &mut progress)?;
+                println!("{}: {} to {}", path.display(), format_size(r.before), format_size(r.after));
+            }
+            DiskOp::Convert { to } => {
+                let out = output.unwrap_or_else(|| path.with_extension(to.extension()));
+                match to {
+                    DiskFormat::Vhdx => vc_disk::tools::raw_to_vhdx(&path, &out, &mut progress)?,
+                    DiskFormat::Raw => vc_disk::tools::vhdx_to_raw(&path, &out, &mut progress)?,
+                    other => bail!("Conversion to {} is not supported", other.label()),
+                }
+                println!("{} written.", out.display());
+            }
+        },
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -693,6 +797,37 @@ fn run(cli: Cli) -> Result<()> {
                 let bytes = parse_size(&size).map_err(anyhow::Error::msg)?;
                 backends.create_disk(&path, format, bytes)?;
                 println!("{} created ({}, {}).", path.display(), format.id(), format_size(bytes));
+            }
+            DiskCommand::Info { target, index } => match (Path::new(&target).is_file() && index.is_none(), index) {
+                (true, _) => print_disk_info(&target, Path::new(&target))?,
+                (false, i) => {
+                    let b = lib.find(&target)?;
+                    for (n, d) in b.config.disks.iter().enumerate().filter(|(n, _)| i.is_none_or(|i| i == *n)) {
+                        let label = format!("Disk {n} ({}, {})", d.interface.id(), if d.cdrom { "CD/DVD" } else { d.format.id() });
+                        let path = b.resolve(&d.file);
+                        if !d.cdrom && path.is_file() && matches!(d.format, DiskFormat::Vhdx | DiskFormat::Raw) {
+                            print_disk_info(&label, &path)?;
+                            if let Some(why) = vc_core::disktools::blocker(&b, n)? {
+                                println!("  Tools:       unavailable ({why})");
+                            }
+                        } else {
+                            println!("{label}\n  File:        {}", path.display());
+                        }
+                    }
+                }
+            },
+            DiskCommand::Resize { target, index, size } => {
+                let new_bytes = parse_size(&size).map_err(anyhow::Error::msg)?;
+                disk_tool(&lib, &target, index, vc_core::disktools::DiskOp::Resize { new_bytes }, None)?
+            }
+            DiskCommand::Compact { target, index } => disk_tool(&lib, &target, index, vc_core::disktools::DiskOp::Compact, None)?,
+            DiskCommand::Convert { target, index, to, output } => {
+                disk_tool(&lib, &target, index, vc_core::disktools::DiskOp::Convert { to }, output)?
+            }
+            DiskCommand::Flatten { source, output } => {
+                vc_disk::tools::flatten(&source, &output, &mut progress_printer("Flattening"))?;
+                eprintln!();
+                println!("{} written.", output.display());
             }
         },
 
