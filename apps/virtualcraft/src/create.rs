@@ -46,6 +46,7 @@ pub struct CreateRequest {
     pub adapter: VideoAdapter,
     pub accel3d: bool,
     pub tpm: bool,
+    pub audio: bool,
     pub disk: DiskChoice,
     pub disk_size_gib: u64,
     pub disk_format: DiskFormat,
@@ -137,6 +138,7 @@ impl Template {
         r.firmware = Firmware::Uefi;
         r.headless = false;
         r.tpm = false;
+        r.audio = true;
         r.disk = DiskChoice::New;
         let (os, cpus, mem, disk) = match self {
             Template::Windows11 => {
@@ -255,6 +257,7 @@ impl CreateDialog {
                 adapter: VideoAdapter::Std,
                 accel3d: false,
                 tpm: false,
+                audio: true,
                 disk: DiskChoice::New,
                 disk_size_gib: 32,
                 disk_format: DiskFormat::Vhdx,
@@ -903,6 +906,7 @@ impl CreateDialog {
 
         section(ui, "Security");
         ui.checkbox(&mut r.tpm, "TPM 2.0 (state kept in the VM)");
+        ui.checkbox(&mut r.audio, "Sound (Intel HD Audio, output)");
 
         section(ui, "Network");
         ui.horizontal(|ui| {
@@ -1356,6 +1360,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
     cfg.hardware.cpus = req.cpus;
     cfg.hardware.memory_mib = req.memory_mib;
     cfg.hardware.tpm = req.tpm;
+    cfg.hardware.audio = req.audio && !req.headless;
     cfg.display.mode = if req.headless { DisplayMode::Headless } else { DisplayMode::Graphical };
     cfg.display.adapter = req.adapter;
     cfg.display.accel3d = req.accel3d && req.adapter == VideoAdapter::Vmware;

@@ -6,7 +6,7 @@
 //! BIOS-era systems through SeaBIOS, on a PC device model: i440FX/PIIX
 //! PCI, IOAPIC, 8259 PIC, PIT, RTC, i8042 keyboard and mouse, 16550 UART,
 //! PIIX3 IDE, AHCI (SATA disks, ATAPI DVD), virtio-blk/-net, e1000,
-//! Bochs/standard VGA, ACPI and SMBIOS.
+//! Bochs/standard VGA, Intel HD Audio (WASAPI output), ACPI and SMBIOS.
 
 pub mod backend;
 pub mod firmware;
@@ -37,7 +37,11 @@ mod aml;
 #[cfg(windows)]
 mod ata;
 #[cfg(windows)]
+mod audio_out;
+#[cfg(windows)]
 mod e1000;
+#[cfg(windows)]
+mod hda;
 #[cfg(windows)]
 mod ide;
 #[cfg(windows)]

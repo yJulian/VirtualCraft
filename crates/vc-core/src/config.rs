@@ -305,6 +305,9 @@ pub struct Hardware {
     /// TPM 2.0 for the guest (state in `nvram/tpm2.json`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tpm: bool,
+    /// Intel HD Audio with a line-out codec (native VMM; output only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio: bool,
 }
 
 fn is_default_gpu(g: &GpuMode) -> bool {
@@ -325,6 +328,7 @@ impl Default for Hardware {
             cpu_model: None,
             gpu: GpuMode::None,
             tpm: false,
+            audio: false,
         }
     }
 }
