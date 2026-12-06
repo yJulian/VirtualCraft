@@ -14,6 +14,7 @@ mod gpu_view;
 #[cfg(not(windows))]
 #[path = "gpu_view_stub.rs"]
 mod gpu_view;
+mod host_info;
 mod jobs;
 mod keymap;
 mod settings;
@@ -154,6 +155,8 @@ struct App {
     show_host: bool,
     filter: String,
     snapshot_name: String,
+    /// Host figures for the title bar's status card.
+    host: Option<host_info::HostCache>,
     /// Live usage samplers of the overview.
     usage: usage::Usage,
 }
@@ -189,6 +192,7 @@ impl App {
             filter: String::new(),
             snapshot_name: String::new(),
             usage: usage::Usage::default(),
+            host: None,
         };
         app.reload();
         app.selected = app.vms.first().map(|v| v.path.clone());
@@ -400,6 +404,16 @@ impl App {
     fn title_bar(&mut self, ctx: &egui::Context) {
         let native = self.backends.native.clone();
         let mut show_host = false;
+        // Taken out for the bar's closure (the other one borrows `self`).
+        let mut host = self.host.take().unwrap_or_else(|| host_info::HostCache::new(self.lib.vm_dir()));
+        let mut load = host_info::VmLoad::default();
+        for b in self.vms.iter().filter_map(|v| v.bundle.as_ref().ok()) {
+            if self.poller.state(&b.root).is_active() {
+                load.running += 1;
+                load.vcpus += b.config.hardware.cpus;
+                load.memory += b.config.hardware.memory_mib << 20;
+            }
+        }
         chrome::title_bar(
             ctx,
             "VirtualCraft",
@@ -415,10 +429,43 @@ impl App {
                 let bolt = ui
                     .add(egui::Label::new(RichText::new("⚡").color(col).size(16.0)).sense(egui::Sense::click()))
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                // Shown at once (egui's tooltips wait for the pointer to rest).
-                if bolt.hovered() {
-                    egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), bolt.id, |ui| {
-                        ui.label(RichText::new(txt).color(col));
+                // The status line at once (egui's tooltips wait for the pointer
+                // to rest); after a short hover the host figures unfold.
+                let ctx = ui.ctx().clone();
+                let since_id = bolt.id.with("hover-since");
+                let now = ctx.input(|i| i.time);
+                let since = ctx.data_mut(|d| {
+                    if bolt.hovered() {
+                        Some(*d.get_temp_mut_or_insert_with(since_id, || now))
+                    } else {
+                        d.remove::<f64>(since_id);
+                        None
+                    }
+                });
+                let unfold = since.is_some_and(|s| now - s > 0.35);
+                let t = ctx.animate_bool_with_time(bolt.id.with("unfold"), unfold, 0.22);
+                if let Some(s) = since {
+                    if !unfold {
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64((0.36 - (now - s)).max(0.01)));
+                    }
+                    egui::show_tooltip_at_pointer(&ctx, ui.layer_id(), bolt.id, |ui| {
+                        ui.label(RichText::new(txt).color(col).strong());
+                        if t > 0.0 {
+                            let height_id = bolt.id.with("card-height");
+                            let full = ctx.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(140.0);
+                            let width = ui.available_width().max(330.0);
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, full * t), egui::Sense::hover());
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(egui::Rect::from_min_size(rect.min, egui::vec2(width, 1000.0)))
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+                            child.multiply_opacity(t);
+                            host_info::contents(&mut child, &host.get(), load);
+                            let used = child.min_rect().height();
+                            ctx.data_mut(|d| d.insert_temp(height_id, used));
+                        }
                     });
                 }
                 if bolt.clicked() {
@@ -426,6 +473,7 @@ impl App {
                 }
             },
         );
+        self.host = Some(host);
         self.show_host |= show_host;
     }
 
