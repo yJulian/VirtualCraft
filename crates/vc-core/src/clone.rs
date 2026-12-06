@@ -11,9 +11,11 @@
 //! address from it) and a new creation time. Not carried over: snapshots,
 //! the runtime directory, logs, and the **TPM state** – a clone must not
 //! share the TPM identity (keys, BitLocker/Hello bindings) of the original,
-//! so it starts with a fresh TPM. The UEFI variables are copied (boot
-//! entries); a linked clone gets the ones saved with its snapshot. Linked
-//! clones always boot cold, even from a live snapshot.
+//! so it starts with a fresh TPM. It also starts with fresh UEFI variables:
+//! copied ones made OVMF drop clones into the UEFI shell, and installed
+//! systems boot through the removable-media path (`\EFI\BOOT\BOOTX64.EFI`)
+//! that Windows and Linux installers always set up. Linked clones always
+//! boot cold, even from a live snapshot.
 //!
 //! Disks outside the bundle: a full clone copies writable ones in; read-only
 //! disks, CD/DVD images and a boot ISO outside the bundle are only
@@ -33,6 +35,7 @@ use crate::package::Progress;
 use crate::runtime;
 use crate::snapshot::{self, Dependent, Snapshot, SNAPSHOTS_FILE};
 
+#[cfg(test)]
 const NVRAM_FILE: &str = "efivars.fd";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,12 +179,10 @@ fn skipped(src: &VmBundle, path: &Path, linked: bool) -> bool {
     let Ok(rel) = path.strip_prefix(&src.root) else { return true };
     let top = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
     let is_log = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log"));
-    let nvram_other = top == NVRAM_DIR && rel.file_name().is_some_and(|n| n != NVRAM_FILE);
     let boot_iso = linked && src.config.boot.iso.as_ref().is_some_and(|i| src.resolve(i) == path);
-    matches!(top.as_str(), RUNTIME_DIR | SNAPSHOTS_DIR | SNAPSHOTS_FILE | DISKS_DIR | "vm.toml")
+    matches!(top.as_str(), RUNTIME_DIR | SNAPSHOTS_DIR | SNAPSHOTS_FILE | DISKS_DIR | NVRAM_DIR | "vm.toml")
         || top.ends_with(".tmp")
         || is_log
-        || nvram_other
         || boot_iso
 }
 
@@ -201,13 +202,6 @@ fn fill(src: &VmBundle, dst: &VmBundle, plan: &[DiskPlan], linked: Option<&Snaps
     let mut files = Vec::new();
     collect(&src.root, &mut files)?;
     files.retain(|f| !skipped(src, f, linked.is_some()));
-    // A linked clone starts from the UEFI variables saved with its snapshot.
-    let nvram_src = linked.and_then(|s| s.nvram.as_ref()).map(|n| src.resolve(n));
-    let nvram_file = src.nvram_dir().join(NVRAM_FILE);
-    if let Some(n) = &nvram_src {
-        files.retain(|f| *f != nvram_file);
-        files.push(n.clone());
-    }
 
     let size = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let total: u64 = files.iter().map(|f| size(f)).sum::<u64>()
@@ -223,12 +217,7 @@ fn fill(src: &VmBundle, dst: &VmBundle, plan: &[DiskPlan], linked: Option<&Snaps
     progress(0, total);
 
     for f in &files {
-        let rel = if Some(f) == nvram_src.as_ref() {
-            PathBuf::from(NVRAM_DIR).join(NVRAM_FILE)
-        } else {
-            f.strip_prefix(&src.root)?.to_path_buf()
-        };
-        let target = dst.root.join(rel);
+        let target = dst.root.join(f.strip_prefix(&src.root)?);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -366,11 +355,11 @@ mod tests {
         assert_eq!(c.config.disks[1].file, vm.config.disks[1].file, "the ISO is only referenced");
         assert_eq!(c.config.disks[2].file, PathBuf::from("disks/extra.img"));
         assert_eq!(fs::read(c.resolve(&c.config.disks[2].file)).unwrap(), b"raw data");
-        assert_eq!(fs::read_to_string(c.nvram_dir().join(NVRAM_FILE)).unwrap(), "vars");
+        assert!(!c.nvram_dir().join(NVRAM_FILE).exists(), "fresh UEFI variables");
 
         let mut names: Vec<_> = files(&c.root).iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
         names.sort();
-        assert_eq!(names, ["disks/disk0.vhdx", "disks/extra.img", "nvram/efivars.fd", "vm.toml"]);
+        assert_eq!(names, ["disks/disk0.vhdx", "disks/extra.img", "vm.toml"]);
         // Reopens as a regular bundle and the source is untouched.
         assert_eq!(VmBundle::open(&c.root).unwrap().config, c.config);
         assert_eq!(read(&disk0(&vm)), b"two..");
@@ -425,7 +414,7 @@ mod tests {
         let tree = snapshot::load(&vm).unwrap();
         assert_eq!(tree.snapshots.len(), 1);
         assert_eq!(tree.snapshots[0].dependents[0].vm, c.config.id);
-        assert_eq!(fs::read_to_string(c.nvram_dir().join(NVRAM_FILE)).unwrap(), "vars", "UEFI variables of the snapshot");
+        assert!(!c.nvram_dir().join(NVRAM_FILE).exists(), "fresh UEFI variables");
         fs::remove_dir_all(tmp).unwrap();
     }
 
