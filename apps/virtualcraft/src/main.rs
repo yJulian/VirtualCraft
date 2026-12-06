@@ -14,6 +14,7 @@ mod gpu_view;
 mod jobs;
 mod keymap;
 mod settings;
+mod usage;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -141,6 +142,8 @@ struct App {
     show_host: bool,
     filter: String,
     snapshot_name: String,
+    /// Live usage samplers of the overview.
+    usage: usage::Usage,
 }
 
 impl App {
@@ -172,6 +175,7 @@ impl App {
             show_host: false,
             filter: String::new(),
             snapshot_name: String::new(),
+            usage: usage::Usage::default(),
         };
         app.reload();
         app.selected = app.vms.first().map(|v| v.path.clone());
@@ -543,6 +547,7 @@ impl App {
 
     fn overview(&self, ui: &mut egui::Ui, vm: &VmBundle, state: &VmState) {
         let c = &vm.config;
+        self.usage.card(ui, vm, state);
         egui::Grid::new("overview").num_columns(2).spacing([24.0, 6.0]).striped(true).show(ui, |ui| {
             let mut row = |k: &str, v: String| {
                 ui.label(RichText::new(k).weak());

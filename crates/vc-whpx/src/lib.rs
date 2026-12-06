@@ -45,6 +45,8 @@ mod nvme;
 #[cfg(windows)]
 mod smbios;
 #[cfg(windows)]
+pub(crate) mod stats;
+#[cfg(windows)]
 mod state;
 #[cfg(windows)]
 mod tpm;

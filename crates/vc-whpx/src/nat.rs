@@ -39,6 +39,8 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct NatConfig {
     /// TCP port forwards: host port (on 127.0.0.1) → guest port.
     pub tcp_forwards: Vec<(u16, u16)>,
+    /// Counts the frames the guest sends (the receive side is counted at the sink).
+    pub stats: Option<std::sync::Arc<crate::stats::Stats>>,
 }
 
 pub type FrameSink = Box<dyn Fn(Vec<u8>) + Send>;
@@ -53,7 +55,11 @@ pub fn spawn(cfg: NatConfig, from_guest: Receiver<Vec<u8>>, to_guest: FrameSink)
     }
     std::thread::Builder::new()
         .name("nat".into())
-        .spawn(move || Nat::new(forwards, to_guest).run(from_guest))
+        .spawn(move || {
+            let mut nat = Nat::new(forwards, to_guest);
+            nat.stats = cfg.stats;
+            nat.run(from_guest)
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +147,7 @@ struct Nat {
     phy: Phy,
     sockets: SocketSet<'static>,
     to_guest: FrameSink,
+    stats: Option<std::sync::Arc<crate::stats::Stats>>,
     tcp: HashMap<SocketHandle, TcpConn>,
     syn_keys: HashSet<(u16, Ipv4Address, u16)>,
     connect_tx: Sender<(SocketHandle, std::io::Result<TcpStream>)>,
@@ -209,6 +216,7 @@ impl Nat {
             phy,
             sockets,
             to_guest,
+            stats: None,
             tcp: HashMap::new(),
             syn_keys: HashSet::new(),
             connect_tx,
@@ -256,6 +264,9 @@ impl Nat {
 
     /// Inspects a frame from the guest before smoltcp sees it.
     fn ingest(&mut self, frame: Vec<u8>) {
+        if let Some(s) = &self.stats {
+            s.net_tx(frame.len());
+        }
         if let Some(reply) = self.inspect(&frame) {
             if let Some(r) = reply {
                 (self.to_guest)(r);
