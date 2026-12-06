@@ -61,6 +61,28 @@ pub struct Snapshot {
     /// Machine state (memory, processors, devices) of a live snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<PathBuf>,
+    /// Linked clones whose disks are differencing files on this snapshot's
+    /// frozen layers (see [`crate::clone`]); it cannot be deleted meanwhile.
+    #[serde(default, rename = "dependent", skip_serializing_if = "Vec::is_empty")]
+    pub dependents: Vec<Dependent>,
+}
+
+/// A linked clone that builds on a snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Dependent {
+    /// ID of the cloned VM.
+    pub vm: Uuid,
+    pub name: String,
+    /// Bundle directory of the clone (absolute).
+    pub root: PathBuf,
+}
+
+impl Dependent {
+    /// Whether the clone still exists (a deleted or replaced bundle no
+    /// longer holds on to the snapshot).
+    fn is_alive(&self) -> bool {
+        VmBundle::open(&self.root).is_ok_and(|b| b.config.id == self.vm)
+    }
 }
 
 impl Snapshot {
@@ -68,6 +90,20 @@ impl Snapshot {
     pub fn is_live(&self) -> bool {
         self.state.is_some()
     }
+
+    /// The linked clones that still exist.
+    pub fn live_dependents(&self) -> Vec<&Dependent> {
+        self.dependents.iter().filter(|d| d.is_alive()).collect()
+    }
+}
+
+/// Records that `clone` builds on snapshot `id` of `vm`.
+pub fn add_dependent(vm: &VmBundle, id: Uuid, clone: Dependent) -> Result<()> {
+    let mut tree = load(vm)?;
+    let s = tree.snapshots.iter_mut().find(|s| s.id == id).context("snapshot not found")?;
+    s.dependents.retain(|d| d.vm != clone.vm);
+    s.dependents.push(clone);
+    save(vm, &tree)
 }
 
 /// The running VM's side of a live snapshot (implemented by the native VMM;
@@ -328,6 +364,7 @@ fn freeze(
         nvram,
         tpm,
         state: state.map(|p| vm.relativize(p)),
+        dependents: Vec::new(),
     };
     tree.snapshots.push(snapshot.clone());
     tree.current = Some(id);
@@ -367,6 +404,18 @@ pub fn delete(vm: &VmBundle, id: Uuid) -> Result<()> {
     ensure_stopped(vm)?;
     let mut tree = load(vm)?;
     let snapshot = tree.get(id).context("snapshot not found")?.clone();
+    let clones = snapshot.live_dependents();
+    if !clones.is_empty() {
+        let names: Vec<String> = clones.iter().map(|d| format!("“{}”", d.name)).collect();
+        bail!(
+            "Snapshot “{}” cannot be deleted: the linked clone{} {} build{} on it. Delete the clone{} first.",
+            snapshot.name,
+            if names.len() == 1 { "" } else { "s" },
+            names.join(", "),
+            if names.len() == 1 { "s" } else { "" },
+            if names.len() == 1 { "" } else { "s" },
+        );
+    }
     let children: Vec<Snapshot> = tree.children(id).cloned().collect();
     let current_depends = tree.current == Some(id);
 

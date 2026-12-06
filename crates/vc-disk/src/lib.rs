@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
+pub mod copy;
 pub mod crc32c;
 pub mod raw;
 pub mod vhdx;

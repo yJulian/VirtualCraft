@@ -80,6 +80,25 @@ enum Command {
     /// backend) also its memory
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
+    /// Clones a VM into the library: a full copy, or (--linked) differencing
+    /// disks on one of its snapshots. The clone gets a new ID and a fresh TPM.
+    Clone {
+        vm: String,
+        /// Name of the clone
+        #[arg(long)]
+        name: String,
+        /// Linked clone: shares the unchanged disk data with a snapshot of the
+        /// source (VHDX disks only; the snapshot cannot be deleted meanwhile)
+        #[arg(long)]
+        linked: bool,
+        /// Snapshot (name or ID) a linked clone builds on (default: takes a
+        /// new snapshot of the current state)
+        #[arg(long, requires = "linked")]
+        snapshot: Option<String>,
+        /// Target directory (default: the library's VM directory)
+        #[arg(long)]
+        dest: Option<PathBuf>,
+    },
     /// Packs a VM into a portable .vcraft file
     Pack {
         vm: String,
@@ -719,6 +738,22 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Snapshot “{}” deleted.", s.name);
             }
         },
+
+        Command::Clone { vm, name, linked, snapshot: query, dest } => {
+            let b = lib.find(&vm)?;
+            let mode = if linked {
+                let snapshot = query.map(|q| snapshot::load(&b)?.find(&q).map(|s| s.id)).transpose()?;
+                vc_core::clone::CloneMode::Linked { snapshot }
+            } else {
+                vc_core::clone::CloneMode::Full
+            };
+            let dest = dest.unwrap_or_else(|| lib.vm_dir());
+            let mut progress = progress_printer("Cloning");
+            let c = vc_core::clone::clone_vm(&b, &name, mode, &dest, &mut progress)?;
+            eprintln!();
+            lib.add(&c.root)?;
+            println!("Cloned “{}” → “{}” ({})", b.config.name, c.config.name, c.root.display());
+        }
 
         Command::Pack { vm, output, compress } => {
             let b = lib.find(&vm)?;

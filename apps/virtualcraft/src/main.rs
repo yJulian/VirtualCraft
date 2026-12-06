@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chrome;
+mod clone_dialog;
 mod console;
 mod create;
 mod display;
@@ -27,6 +28,7 @@ use vc_core::snapshot;
 use vc_core::units::format_size;
 use vc_core::{runtime, BackendKind, Library, StartOptions, VmBundle, VmState};
 
+use clone_dialog::CloneDialog;
 use console::ConsoleView;
 use create::CreateDialog;
 use display::DisplayView;
@@ -135,6 +137,7 @@ struct App {
     tab: Tab,
     poller: StatusPoller,
     create: Option<CreateDialog>,
+    clone: Option<CloneDialog>,
     /// Settings editors by bundle; an unsaved one survives switching VMs.
     settings: HashMap<PathBuf, SettingsEditor>,
     display: Option<DisplayView>,
@@ -168,6 +171,7 @@ impl App {
             tab: Tab::Overview,
             poller: StatusPoller::new(&cc.egui_ctx),
             create: None,
+            clone: None,
             settings: HashMap::new(),
             display: None,
             consoles: HashMap::new(),
@@ -231,6 +235,12 @@ impl App {
     fn open_create(&mut self) {
         let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
         self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names));
+    }
+
+    fn open_clone(&mut self, vm: VmBundle) {
+        let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
+        let running = self.poller.state(&vm.root).is_active();
+        self.clone = Some(CloneDialog::new(vm, running, names));
     }
 
     fn pick_package(&mut self, ctx: &egui::Context) {
@@ -551,6 +561,9 @@ impl App {
                             if ui.add_enabled(!active, egui::Button::new("Export …")).clicked() {
                                 pick(ListAction::Export(b.clone()), ui);
                             }
+                            if ui.button("Clone …").clicked() {
+                                pick(ListAction::Clone(b.clone()), ui);
+                            }
                             if ui.button("Show in folder").clicked() {
                                 open_in_file_manager(&b.root);
                                 ui.close_menu();
@@ -592,6 +605,7 @@ impl App {
             ListAction::Shutdown(vm) => self.simple_action(ctx, vm, "Shut down", runtime::shutdown, "shutdown requested"),
             ListAction::PowerOff(vm) => self.confirm = Some(Confirm::PowerOff { root: vm.root.clone(), name: vm.config.name.clone() }),
             ListAction::Export(vm) => self.export_vm(ctx, vm),
+            ListAction::Clone(vm) => self.open_clone(vm),
             ListAction::Remove(vm) => {
                 self.confirm = Some(Confirm::Remove { root: vm.root.clone(), name: vm.config.name.clone(), delete_files: false })
             }
@@ -648,6 +662,10 @@ impl App {
                     if ui.add_enabled(!active, egui::Button::new("Export as package …")).on_hover_text("Save as a portable .vcraft package").clicked() {
                         ui.close_menu();
                         self.export_vm(ctx, vm.clone());
+                    }
+                    if ui.button("Clone …").on_hover_text("Full or linked copy of this VM").clicked() {
+                        ui.close_menu();
+                        self.open_clone(vm.clone());
                     }
                     if ui.button("Show in folder").clicked() {
                         ui.close_menu();
@@ -1055,6 +1073,21 @@ impl App {
             }
         }
 
+        if let Some(dialog) = &mut self.clone {
+            match dialog.show(ctx) {
+                Some(clone_dialog::Outcome::Clone(req)) => {
+                    self.clone = None;
+                    let dest = self.lib.vm_dir();
+                    self.spawn(ctx, format!("Clone “{}”", req.source.config.name), move |p| {
+                        let c = vc_core::clone::clone_vm(&req.source, &req.name, req.mode, &dest, &mut |d, t| p.set(d, t))?;
+                        Ok(JobDone::Register { root: c.root.clone(), message: format!("“{}” cloned", c.config.name) })
+                    });
+                }
+                Some(clone_dialog::Outcome::Cancel) => self.clone = None,
+                None => {}
+            }
+        }
+
         if let Some(confirm) = &mut self.confirm {
             let mut close = false;
             let mut act = false;
@@ -1403,6 +1436,7 @@ enum ListAction {
     Shutdown(VmBundle),
     PowerOff(VmBundle),
     Export(VmBundle),
+    Clone(VmBundle),
     Remove(VmBundle),
     /// Drop a library entry whose bundle is gone.
     Forget(PathBuf),
