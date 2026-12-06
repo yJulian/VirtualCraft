@@ -1034,7 +1034,7 @@ impl CreateDialog {
             ui.spacing_mut().item_spacing.x = 4.0;
             for mib in [512, 1024, 2048, 4096, 8192, 16384] {
                 let label = if mib < 1024 { format!("{mib} MiB") } else { format!("{} GiB", mib / 1024) };
-                if ui.add(egui::Button::new(label).selected(r.memory_mib == mib).min_size(Vec2::new(64.0, 28.0))).clicked() {
+                if ui.add(chrome::toggle_button(label, r.memory_mib == mib).min_size(Vec2::new(64.0, 28.0))).clicked() {
                     r.memory_mib = mib;
                 }
             }
@@ -1142,7 +1142,7 @@ impl CreateDialog {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for gib in [16, 32, 64, 128, 256] {
                         if ui
-                            .add(egui::Button::new(format!("{gib} GiB")).selected(r.disk_size_gib == gib).min_size(Vec2::new(64.0, 28.0)))
+                            .add(chrome::toggle_button(format!("{gib} GiB"), r.disk_size_gib == gib).min_size(Vec2::new(64.0, 28.0)))
                             .clicked()
                         {
                             r.disk_size_gib = gib;
@@ -1303,7 +1303,7 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (v, label) in options {
-            if ui.add(egui::Button::new(*label).selected(*value == *v).min_size(Vec2::new(72.0, 28.0))).clicked() {
+            if ui.add(chrome::toggle_button(*label, *value == *v).min_size(Vec2::new(72.0, 28.0))).clicked() {
                 *value = *v;
             }
         }

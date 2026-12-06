@@ -28,6 +28,20 @@ pub fn primary_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(Palette::ACCENT)
 }
 
+/// A button of a toggle group (chips, segmented choices). egui's own
+/// `Button::selected` draws the selected one with square corners, so the
+/// selected look is built here with the theme's rounding.
+pub fn toggle_button(text: impl Into<String>, selected: bool) -> egui::Button<'static> {
+    let text = egui::RichText::new(text.into());
+    if selected {
+        egui::Button::new(text.color(Color32::WHITE))
+            .fill(Palette::ACCENT.gamma_multiply(0.55))
+            .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+    } else {
+        egui::Button::new(text)
+    }
+}
+
 /// A red button for destructive actions.
 pub fn danger_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(Palette::DANGER)

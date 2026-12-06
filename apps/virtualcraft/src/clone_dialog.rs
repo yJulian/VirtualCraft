@@ -65,11 +65,11 @@ impl CloneDialog {
             ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let full = ui.add_enabled(!self.running, egui::SelectableLabel::new(!self.linked, "Full clone"));
+                let full = ui.add_enabled(!self.running, crate::chrome::toggle_button("Full clone", !self.linked));
                 if full.on_disabled_hover_text("Shut the VM down first").clicked() {
                     self.linked = false;
                 }
-                let linked = ui.add_enabled(self.no_link.is_none(), egui::SelectableLabel::new(self.linked, "Linked clone"));
+                let linked = ui.add_enabled(self.no_link.is_none(), crate::chrome::toggle_button("Linked clone", self.linked));
                 if let Some(why) = &self.no_link {
                     linked.on_disabled_hover_text(why);
                 } else if linked.clicked() {
