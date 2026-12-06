@@ -17,7 +17,7 @@ use vc_core::framebuffer::{CursorState, FramebufferWriter, GpuFrame};
 use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
-use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
+use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png};
 
 pub struct VmmArgs {
@@ -246,6 +246,11 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         serial_sink: sink,
         disks,
         network,
+        shares: cfg
+            .shares
+            .iter()
+            .map(|s| ShareSpec { tag: s.tag.clone(), path: s.path.clone(), read_only: s.readonly })
+            .collect(),
         tpm: cfg.hardware.tpm.then(|| TpmSpec {
             state: Some(bundle.tpm_state_path()),
             // The installation's CA certifies the EKs of all its VMs.

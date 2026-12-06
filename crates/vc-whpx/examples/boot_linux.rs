@@ -58,6 +58,7 @@ fn main() -> anyhow::Result<()> {
             usb_tablet: env("VC_NO_USB").is_none(),
             windows_guest: false,
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
+            shares: Vec::new(),
             tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()), ek_ca: env("VC_TPM_CA").map(Into::into) }),
     })?;
     if let Some(path) = env("VC_RESTORE") {

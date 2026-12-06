@@ -53,6 +53,7 @@ use crate::vga::{self, DispiPorts, LegacyVga, StdVga, VgaPorts, VgaWindow};
 use vc_core::Rect;
 use crate::vmstate::DiskSlot;
 use crate::virtio::blk::Block;
+use crate::virtio::fs::Fs;
 use crate::virtio::net::{Net, RxQueue};
 use crate::virtio::VirtioPci;
 
@@ -132,6 +133,15 @@ pub struct VmSpec {
     pub windows_guest: bool,
     /// TPM 2.0 on the CRB interface.
     pub tpm: Option<TpmSpec>,
+    /// Shared host folders (one virtio-fs device each).
+    pub shares: Vec<ShareSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShareSpec {
+    pub tag: String,
+    pub path: PathBuf,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -524,6 +534,20 @@ impl Vm {
                 slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
                 boot_order.push_str(&format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
             }
+        }
+        for share in &spec.shares {
+            let slot = virtio_slot;
+            virtio_slot += 1;
+            anyhow::ensure!(slot < SLOT_FIRST_NVME, "too many PCI devices for the shared folders");
+            let fs = Fs::new(&share.tag, &share.path, share.read_only)
+                .with_context(|| format!("shared folder {}", share.path.display()))?;
+            let transport = VirtioPci::new(
+                Box::new(fs),
+                mem.clone(),
+                partition.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
+            );
+            slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
         }
         if !sata.is_empty() || uefi {
             // Firmware boots always find a SATA controller (like real boards),

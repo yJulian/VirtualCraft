@@ -354,6 +354,38 @@ impl SettingsEditor {
                     });
                     ui.end_row();
                 });
+
+                ui.add_space(8.0);
+                ui.heading("Shared folders (native)");
+                let mut remove = None;
+                for (i, s) in c.shares.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut s.tag).desired_width(90.0));
+                        ui.label(s.path.display().to_string());
+                        ui.checkbox(&mut s.readonly, "Read-only");
+                        if ui.button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    c.shares.remove(i);
+                }
+                if ui.button("Add folder …").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        let tag: String = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                            .chars()
+                            .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
+                            .take(36)
+                            .collect();
+                        let tag = if tag.is_empty() { "share".to_string() } else { tag };
+                        c.shares.push(vc_core::SharedFolder { tag, path: p, readonly: false });
+                    }
+                }
+                ui.weak("Linux guest: sudo mount -t virtiofs <tag> /mnt/<tag>. Windows guests need the virtio-win \"viofs\" driver and WinFsp.");
             });
             ui.add_space(10.0);
         });
