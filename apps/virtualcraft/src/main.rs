@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bridge_ui;
 mod chrome;
 mod clipboard;
 mod clone_dialog;

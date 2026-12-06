@@ -265,6 +265,9 @@ impl Backend for QemuBackend {
         if vc_core::snapshot::load(vm).is_ok_and(|t| !t.is_empty()) {
             problems.push("QEMU cannot run VMs with snapshots (differencing VHDX)".into());
         }
+        if vm.config.network.mode == NetworkMode::Bridged {
+            problems.push("Bridged networking needs the native backend".into());
+        }
         if vm.config.hardware.tpm {
             problems.push("QEMU has no TPM here – use the native backend or turn the TPM off".into());
         }
@@ -274,6 +277,7 @@ impl Backend for QemuBackend {
     fn start(&self, vm: &VmBundle, opts: &StartOptions) -> Result<()> {
         let install = self.install.as_ref().context("QEMU is not installed")?;
         let cfg = &vm.config;
+        anyhow::ensure!(cfg.network.mode != NetworkMode::Bridged, "Bridged networking needs the native backend");
         let accel = self.resolve_accelerator(cfg.backend.accelerator)?;
         let graphical = cfg.display.mode == DisplayMode::Graphical;
         let ports = Ports::allocate(graphical)?;
@@ -447,7 +451,7 @@ impl Backend for QemuBackend {
                 push("-nic".into());
                 push("none".into());
             }
-            NetworkMode::User => {
+            NetworkMode::User | NetworkMode::Bridged => {
                 let mut netdev = "user,id=vcnet0".to_string();
                 for f in &cfg.network.forwards {
                     netdev.push_str(&format!(

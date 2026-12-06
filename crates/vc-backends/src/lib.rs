@@ -13,6 +13,8 @@ pub use vc_hyperv::hyperv_notes;
 #[cfg(windows)]
 pub use vc_hyperv::grant_hyperv_access;
 pub use vc_whpx::backend::native_notes;
+#[cfg(windows)]
+pub use vc_whpx::bridge::{list_adapters as bridge_adapters, npcap_installed, BridgeAdapter, NPCAP_URL};
 
 pub struct Backends {
     pub native: Arc<NativeBackend>,

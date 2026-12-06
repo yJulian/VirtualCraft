@@ -10,7 +10,7 @@
 fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::Arc;
-    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, StopReason, TpmSpec, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     let kernel = std::fs::read(&args[1])?;
@@ -51,6 +51,8 @@ fn main() -> anyhow::Result<()> {
         network: env("VC_NET").map(|_| NetSpec {
             mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
             tcp_forwards: vec![(18022, 22)],
+            udp_forwards: vec![],
+            backend: NetBackend::Nat,
             model: if env("VC_NIC").as_deref() == Some("e1000") { NicModel::E1000 } else { NicModel::VirtioNet },
         }),
         rtc_utc_offset: 0,

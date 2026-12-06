@@ -322,7 +322,7 @@ impl SettingsEditor {
                 });
 
                 ui.add_space(8.0);
-                ui.heading("Network (QEMU)");
+                ui.heading("Network");
                 egui::Grid::new("set-net").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                     ui.label("Mode");
                     combo!(ui, "set-netmode", c.network.mode, NetworkMode);
@@ -330,29 +330,46 @@ impl SettingsEditor {
                     ui.label("Network card");
                     combo!(ui, "set-nic", c.network.model, NicModel);
                     ui.end_row();
-                    ui.label("Port forwards");
-                    ui.vertical(|ui| {
-                        let mut remove = None;
-                        for (i, f) in c.network.forwards.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                combo!(ui, format!("set-fwd-proto-{i}"), f.protocol, Protocol);
-                                ui.label("Host");
-                                ui.add(egui::DragValue::new(&mut f.host_port).range(1..=65535));
-                                ui.label("to guest");
-                                ui.add(egui::DragValue::new(&mut f.guest_port).range(1..=65535));
-                                if ui.button("✖").clicked() {
-                                    remove = Some(i);
-                                }
-                            });
+                    if c.network.mode == NetworkMode::Bridged {
+                        ui.label("Host adapter");
+                        crate::bridge_ui::adapter_picker(ui, "set-bridge", &mut c.network.bridge_adapter);
+                        ui.end_row();
+                        if c.backend.kind != BackendKind::Native && c.backend.kind != BackendKind::Auto {
+                            ui.label("");
+                            ui.label(RichText::new("Bridged networking runs on the native backend only.").weak());
+                            ui.end_row();
                         }
-                        if let Some(i) = remove {
-                            c.network.forwards.remove(i);
-                        }
-                        if ui.button("+ Forward").clicked() {
-                            c.network.forwards.push(PortForward { protocol: Protocol::Tcp, host_port: 2222, guest_port: 22 });
-                        }
-                    });
-                    ui.end_row();
+                    }
+                    if c.network.mode == NetworkMode::User {
+                        ui.label("Port forwards");
+                        ui.vertical(|ui| {
+                            let mut remove = None;
+                            let all = c.network.forwards.clone();
+                            for (i, f) in c.network.forwards.iter_mut().enumerate() {
+                                let duplicate = all.iter().enumerate().any(|(j, o)| j != i && o.protocol == f.protocol && o.host_port == f.host_port);
+                                ui.horizontal(|ui| {
+                                    combo!(ui, format!("set-fwd-proto-{i}"), f.protocol, Protocol);
+                                    ui.label("Host");
+                                    ui.add(egui::DragValue::new(&mut f.host_port).range(1..=65535));
+                                    ui.label("to guest");
+                                    ui.add(egui::DragValue::new(&mut f.guest_port).range(1..=65535));
+                                    if ui.button("✖").clicked() {
+                                        remove = Some(i);
+                                    }
+                                    if duplicate {
+                                        ui.colored_label(egui::Color32::from_rgb(0xE0, 0x60, 0x50), "Host port already used");
+                                    }
+                                });
+                            }
+                            if let Some(i) = remove {
+                                c.network.forwards.remove(i);
+                            }
+                            if ui.button("+ Forward").clicked() {
+                                c.network.forwards.push(PortForward { protocol: Protocol::Tcp, host_port: 2222, guest_port: 22 });
+                            }
+                        });
+                        ui.end_row();
+                    }
                 });
 
                 ui.add_space(8.0);

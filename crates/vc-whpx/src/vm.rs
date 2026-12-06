@@ -189,7 +189,19 @@ pub struct NetSpec {
     pub mac: [u8; 6],
     /// TCP port forwards: host port → guest port.
     pub tcp_forwards: Vec<(u16, u16)>,
+    /// UDP port forwards: host port → guest port.
+    pub udp_forwards: Vec<(u16, u16)>,
+    pub backend: NetBackend,
     pub model: NicModel,
+}
+
+/// How the NIC model reaches the outside world.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetBackend {
+    /// User-mode NAT (`nat.rs`), port forwards apply.
+    Nat,
+    /// Npcap bridge to the named host adapter (`bridge.rs`).
+    Bridged(String),
 }
 
 const MAX_DISKS: usize = 16;
@@ -721,8 +733,21 @@ impl Vm {
 
         let net = match net_parts {
             Some((sink, from_guest, cfg)) => {
-                let thread = nat::spawn(NatConfig { tcp_forwards: cfg.tcp_forwards, stats: Some(shared.stats.clone()) }, from_guest, sink)
-                    .context("start network (NAT) – forwarding port already in use?")?;
+                let thread = match &cfg.backend {
+                    NetBackend::Nat => nat::spawn(
+                        NatConfig {
+                            tcp_forwards: cfg.tcp_forwards,
+                            udp_forwards: cfg.udp_forwards,
+                            stats: Some(shared.stats.clone()),
+                        },
+                        from_guest,
+                        sink,
+                    )
+                    .context("start network (NAT) – forwarding port already in use?")?,
+                    NetBackend::Bridged(adapter) => {
+                        crate::bridge::spawn(adapter, cfg.mac, from_guest, sink).context("start bridged network")?
+                    }
+                };
                 Some(NetHandle { _thread: thread })
             }
             None => None,

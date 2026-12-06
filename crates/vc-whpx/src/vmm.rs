@@ -17,7 +17,7 @@ use vc_core::framebuffer::{CursorState, FramebufferWriter, GpuFrame};
 use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
-use crate::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
+use crate::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png};
 
 pub struct VmmArgs {
@@ -203,15 +203,21 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         }
     }
 
-    let network = (cfg.network.mode == NetworkMode::User).then(|| NetSpec {
+    let bridged = cfg.network.mode == NetworkMode::Bridged;
+    if bridged && cfg.network.bridge_adapter.is_none() {
+        anyhow::bail!("Bridged networking needs a host adapter (Settings > Network)");
+    }
+    let forwards = |p: Protocol| -> Vec<(u16, u16)> {
+        cfg.network.forwards.iter().filter(|f| f.protocol == p).map(|f| (f.host_port, f.guest_port)).collect()
+    };
+    let network = (cfg.network.mode == NetworkMode::User || bridged).then(|| NetSpec {
         mac: mac_for(cfg.id.as_bytes()),
-        tcp_forwards: cfg
-            .network
-            .forwards
-            .iter()
-            .filter(|f| f.protocol == Protocol::Tcp)
-            .map(|f| (f.host_port, f.guest_port))
-            .collect(),
+        tcp_forwards: forwards(Protocol::Tcp),
+        udp_forwards: forwards(Protocol::Udp),
+        backend: match (bridged, &cfg.network.bridge_adapter) {
+            (true, Some(a)) => NetBackend::Bridged(a.clone()),
+            _ => NetBackend::Nat,
+        },
         model: match cfg.network.model {
             vc_core::NicModel::VirtioNet => NicModel::VirtioNet,
             // e1000e and RTL8139 are not emulated natively; the 82540EM
