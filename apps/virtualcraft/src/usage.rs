@@ -89,20 +89,30 @@ impl Usage {
             let peak = |series: &[&[f32]], floor: f32| series.iter().flat_map(|s| s.iter().copied()).fold(floor, f32::max) * 1.15;
             let mem_max = peak(&[&mem], memory_total as f32);
 
-            ui.columns(4, |cols| {
-                graph(&mut cols[0], "CPU", &format!("{:.0} %", last.cpu_percent), &[(&cpu, Palette::ACCENT)], 100.0);
-                graph(
-                    &mut cols[1],
-                    "Memory",
-                    &format!("{} of {}", format_size(last.memory_bytes), format_size(memory_total)),
-                    &[(&mem, Palette::ACCENT)],
-                    mem_max,
-                );
-                let disk = format!("R {}  W {}", rate(last.disk_read_bps), rate(last.disk_write_bps));
-                graph(&mut cols[2], "Disk", &disk, &[(&rd, Palette::ACCENT), (&wr, WRITE_COLOR)], peak(&[&rd, &wr], 1.0e6));
-                let net = if net_available { format!("in {}  out {}", rate(last.net_rx_bps), rate(last.net_tx_bps)) } else { "not available".into() };
-                graph(&mut cols[3], "Network", &net, &[(&rx, Palette::ACCENT), (&tx, WRITE_COLOR)], peak(&[&rx, &tx], 1.0e5));
-            });
+            // The VM process holds the guest RAM plus the VMM itself, so it
+            // can be more than the VM was given.
+            let memory = format!("{} process · {} assigned", format_size(last.memory_bytes), format_size(memory_total));
+            let disk = format!("R {}  W {}", rate(last.disk_read_bps), rate(last.disk_write_bps));
+            let net = if net_available { format!("in {}  out {}", rate(last.net_rx_bps), rate(last.net_tx_bps)) } else { "not available".into() };
+            let cpu_text = format!("{:.0} %", last.cpu_percent);
+            let graphs: [(&str, &str, Vec<(&[f32], Color32)>, f32); 4] = [
+                ("CPU", &cpu_text, vec![(&cpu[..], Palette::ACCENT)], 100.0),
+                ("Memory", &memory, vec![(&mem[..], Palette::ACCENT)], mem_max),
+                ("Disk", &disk, vec![(&rd[..], Palette::ACCENT), (&wr[..], WRITE_COLOR)], peak(&[&rd, &wr], 1.0e6)),
+                ("Network", &net, vec![(&rx[..], Palette::ACCENT), (&tx[..], WRITE_COLOR)], peak(&[&rx, &tx], 1.0e5)),
+            ];
+            // Four in a row, two by two in a narrow window.
+            let per_row = if ui.available_width() >= 620.0 { 4 } else { 2 };
+            for (i, row) in graphs.chunks(per_row).enumerate() {
+                if i > 0 {
+                    ui.add_space(6.0);
+                }
+                ui.columns(per_row, |cols| {
+                    for (ui, (name, value, series, max)) in cols.iter_mut().zip(row) {
+                        graph(ui, name, value, series, *max);
+                    }
+                });
+            }
         });
         ui.add_space(8.0);
         ctx.request_repaint_after(Duration::from_secs(1));

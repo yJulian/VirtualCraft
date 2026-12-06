@@ -45,7 +45,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("VirtualCraft")
             .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([900.0, 560.0])
+            .with_min_inner_size([640.0, 460.0])
             // The app draws its own title bar (see chrome.rs).
             .with_decorations(false)
             .with_drag_and_drop(true)
@@ -538,7 +538,9 @@ impl App {
         egui::SidePanel::left("vm-list")
             .resizable(true)
             .default_width(280.0)
-            .min_width(230.0)
+            .min_width(190.0)
+            // A narrow window keeps most of its width for the VM.
+            .max_width((ctx.screen_rect().width() * 0.4).max(190.0))
             .frame(egui::Frame::new().fill(chrome::Palette::BG).inner_margin(egui::Margin { left: 10, right: 10, top: 10, bottom: 6 }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -693,7 +695,7 @@ impl App {
         let running = matches!(state, VmState::Running);
         let paused = matches!(state, VmState::Paused);
         let busy = self.jobs.iter().any(|j| j.title.contains(&format!("“{}”", vm.config.name)));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // Power: the one main action first, accent-colored.
             if !active {
                 if ui
@@ -726,7 +728,7 @@ impl App {
                     self.confirm = Some(Confirm::PowerOff { root: vm.root.clone(), name: vm.config.name.clone() });
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut more = |ui: &mut egui::Ui| {
                 ui.menu_button("More …", |ui| {
                     if ui.add_enabled(!active, egui::Button::new("Export as package …")).on_hover_text("Save as a portable .vcraft package").clicked() {
                         ui.close_menu();
@@ -752,7 +754,17 @@ impl App {
                 })
                 .response
                 .on_hover_text("More actions");
-            });
+            };
+            // Pushed to the right end of the row when it fits there; otherwise
+            // the wrapping row takes it to the next line.
+            // `available_width` is the whole row in a wrapping layout: take what is left of it.
+            let room = ui.max_rect().right() - ui.cursor().left();
+            if room > 150.0 {
+                let height = ui.spacing().interact_size.y;
+                ui.allocate_ui_with_layout(egui::vec2(room - 8.0, height), egui::Layout::right_to_left(egui::Align::Center), |ui| more(ui));
+            } else {
+                more(ui);
+            }
         });
     }
 
@@ -782,15 +794,22 @@ impl App {
                 ("Memory", format_size(c.hardware.memory_mib << 20)),
                 ("Disk usage", format_size(disk_total)),
             ];
-            ui.columns(stats.len(), |cols| {
-                for (ui, (k, v)) in cols.iter_mut().zip(stats) {
-                    chrome::card_frame(ui).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(k).small().color(weak));
-                        ui.label(RichText::new(v).size(18.0).strong());
-                    });
+            // Four in a row, two by two when the window is narrow.
+            let per_row = if ui.available_width() >= 620.0 { 4 } else { 2 };
+            for (i, row) in stats.chunks(per_row).enumerate() {
+                if i > 0 {
+                    ui.add_space(8.0);
                 }
-            });
+                ui.columns(per_row, |cols| {
+                    for (ui, (k, v)) in cols.iter_mut().zip(row) {
+                        chrome::card_frame(ui).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(*k).small().color(weak));
+                            ui.label(RichText::new(v).size(18.0).strong());
+                        });
+                    }
+                });
+            }
             ui.add_space(10.0);
             self.usage.card(ui, vm, state);
 
@@ -840,8 +859,8 @@ impl App {
                 format!("{} · current state builds on “{current}”", tree.snapshots.len())
             });
 
-            ui.columns(2, |cols| {
-                card(&mut cols[0], "Hardware", None, |ui| {
+            let mut hardware = |ui: &mut egui::Ui| {
+                card(ui, "Hardware", None, |ui| {
                     let mut display = c.display.mode.label().to_string();
                     if !c.is_headless() {
                         display = format!("{} · {}{}", display, c.display.adapter.label(), if c.display.accel3d { " · 3D" } else { "" });
@@ -852,41 +871,65 @@ impl App {
                         ("GPU", c.hardware.gpu.label().into()),
                         ("Network", c.network.mode.label().into()),
                         ("Backend", c.backend.kind.label().into()),
-                        ("Will start with", will_start),
+                        ("Will start with", will_start.clone()),
                     ]);
                     if ui.link(RichText::new("Edit settings").color(chrome::Palette::ACCENT)).clicked() {
                         goto = Some(Tab::Settings);
                     }
-                });
-                cols[0].add_space(10.0);
-                card(&mut cols[0], "Bundle", None, |ui| {
+                })
+            };
+            let bundle = |ui: &mut egui::Ui| {
+                card(ui, "Bundle", None, |ui| {
                     let mut rows = vec![
                         ("Created", c.created.with_timezone(&chrono_local()).format("%Y-%m-%d %H:%M").to_string()),
                         ("Location", vm.root.display().to_string()),
                         ("ID", c.id.to_string()),
                     ];
-                    if let Some(s) = snapshots {
-                        rows.push(("Snapshots", s));
+                    if let Some(s) = &snapshots {
+                        rows.push(("Snapshots", s.clone()));
                     }
                     kv_grid(ui, "ov-bundle", rows);
                     if ui.link(RichText::new("Show in folder").color(chrome::Palette::ACCENT)).clicked() {
                         open_in_file_manager(&vm.root);
                     }
-                });
-
-                card(&mut cols[1], "Boot", None, |ui| kv_grid(ui, "ov-boot", boot));
-                cols[1].add_space(10.0);
-                card(&mut cols[1], "Storage", None, |ui| {
+                })
+            };
+            let boot_card = |ui: &mut egui::Ui| card(ui, "Boot", None, |ui| kv_grid(ui, "ov-boot", boot.clone()));
+            let storage = |ui: &mut egui::Ui| {
+                card(ui, "Storage", None, |ui| {
                     if disks.is_empty() {
                         ui.label(RichText::new("No disks attached").color(weak));
                     }
-                    for (name, detail) in disks {
+                    for (name, detail) in &disks {
                         ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
                         ui.label(RichText::new(detail).small().color(weak));
                         ui.add_space(4.0);
                     }
+                })
+            };
+            // Two columns when there is room, one below the other otherwise.
+            if ui.available_width() >= 760.0 {
+                ui.columns(2, |cols| {
+                    hardware(&mut cols[0]);
+                    cols[0].add_space(10.0);
+                    bundle(&mut cols[0]);
+                    boot_card(&mut cols[1]);
+                    cols[1].add_space(10.0);
+                    storage(&mut cols[1]);
                 });
-            });
+            } else {
+                for (i, part) in [0, 1, 2, 3].into_iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(10.0);
+                    }
+                    match part {
+                        0 => hardware(ui),
+                        1 => boot_card(ui),
+                        2 => storage(ui),
+                        _ => bundle(ui),
+                    }
+                }
+            }
         });
         if let Some(t) = goto {
             self.tab = t;
@@ -999,7 +1042,11 @@ impl App {
                 (Tab::Snapshots, "Snapshots".to_string()),
                 (Tab::Logs, "Logs".to_string()),
             ];
-            tab_bar(ui, &mut self.tab, &tabs);
+            // A narrow window scrolls the tabs sideways instead of cutting them off.
+            egui::ScrollArea::horizontal()
+                .id_salt("tabs")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| tab_bar(ui, &mut self.tab, &tabs));
             ui.add_space(8.0);
 
             // Display session only while the tab is visible and the VM runs.

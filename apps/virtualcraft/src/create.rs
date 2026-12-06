@@ -264,6 +264,8 @@ pub struct CreateDialog {
     resolving: Option<(&'static Entry, Receiver<Result<Resolved, String>>)>,
     /// Images whose download was started from this dialog (id, final path).
     downloading: Vec<ActiveDownload>,
+    /// Side padding of the page (the footer line spans it).
+    pad_x: f32,
     easy: Easy,
 }
 
@@ -279,9 +281,13 @@ struct Easy {
     host: HostDefaults,
 }
 
+/// Largest size of the wizard; it shrinks with the window.
 const WIDTH: f32 = 900.0;
 const HEIGHT: f32 = 600.0;
 const NAV_WIDTH: f32 = 220.0;
+/// Below this width the navigation shows only the step numbers.
+const COMPACT_WIDTH: f32 = 760.0;
+const NAV_WIDTH_COMPACT: f32 = 64.0;
 const ERROR: Color32 = Color32::from_rgb(235, 110, 100);
 const GOOD: Color32 = Color32::from_rgb(110, 190, 120);
 const WEAK: Color32 = Color32::from_gray(140);
@@ -333,6 +339,7 @@ impl CreateDialog {
             catalog_checked: Instant::now(),
             resolving: None,
             downloading: Vec::new(),
+            pad_x: 28.0,
             easy: Easy {
                 choice: None,
                 user: String::new(),
@@ -739,8 +746,13 @@ impl CreateDialog {
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(150))
             .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(WIDTH, HEIGHT), Sense::hover());
-                let nav = Rect::from_min_size(rect.min, Vec2::new(NAV_WIDTH, HEIGHT));
+                let screen = ui.ctx().screen_rect();
+                let width = (screen.width() - 32.0).clamp(480.0, WIDTH);
+                let height = (screen.height() - 32.0).clamp(380.0, HEIGHT);
+                let compact = width < COMPACT_WIDTH;
+                let nav_width = if compact { NAV_WIDTH_COMPACT } else { NAV_WIDTH };
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                let nav = Rect::from_min_size(rect.min, Vec2::new(nav_width, height));
                 let body = Rect::from_min_max(Pos2::new(nav.max.x, rect.min.y), rect.max);
                 let corners = egui::CornerRadius { nw: 12, sw: 12, ne: 0, se: 0 };
                 ui.painter().rect_filled(nav, corners, Palette::TITLE);
@@ -748,9 +760,11 @@ impl CreateDialog {
 
                 let mut nav_ui =
                     ui.new_child(UiBuilder::new().max_rect(nav.shrink2(Vec2::new(12.0, 18.0))).layout(Layout::top_down(Align::Min)));
-                self.nav(&mut nav_ui);
+                self.nav(&mut nav_ui, compact);
+                let pad = if compact { Vec2::new(18.0, 18.0) } else { Vec2::new(28.0, 22.0) };
+                self.pad_x = pad.x;
                 let mut body_ui =
-                    ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(28.0, 22.0))).layout(Layout::top_down(Align::Min)));
+                    ui.new_child(UiBuilder::new().max_rect(body.shrink2(pad)).layout(Layout::top_down(Align::Min)));
                 self.body(&mut body_ui, &mut outcome);
             });
         if resp.is_top_modal && !resp.any_popup_open {
@@ -768,11 +782,16 @@ impl CreateDialog {
 
     // ------------------------------------------------------------- frame
 
-    fn nav(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            chrome::logo(ui, 22.0);
-            ui.label(RichText::new("New virtual machine").strong().size(14.5));
-        });
+    /// The step list; `compact` shows only the numbers (title on hover).
+    fn nav(&mut self, ui: &mut egui::Ui, compact: bool) {
+        if compact {
+            ui.vertical_centered(|ui| chrome::logo(ui, 22.0));
+        } else {
+            ui.horizontal(|ui| {
+                chrome::logo(ui, 22.0);
+                ui.label(RichText::new("New virtual machine").strong().size(14.5));
+            });
+        }
         ui.add_space(22.0);
         let steps = self.steps();
         let cur = self.index();
@@ -784,13 +803,17 @@ impl CreateDialog {
             if reachable && i != cur {
                 resp = resp.on_hover_cursor(CursorIcon::PointingHand);
             }
+            if compact {
+                let summary = self.step_summary(*s);
+                resp = resp.on_hover_text(if summary.is_empty() { s.title().to_string() } else { format!("{} – {summary}", s.title()) });
+            }
             let p = ui.painter().with_clip_rect(rect);
             if i == cur {
                 p.rect_filled(rect, 8.0, Palette::ACCENT.gamma_multiply(0.16));
             } else if resp.hovered() && reachable {
                 p.rect_filled(rect, 8.0, Color32::from_white_alpha(8));
             }
-            let c = Pos2::new(rect.min.x + 20.0, rect.center().y);
+            let c = if compact { rect.center() } else { Pos2::new(rect.min.x + 20.0, rect.center().y) };
             let done = i != cur && i <= self.reached && self.template.is_some() && self.validate(*s).is_ok();
             let (mark, mark_color) = if i == cur {
                 p.circle_filled(c, 12.0, Palette::ACCENT);
@@ -803,19 +826,26 @@ impl CreateDialog {
                 ((i + 1).to_string(), Color32::from_gray(140))
             };
             p.text(c, Align2::CENTER_CENTER, mark, FontId::proportional(12.0), mark_color);
+            if resp.clicked() && reachable {
+                go = Some(*s);
+            }
+            if compact {
+                ui.add_space(2.0);
+                continue;
+            }
             let tx = rect.min.x + 42.0;
             let title_color = if i == cur || reachable { Palette::TEXT } else { Color32::from_gray(130) };
             let summary = self.step_summary(*s);
             let ty = if summary.is_empty() { c.y } else { c.y - 8.0 };
             p.text(Pos2::new(tx, ty), Align2::LEFT_CENTER, s.title(), FontId::proportional(14.0), title_color);
             p.text(Pos2::new(tx, c.y + 9.0), Align2::LEFT_CENTER, summary, FontId::proportional(11.5), WEAK);
-            if resp.clicked() && reachable {
-                go = Some(*s);
-            }
             ui.add_space(2.0);
         }
         if let Some(s) = go {
             self.go_to(s);
+        }
+        if compact {
+            return;
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.label(RichText::new("Enter: next · Esc: cancel\nDrop an ISO or disk image\nonto the window to use it.").small().color(WEAK));
@@ -889,7 +919,7 @@ impl CreateDialog {
         }
 
         ui.painter().hline(
-            (full.min.x - 28.0)..=(full.max.x + 28.0),
+            (full.min.x - self.pad_x)..=(full.max.x + self.pad_x),
             footer.min.y - 8.0,
             Stroke::new(1.0_f32, Palette::BORDER),
         );
@@ -924,9 +954,9 @@ impl CreateDialog {
         let mut next = false;
         for (title, list) in groups {
             section(ui, title);
-            let w = (ui.available_width() - 2.0 * 10.0) / 3.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+            let w = tile_width(ui, 3, 200.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(10.0);
                 for t in list {
                     let r = tile(ui, Vec2::new(w, 76.0), self.template == Some(*t), t.icon(), t.title(), t.subtitle());
                     if r.clicked() {
@@ -1031,12 +1061,12 @@ impl CreateDialog {
         let current = opt_path(&self.req.iso);
         let busy = self.resolving.as_ref().map(|(e, _)| e.id);
         ui.add_space(8.0);
-        let w = (ui.available_width() - 10.0) / 2.0;
+        let w = tile_width(ui, 2, 240.0);
         let mut picked = None;
-        for pair in entries.chunks(2) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                for (e, have) in pair {
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(10.0);
+                for (e, have) in &entries {
                     let active = self.downloading.iter().find(|d| d.id == e.id);
                     let downloading = active.map(|d| &d.path);
                     let status = if busy == Some(e.id) {
@@ -1060,7 +1090,6 @@ impl CreateDialog {
                     }
                 }
             });
-            ui.add_space(2.0);
         }
         if let Some((e, have, downloading)) = picked {
             if let Some(p) = have.or(downloading) {
@@ -1104,9 +1133,9 @@ impl CreateDialog {
         });
 
         section(ui, "Display");
-        let w = (ui.available_width() - 10.0) / 2.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+        let w = tile_width(ui, 2, 220.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(10.0);
             if tile(ui, Vec2::new(w, 62.0), !r.headless, Icon::Monitor, "Graphical", "Screen, keyboard and mouse").clicked() {
                 r.headless = false;
             }
@@ -1181,10 +1210,10 @@ impl CreateDialog {
 
     fn page_storage(&mut self, ui: &mut egui::Ui) {
         let r = &mut self.req;
-        let w = (ui.available_width() - 2.0 * 10.0) / 3.0;
+        let w = tile_width(ui, 3, 190.0);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(10.0);
             for (choice, icon, title, sub) in [
                 (DiskChoice::New, Icon::Drive, "New disk", "Empty disk to install to"),
                 (DiskChoice::Existing, Icon::Drive, "Existing image", "Use a disk image file"),
@@ -1420,6 +1449,15 @@ fn file_field(ui: &mut egui::Ui, value: &mut String, filter: Option<(&str, &[&st
         };
     }
     changed
+}
+
+/// Width of tiles in a wrapping row: as many columns (up to `max_cols`) as
+/// fit with at least `min` each, sharing the width evenly.
+fn tile_width(ui: &egui::Ui, max_cols: usize, min: f32) -> f32 {
+    let gap = 10.0;
+    let avail = ui.available_width();
+    let cols = (((avail + gap) / (min + gap)).floor() as usize).clamp(1, max_cols);
+    ((avail - gap * (cols as f32 - 1.0)) / cols as f32 - 0.5).max(60.0)
 }
 
 /// A selectable tile with icon, title and a line of text.

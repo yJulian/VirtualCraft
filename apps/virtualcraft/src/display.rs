@@ -477,7 +477,8 @@ impl DisplayView {
     fn toolbar(&mut self, ui: &mut egui::Ui, size: Option<(u32, u32)>) {
         let ctx = ui.ctx().clone();
         let before = (self.zoom, self.auto_resize);
-        ui.horizontal(|ui| {
+        // Wraps into a second row in a narrow window.
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Ctrl+Alt+Del").on_hover_text("Send Ctrl+Alt+Del to the VM").clicked() {
                 self.send_ctrl_alt_del();
             }
@@ -542,9 +543,9 @@ impl DisplayView {
             }
             ui.separator();
             if self.capture {
-                ui.label(RichText::new("Input goes to the VM – press Ctrl+Alt to release").color(Color32::from_rgb(230, 160, 40)));
+                ui.add(egui::Label::new(RichText::new("Input goes to the VM – press Ctrl+Alt to release").color(Color32::from_rgb(230, 160, 40))).truncate());
             } else {
-                ui.label(RichText::new("Click the display to send keyboard and mouse to the VM").weak());
+                ui.add(egui::Label::new(RichText::new("Click the display to send keyboard and mouse to the VM").weak()).truncate());
             }
         });
         if (self.zoom, self.auto_resize) != before {
