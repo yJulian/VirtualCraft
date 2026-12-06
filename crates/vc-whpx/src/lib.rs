@@ -77,6 +77,8 @@ mod fw_cfg;
 #[cfg(windows)]
 pub mod nat;
 #[cfg(windows)]
+pub mod bridge;
+#[cfg(windows)]
 pub mod pci;
 pub mod screen;
 #[cfg(windows)]

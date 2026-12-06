@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use vc_core::runtime::{self, Launch, Ports};
 use vc_core::{
-    AcceleratorStatus, Backend, BackendInfo, BackendKind, Firmware, NetworkMode, Protocol, StartOptions,
+    AcceleratorStatus, Backend, BackendInfo, BackendKind, Firmware, NetworkMode, StartOptions,
     VmBundle,
 };
 
@@ -156,8 +156,14 @@ impl Backend for NativeBackend {
 pub fn native_notes(vm: &VmBundle) -> Vec<String> {
     let mut notes = Vec::new();
     let cfg = &vm.config;
-    if cfg.network.mode == NetworkMode::User && cfg.network.forwards.iter().any(|f| f.protocol == Protocol::Udp) {
-        notes.push("UDP port forwards are not supported natively yet (TCP only)".into());
+    if cfg.network.mode == NetworkMode::Bridged {
+        #[cfg(windows)]
+        if !crate::bridge::npcap_installed() {
+            notes.push("Bridged networking needs Npcap (https://npcap.com)".into());
+        }
+        if !cfg.network.forwards.is_empty() {
+            notes.push("Port forwards only apply to NAT networking".into());
+        }
     }
     if cfg.boot.iso.is_some() && cfg.boot.kernel.is_some() {
         notes.push("The ISO image is ignored for native kernel boot".into());

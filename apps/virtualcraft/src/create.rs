@@ -59,6 +59,7 @@ pub struct CreateRequest {
     pub firmware: Firmware,
     pub gpu: GpuMode,
     pub network: NetworkMode,
+    pub bridge_adapter: Option<String>,
     pub location: String,
 }
 
@@ -268,6 +269,7 @@ impl CreateDialog {
                 firmware: Firmware::Uefi,
                 gpu: GpuMode::None,
                 network: NetworkMode::User,
+                bridge_adapter: None,
                 location: vm_dir.display().to_string(),
             },
             template: None,
@@ -906,11 +908,21 @@ impl CreateDialog {
 
         section(ui, "Network");
         ui.horizontal(|ui| {
-            segmented(ui, &mut r.network, &[(NetworkMode::User, "NAT"), (NetworkMode::None, "No network")]);
+            segmented(
+                ui,
+                &mut r.network,
+                &[(NetworkMode::User, "NAT"), (NetworkMode::Bridged, "Bridged"), (NetworkMode::None, "No network")],
+            );
             if r.network == NetworkMode::User {
                 ui.label(RichText::new("Internet through the host, DHCP").color(WEAK));
             }
         });
+        if r.network == NetworkMode::Bridged {
+            crate::bridge_ui::adapter_picker(ui, "create-bridge", &mut r.bridge_adapter);
+            if r.backend == BackendKind::Qemu || r.backend == BackendKind::HyperV {
+                ui.label(RichText::new("Bridged networking needs the native backend.").small().color(WEAK));
+            }
+        }
 
         ui.add_space(10.0);
         egui::CollapsingHeader::new("Advanced").id_salt("create-advanced").show(ui, |ui| {
@@ -1362,6 +1374,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
     // "Auto" picks the native backend whenever it can run the VM.
     cfg.backend.kind = req.backend;
     cfg.network.mode = req.network;
+    cfg.network.bridge_adapter = if req.network == NetworkMode::Bridged { req.bridge_adapter.clone() } else { None };
     match req.mode {
         BootMode::Kernel => {
             cfg.boot.cmdline = req.cmdline.trim().to_string();

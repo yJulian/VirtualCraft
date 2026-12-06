@@ -162,6 +162,7 @@ labeled_enum! {
 labeled_enum! {
     pub enum NetworkMode {
         User => ("user", "NAT (User-Mode)"),
+        Bridged => ("bridged", "Bridged (host adapter)"),
         None => ("none", "No network"),
     }
     default = User
@@ -372,6 +373,9 @@ pub struct Network {
     pub model: NicModel,
     #[serde(default, rename = "forward")]
     pub forwards: Vec<PortForward>,
+    /// Host adapter for `Bridged` (Npcap device name, e.g. `\Device\NPF_{GUID}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_adapter: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

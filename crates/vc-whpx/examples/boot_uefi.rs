@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetSpec, NicModel, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
+    use vc_whpx::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 
     let args: Vec<String> = std::env::args().collect();
     // "bios" instead of the OVMF code: boot the bundled SeaBIOS (IDE for
@@ -198,6 +198,8 @@ fn main() -> anyhow::Result<()> {
             network: env("VC_NET").map(|_| NetSpec {
                 mac: [0x52, 0x54, 0, 0x12, 0x34, 0x57],
                 tcp_forwards: vec![],
+                udp_forwards: vec![],
+                backend: NetBackend::Nat,
                 model: if env("VC_NIC").as_deref() == Some("e1000") { NicModel::E1000 } else { NicModel::VirtioNet },
             }),
             rtc_utc_offset: 0,
