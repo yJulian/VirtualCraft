@@ -999,10 +999,15 @@ impl Vm {
 
     /// Copies the current picture as RGBA.
     pub fn framebuffer_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.framebuffer_rgba_with_cursor(true)
+    }
+
+    /// [`Vm::framebuffer_rgba`], the SVGA hardware cursor drawn in or not.
+    pub fn framebuffer_rgba_with_cursor(&self, cursor: bool) -> Option<(u32, u32, Vec<u8>)> {
         match &self.display {
             Display::None => None,
             Display::Vga(vga) => vga.lock().unwrap().snapshot(),
-            Display::Svga(svga) => svga.lock().unwrap().snapshot(),
+            Display::Svga(svga) => svga.lock().unwrap().snapshot_with_cursor(cursor),
             Display::Linear(fb) => {
                 let mut data = vec![0u8; fb.size() as usize];
                 self.shared.mem.read(fb.base, &mut data).ok()?;
@@ -1077,6 +1082,11 @@ impl Vm {
         let rpc = self.shared.guest_rpc.lock().unwrap();
         let (serial, text) = rpc.clipboard_get();
         (serial, text.to_string(), rpc.clipboard_supported())
+    }
+
+    /// Counts the guest-side clipboard changes (cheap, no text copy).
+    pub fn clipboard_serial(&self) -> u64 {
+        self.shared.guest_rpc.lock().unwrap().clipboard_get().0
     }
 
     /// Puts text on the guest clipboard; false if no guest agent takes it.

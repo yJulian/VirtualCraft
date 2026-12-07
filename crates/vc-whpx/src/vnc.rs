@@ -4,13 +4,19 @@
 //! * Security: None (only on loopback) or VNC Authentication (DES
 //!   challenge/response, see [`vnc_encrypt`]); passwords are cut to 8 bytes
 //!   by the protocol.
-//! * Encodings: Raw and ZRLE (zlib, one stream per connection), plus the
-//!   DesktopSize pseudo-encoding for resolution changes. Any true-colour
-//!   pixel format of 8, 16 or 32 bits is converted on the fly.
+//! * Encodings: Raw and ZRLE (zlib, one stream per connection; solid,
+//!   packed-palette, plain-RLE and palette-RLE tiles, whichever is smallest),
+//!   CopyRect for vertical scrolling, and the pseudo-encodings DesktopSize,
+//!   ExtendedDesktopSize (a client's `SetDesktopSize` asks the guest to
+//!   change its resolution), Cursor (the SVGA hardware cursor shape; clients
+//!   without it get the cursor drawn into the picture) and the Extended
+//!   Clipboard (UTF-8; plain Latin-1 `ServerCutText` otherwise). Any
+//!   true-colour pixel format of 8, 16 or 32 bits is converted on the fly;
+//!   a colour-map format gets BGR233 with the matching colour map.
 //! * Updates are pull-based like the protocol: a client that has a request
 //!   pending is served from a diff against what it was already sent, so
-//!   idle screens cost nothing on the wire. The hardware cursor is part of
-//!   the picture (no Cursor pseudo-encoding).
+//!   idle screens cost nothing on the wire. The display code has no dirty
+//!   notification, so a pending request is polled every [`POLL`].
 //! * Keys arrive as X11 keysyms and are mapped to physical PC keys for a
 //!   US layout ([`keysym_to_qcode`]); the guest's own keyboard layout then
 //!   decides which character comes out.
@@ -29,11 +35,69 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// The hardware cursor, which is *not* part of `rgba`; `None` for a
+    /// display without one (the guest then draws its pointer into the picture).
+    pub cursor: Option<CursorImage>,
+}
+
+/// The shape and place of a hardware cursor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CursorImage {
+    pub visible: bool,
+    /// Top-left corner of the image on the picture (may be negative).
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    /// Changes whenever the image changes.
+    pub serial: u32,
+    /// Premultiplied RGBA, `width * height`.
+    pub rgba: Vec<u8>,
+}
+
+impl Frame {
+    /// Identifies the cursor shape to show; `None` = no cursor.
+    fn cursor_key(&self) -> Option<u32> {
+        self.cursor.as_ref().filter(|c| c.visible && c.width > 0 && c.height > 0 && c.rgba.len() >= (c.width * c.height * 4) as usize).map(|c| c.serial)
+    }
+
+    /// A copy with the cursor drawn into the picture.
+    fn with_cursor_drawn(&self) -> Frame {
+        let mut rgba = self.rgba.clone();
+        if let (Some(c), Some(_)) = (&self.cursor, self.cursor_key()) {
+            for cy in 0..c.height as i32 {
+                let y = c.y + cy;
+                if y < 0 || y >= self.height as i32 {
+                    continue;
+                }
+                for cx in 0..c.width as i32 {
+                    let x = c.x + cx;
+                    if x < 0 || x >= self.width as i32 {
+                        continue;
+                    }
+                    let src = &c.rgba[((cy as u32 * c.width + cx as u32) * 4) as usize..][..4];
+                    let a = src[3] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let dst = &mut rgba[(y as usize * self.width as usize + x as usize) * 4..][..3];
+                    for i in 0..3 {
+                        // premultiplied "over"
+                        dst[i] = (src[i] as u32 + dst[i] as u32 * (255 - a) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+        Frame { width: self.width, height: self.height, rgba, cursor: None }
+    }
 }
 
 /// What the server needs from the machine it exposes.
 pub trait VncHost: Send + Sync + 'static {
-    /// The current picture; `None` while there is none (VM restarting, no display).
+    /// The current picture without the hardware cursor; `None` while there
+    /// is none (VM restarting, no display).
     fn frame(&self) -> Option<Frame>;
     /// A physical key (QEMU qcode name, see `keymap`) went down or up.
     fn key(&self, qcode: &str, down: bool);
@@ -42,6 +106,18 @@ pub trait VncHost: Send + Sync + 'static {
     fn pointer(&self, x: f64, y: f64, buttons: u8, wheel: i32);
     /// The client's clipboard text.
     fn clipboard(&self, text: &str);
+    /// Asks the guest for this resolution; false if nothing in it takes such requests.
+    fn resize(&self, _width: u32, _height: u32) -> bool {
+        false
+    }
+    /// Grows whenever the guest's clipboard changed (not for [`VncHost::clipboard`]).
+    fn clipboard_serial(&self) -> u64 {
+        0
+    }
+    /// The guest's clipboard text.
+    fn clipboard_text(&self) -> String {
+        String::new()
+    }
 }
 
 pub struct VncOptions {
@@ -66,12 +142,13 @@ pub fn serve(listener: TcpListener, host: Arc<dyn VncHost>, opts: VncOptions) ->
         host,
         name: opts.name,
         password: opts.password.filter(|p| !p.is_empty()),
-        cache: Mutex::new((Instant::now(), None)),
+        cache: Mutex::new(Cache { at: Instant::now(), base: None, drawn: None }),
         clients: AtomicUsize::new(0),
     });
     std::thread::Builder::new().name("vnc".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
             if ctx.clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
+                let _ = std::thread::Builder::new().name("vnc-refuse".into()).spawn(move || refuse(stream, "Too many connections"));
                 continue;
             }
             ctx.clients.fetch_add(1, Ordering::SeqCst);
@@ -88,24 +165,60 @@ pub fn serve(listener: TcpListener, host: Arc<dyn VncHost>, opts: VncOptions) ->
     Ok(())
 }
 
+/// Turns a client away the way the protocol wants it: after the version
+/// exchange, a security-type list of length 0 and a reason.
+fn refuse(mut s: TcpStream, why: &str) {
+    let _ = (|| -> Result<()> {
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        s.set_write_timeout(Some(Duration::from_secs(3)))?;
+        s.write_all(b"RFB 003.008\n")?;
+        let v = read_n(&mut s, 12)?;
+        let mut m = Vec::new();
+        if v.starts_with(b"RFB 003.00") && v[10] == b'3' {
+            // 3.3 has no list: security type 0 = invalid, then the reason.
+            m.extend_from_slice(&0u32.to_be_bytes());
+        } else {
+            m.push(0);
+        }
+        m.extend_from_slice(&(why.len() as u32).to_be_bytes());
+        m.extend_from_slice(why.as_bytes());
+        s.write_all(&m)?;
+        Ok(())
+    })();
+    let _ = s.shutdown(Shutdown::Both);
+}
+
 struct Ctx {
     host: Arc<dyn VncHost>,
     name: String,
     password: Option<String>,
-    cache: Mutex<(Instant, Option<Arc<Frame>>)>,
+    cache: Mutex<Cache>,
     clients: AtomicUsize,
+}
+
+struct Cache {
+    at: Instant,
+    base: Option<Arc<Frame>>,
+    /// `base` with the cursor drawn in, made when a client needs it.
+    drawn: Option<Arc<Frame>>,
 }
 
 impl Ctx {
     /// The picture, re-read at most every [`FRAME_MAX_AGE`] however many
-    /// clients ask.
-    fn frame(&self) -> Option<Arc<Frame>> {
+    /// clients ask; `draw_cursor` for clients that cannot show the cursor
+    /// themselves.
+    fn frame(&self, draw_cursor: bool) -> Option<Arc<Frame>> {
         let mut c = self.cache.lock().unwrap();
-        if c.1.is_none() || c.0.elapsed() > FRAME_MAX_AGE {
-            c.1 = self.host.frame().map(Arc::new);
-            c.0 = Instant::now();
+        if c.base.is_none() || c.at.elapsed() > FRAME_MAX_AGE {
+            c.base = self.host.frame().map(Arc::new);
+            c.drawn = None;
+            c.at = Instant::now();
         }
-        c.1.clone()
+        let base = c.base.clone()?;
+        if !draw_cursor || base.cursor_key().is_none() {
+            return Some(base);
+        }
+        Some(c.drawn.get_or_insert_with(|| Arc::new(base.with_cursor_drawn())).clone())
     }
 }
 
@@ -328,8 +441,30 @@ struct PixFmt {
 /// endian: bytes R, G, B, X).
 const NATIVE: PixFmt = PixFmt { bpp: 32, depth: 24, big_endian: false, max: [255; 3], shift: [0, 8, 16] };
 
+/// What colour-map clients get: 8 bits, red in bits 0-2, green 3-5, blue 6-7.
+const BGR233: PixFmt = PixFmt { bpp: 8, depth: 8, big_endian: false, max: [7, 7, 3], shift: [0, 3, 6] };
+
+/// `SetColourMapEntries` with the 256 colours of [`BGR233`].
+fn bgr233_colour_map() -> Vec<u8> {
+    let mut m = vec![1, 0, 0, 0, 1, 0];
+    for i in 0..256u32 {
+        for (v, max) in [(i & 7, 7), ((i >> 3) & 7, 7), ((i >> 6) & 3, 3)] {
+            m.extend_from_slice(&((v * 65535 / max) as u16).to_be_bytes());
+        }
+    }
+    m
+}
+
 impl PixFmt {
-    fn parse(b: &[u8]) -> Result<Self> {
+    /// The client's format and whether it is a colour-map one, which gets
+    /// [`BGR233`] and a matching colour map.
+    fn parse(b: &[u8]) -> Result<(Self, bool)> {
+        if b[3] == 0 {
+            if b[0] != 8 {
+                bail!("client wants a {}-bit colour-map pixel format; only 8 bits can be served", b[0]);
+            }
+            return Ok((BGR233, true));
+        }
         let be16 = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
         let f = PixFmt {
             bpp: b[0],
@@ -338,16 +473,13 @@ impl PixFmt {
             max: [be16(4), be16(6), be16(8)],
             shift: [b[10], b[11], b[12]],
         };
-        if b[3] == 0 {
-            bail!("client wants a colour-map pixel format, which is not supported");
-        }
         if ![8, 16, 32].contains(&f.bpp) {
             bail!("unsupported pixel size {} bits", f.bpp);
         }
         if f.max.iter().any(|m| *m == 0 || *m > 255) || f.shift.iter().any(|s| *s >= f.bpp) {
             bail!("unsupported pixel format");
         }
-        Ok(f)
+        Ok((f, false))
     }
 
     fn encode(&self, out: &mut [u8; 16]) {
@@ -420,6 +552,7 @@ impl R {
     }
 }
 
+#[cfg(test)]
 fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 3] {
     let i = (y as usize * frame.width as usize + x as usize) * 4;
     [frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]
@@ -438,57 +571,114 @@ fn encode_raw(frame: &Frame, r: R, fmt: &PixFmt, out: &mut Vec<u8>) {
     }
 }
 
+/// Number of bytes the run length `len` (>= 1) takes in RLE data.
+fn rl_len(len: usize) -> usize {
+    (len - 1) / 255 + 1
+}
+
+fn put_rl(out: &mut Vec<u8>, len: usize) {
+    let mut l = len - 1;
+    while l >= 255 {
+        out.push(255);
+        l -= 255;
+    }
+    out.push(l as u8);
+}
+
 /// ZRLE data before compression: 64×64 tiles as solid colour, packed
-/// palette (2-16 colours) or raw CPIXELs.
+/// palette (2-16 colours), plain RLE, palette RLE or raw CPIXELs, whichever
+/// comes out smallest.
 fn encode_zrle_tiles(frame: &Frame, r: R, fmt: &PixFmt, out: &mut Vec<u8>) {
-    let mut tile = Vec::with_capacity(64 * 64);
+    let cp = {
+        let mut t = Vec::new();
+        fmt.put_cpixel(&mut t, 0);
+        t.len()
+    };
+    let mut tile: Vec<u32> = Vec::with_capacity(64 * 64);
+    let mut runs: Vec<(u32, usize)> = Vec::new();
     for ty in (r.y..r.y + r.h).step_by(64) {
         for tx in (r.x..r.x + r.w).step_by(64) {
             let (tw, th) = (64.min(r.x + r.w - tx), 64.min(r.y + r.h - ty));
             tile.clear();
+            runs.clear();
+            for y in ty..ty + th {
+                let row = &frame.rgba[(y as usize * frame.width as usize + tx as usize) * 4..][..tw as usize * 4];
+                for p in row.chunks_exact(4) {
+                    let v = fmt.pack(p[0], p[1], p[2]);
+                    tile.push(v);
+                    match runs.last_mut() {
+                        Some((last, n)) if *last == v => *n += 1,
+                        _ => runs.push((v, 1)),
+                    }
+                }
+            }
+            // Palette from the runs; more than 127 colours leave only raw and plain RLE.
             let mut palette: Vec<u32> = Vec::new();
             let mut many = false;
-            for y in ty..ty + th {
-                for x in tx..tx + tw {
-                    let [pr, pg, pb] = pixel(frame, x, y);
-                    let v = fmt.pack(pr, pg, pb);
-                    tile.push(v);
-                    if !many && !palette.contains(&v) {
-                        if palette.len() == 16 {
-                            many = true;
-                        } else {
-                            palette.push(v);
-                        }
+            for (v, _) in &runs {
+                if !palette.contains(v) {
+                    if palette.len() == 127 {
+                        many = true;
+                        break;
                     }
+                    palette.push(*v);
                 }
             }
             if !many && palette.len() == 1 {
                 out.push(1);
                 fmt.put_cpixel(out, palette[0]);
-            } else if !many {
+                continue;
+            }
+            let n = tile.len();
+            let raw_size = 1 + n * cp;
+            let rle_size = 1 + runs.iter().map(|(_, l)| cp + rl_len(*l)).sum::<usize>();
+            let bits = match palette.len() {
+                2 => 1,
+                3..=4 => 2,
+                _ => 4,
+            };
+            let packed_size = (!many && palette.len() <= 16).then(|| 1 + palette.len() * cp + th as usize * (tw as usize * bits).div_ceil(8));
+            let prle_size = (!many).then(|| 1 + palette.len() * cp + runs.iter().map(|(_, l)| if *l == 1 { 1 } else { 1 + rl_len(*l) }).sum::<usize>());
+            let best = [Some(raw_size), Some(rle_size), prle_size, packed_size].into_iter().flatten().min().unwrap();
+            if packed_size == Some(best) {
                 out.push(palette.len() as u8);
                 for p in &palette {
                     fmt.put_cpixel(out, *p);
                 }
-                let bits = match palette.len() {
-                    2 => 1,
-                    3..=4 => 2,
-                    _ => 4,
-                };
                 for row in tile.chunks(tw as usize) {
-                    let (mut acc, mut n) = (0u8, 0);
+                    let (mut acc, mut nbits) = (0u8, 0);
                     for v in row {
                         let idx = palette.iter().position(|p| p == v).unwrap() as u8;
                         acc = (acc << bits) | idx;
-                        n += bits;
-                        if n == 8 {
+                        nbits += bits;
+                        if nbits == 8 {
                             out.push(acc);
-                            (acc, n) = (0, 0);
+                            (acc, nbits) = (0, 0);
                         }
                     }
-                    if n > 0 {
-                        out.push(acc << (8 - n));
+                    if nbits > 0 {
+                        out.push(acc << (8 - nbits));
                     }
+                }
+            } else if prle_size == Some(best) {
+                out.push(128 + palette.len() as u8);
+                for p in &palette {
+                    fmt.put_cpixel(out, *p);
+                }
+                for (v, l) in &runs {
+                    let idx = palette.iter().position(|p| p == v).unwrap() as u8;
+                    if *l == 1 {
+                        out.push(idx);
+                    } else {
+                        out.push(idx | 128);
+                        put_rl(out, *l);
+                    }
+                }
+            } else if rle_size == best {
+                out.push(128);
+                for (v, l) in &runs {
+                    fmt.put_cpixel(out, *v);
+                    put_rl(out, *l);
                 }
             } else {
                 out.push(0);
@@ -526,8 +716,22 @@ struct Request {
 #[derive(Clone, Copy, Default)]
 struct Encodings {
     zrle: bool,
+    copy_rect: bool,
     desktop_size: bool,
+    ext_desktop: bool,
+    cursor: bool,
+    ext_clipboard: bool,
 }
+
+/// A `SetDesktopSize` the guest was asked to follow.
+#[derive(Clone, Copy)]
+struct ResizeWait {
+    since: Instant,
+    target: (u32, u32),
+}
+
+/// How long a resolution request may take before the client is told it failed.
+const RESIZE_WAIT: Duration = Duration::from_secs(4);
 
 struct State {
     fmt: PixFmt,
@@ -536,6 +740,11 @@ struct State {
     /// Size the client believes the screen has (for pointer scaling).
     size: (u32, u32),
     dead: bool,
+    /// Whole messages for the writer to send as soon as it is free.
+    outbox: Vec<Vec<u8>>,
+    resize: Option<ResizeWait>,
+    /// Status of a refused `SetDesktopSize`, for the next update.
+    resize_reply: Option<u32>,
 }
 
 struct Shared {
@@ -546,6 +755,11 @@ struct Shared {
 impl Shared {
     fn kill(&self) {
         self.state.lock().unwrap().dead = true;
+        self.wake.notify_all();
+    }
+
+    fn send(&self, message: Vec<u8>) {
+        self.state.lock().unwrap().outbox.push(message);
         self.wake.notify_all();
     }
 }
@@ -582,7 +796,16 @@ fn client(mut stream: TcpStream, ctx: &Arc<Ctx>) -> Result<()> {
     let (width, height) = handshake(&mut stream, ctx)?;
     stream.set_read_timeout(None)?;
     let shared = Arc::new(Shared {
-        state: Mutex::new(State { fmt: NATIVE, enc: Encodings::default(), request: None, size: (width, height), dead: false }),
+        state: Mutex::new(State {
+            fmt: NATIVE,
+            enc: Encodings::default(),
+            request: None,
+            size: (width, height),
+            dead: false,
+            outbox: Vec::new(),
+            resize: None,
+            resize_reply: None,
+        }),
         wake: Condvar::new(),
     });
     let reader = {
@@ -653,7 +876,7 @@ fn handshake(s: &mut TcpStream, ctx: &Ctx) -> Result<(u32, u32)> {
     read_u8(s)?; // ClientInit: shared flag - every client shares
     let mut frame = None;
     for _ in 0..50 {
-        frame = ctx.frame();
+        frame = ctx.frame(false);
         if frame.is_some() {
             break;
         }
@@ -672,11 +895,95 @@ fn handshake(s: &mut TcpStream, ctx: &Ctx) -> Result<(u32, u32)> {
     Ok((frame.width, frame.height))
 }
 
+// Extended Clipboard pseudo-encoding (0xC0A1E5CE): actions and formats.
+const EXT_CLIPBOARD: i32 = 0xC0A1E5CEu32 as i32;
+const CLIP_UTF8: u32 = 1;
+const CLIP_CAPS: u32 = 1 << 24;
+const CLIP_REQUEST: u32 = 1 << 25;
+const CLIP_PEEK: u32 = 1 << 26;
+const CLIP_NOTIFY: u32 = 1 << 27;
+const CLIP_PROVIDE: u32 = 1 << 28;
+/// Largest clipboard text taken or sent.
+const CLIP_MAX: usize = 1 << 20;
+
+/// A `ServerCutText` in the extended form: negative length, flags, payload.
+fn ext_clip_msg(flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut m = vec![3, 0, 0, 0];
+    m.extend_from_slice(&(-(4 + payload.len() as i32)).to_be_bytes());
+    m.extend_from_slice(&flags.to_be_bytes());
+    m.extend_from_slice(payload);
+    m
+}
+
+/// Plain `ServerCutText`: Latin-1, what does not fit becomes '?'.
+fn latin1_clip_msg(text: &str) -> Vec<u8> {
+    let bytes: Vec<u8> = text.chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).collect();
+    let mut m = vec![3, 0, 0, 0];
+    m.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    m.extend_from_slice(&bytes);
+    m
+}
+
+/// "Provide" with UTF-8 text: CRLF line ends and a trailing NUL, zlib packed.
+fn ext_clip_provide(text: &str) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    let mut data = text.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
+    data.push(0);
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+    let _ = z.write_all(&(data.len() as u32).to_be_bytes());
+    let _ = z.write_all(&data);
+    ext_clip_msg(CLIP_PROVIDE | CLIP_UTF8, &z.finish().unwrap_or_default())
+}
+
+/// The UTF-8 text of a "Provide" payload (zlib packed length + data per format).
+fn ext_clip_text(flags: u32, packed: &[u8]) -> Option<String> {
+    let mut inflated = Vec::new();
+    flate2::read::ZlibDecoder::new(packed).take(CLIP_MAX as u64 + 64).read_to_end(&mut inflated).ok()?;
+    let mut rest = &inflated[..];
+    for bit in 0..16 {
+        if flags >> bit & 1 == 0 {
+            continue;
+        }
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let data = rest.get(4..4 + len)?;
+        rest = &rest[4 + len..];
+        if bit == 0 {
+            let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+            return Some(String::from_utf8_lossy(&data[..end]).replace("\r\n", "\n"));
+        }
+    }
+    None
+}
+
+/// An extended-clipboard message from the client.
+fn handle_ext_clipboard(data: &[u8], shared: &Shared, ctx: &Ctx) {
+    let Some(flags) = data.get(..4).map(|b| u32::from_be_bytes(b.try_into().unwrap())) else { return };
+    let utf8 = flags & CLIP_UTF8 != 0;
+    if flags & CLIP_CAPS != 0 {
+        // The client's limits do not matter: text is capped at CLIP_MAX anyway.
+    } else if flags & CLIP_PEEK != 0 {
+        shared.send(ext_clip_msg(CLIP_NOTIFY | CLIP_UTF8, &[]));
+    } else if flags & CLIP_NOTIFY != 0 {
+        if utf8 {
+            shared.send(ext_clip_msg(CLIP_REQUEST | CLIP_UTF8, &[]));
+        }
+    } else if flags & CLIP_REQUEST != 0 {
+        if utf8 {
+            shared.send(ext_clip_provide(&ctx.host.clipboard_text()));
+        }
+    } else if flags & CLIP_PROVIDE != 0 {
+        if let Some(text) = ext_clip_text(flags & 0xFFFF, &data[4..]) {
+            ctx.host.clipboard(&text);
+        }
+    }
+}
+
 /// Client-to-server messages: settings, requests and input.
 fn read_messages(s: &mut TcpStream, shared: &Shared, ctx: &Ctx) -> Result<()> {
     let mut pressed: Vec<&'static str> = Vec::new();
     let mut shift_held = false;
     let mut buttons = 0u8;
+    let mut caps_sent = false;
     let result = (|| loop {
         let kind = match read_u8(s) {
             Ok(k) => k,
@@ -686,14 +993,39 @@ fn read_messages(s: &mut TcpStream, shared: &Shared, ctx: &Ctx) -> Result<()> {
         match kind {
             0 => {
                 let b = read_n(s, 19)?;
-                shared.state.lock().unwrap().fmt = PixFmt::parse(&b[3..])?;
+                let (fmt, colour_map) = PixFmt::parse(&b[3..])?;
+                let mut st = shared.state.lock().unwrap();
+                st.fmt = fmt;
+                if colour_map {
+                    // Pixels are indices into this map; it goes out before the next update.
+                    st.outbox.push(bgr233_colour_map());
+                }
+                drop(st);
+                shared.wake.notify_all();
             }
             2 => {
                 let b = read_n(s, 3)?;
                 let n = u16::from_be_bytes([b[1], b[2]]) as usize;
                 let list = read_n(s, n * 4)?;
                 let has = |e: i32| list.chunks_exact(4).any(|c| i32::from_be_bytes(c.try_into().unwrap()) == e);
-                shared.state.lock().unwrap().enc = Encodings { zrle: has(16), desktop_size: has(-223) };
+                let enc = Encodings {
+                    zrle: has(16),
+                    copy_rect: has(1),
+                    desktop_size: has(-223),
+                    ext_desktop: has(-308),
+                    cursor: has(-239),
+                    ext_clipboard: has(EXT_CLIPBOARD),
+                };
+                let mut st = shared.state.lock().unwrap();
+                st.enc = enc;
+                if enc.ext_clipboard && !caps_sent {
+                    caps_sent = true;
+                    let flags = CLIP_CAPS | CLIP_UTF8 | CLIP_REQUEST | CLIP_PEEK | CLIP_NOTIFY | CLIP_PROVIDE;
+                    // After the flags: the largest size accepted per format.
+                    st.outbox.push(ext_clip_msg(flags, &(CLIP_MAX as u32).to_be_bytes()));
+                }
+                drop(st);
+                shared.wake.notify_all();
             }
             3 => {
                 let b = read_n(s, 9)?;
@@ -746,14 +1078,39 @@ fn read_messages(s: &mut TcpStream, shared: &Shared, ctx: &Ctx) -> Result<()> {
             }
             6 => {
                 let b = read_n(s, 7)?;
-                let len = u32::from_be_bytes([b[3], b[4], b[5], b[6]]) as usize;
-                if len > 1 << 20 {
-                    bail!("clipboard text too large");
+                let len = i32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                if len < 0 {
+                    let n = len.unsigned_abs() as usize;
+                    if n > 2 * CLIP_MAX {
+                        bail!("clipboard data too large");
+                    }
+                    let data = read_n(s, n)?;
+                    handle_ext_clipboard(&data, shared, ctx);
+                } else {
+                    if len as usize > CLIP_MAX {
+                        bail!("clipboard text too large");
+                    }
+                    let text = read_n(s, len as usize)?;
+                    // RFB text is Latin-1.
+                    let text: String = text.iter().map(|b| *b as char).collect();
+                    ctx.host.clipboard(&text);
                 }
-                let text = read_n(s, len)?;
-                // RFB text is Latin-1.
-                let text: String = text.iter().map(|b| *b as char).collect();
-                ctx.host.clipboard(&text);
+            }
+            251 => {
+                // SetDesktopSize: the guest is asked for a new resolution.
+                let b = read_n(s, 7)?;
+                let (w, h) = (u16::from_be_bytes([b[1], b[2]]) as u32, u16::from_be_bytes([b[3], b[4]]) as u32);
+                let screens = b[5] as usize;
+                read_n(s, screens * 16)?;
+                let valid = screens == 1 && (64..=8192).contains(&w) && (64..=8192).contains(&h);
+                // Status codes: 1 = prohibited (the guest has nothing that resizes), 3 = invalid layout.
+                let status = if !valid { 3 } else if ctx.host.resize(w, h) { 0 } else { 1 };
+                let mut st = shared.state.lock().unwrap();
+                if status == 0 {
+                    st.resize = Some(ResizeWait { since: Instant::now(), target: (w, h) });
+                } else {
+                    st.resize_reply = Some(status);
+                }
             }
             other => bail!("unknown client message {other}"),
         }
@@ -790,6 +1147,121 @@ fn diff_box(shadow: &[u8], shadow_w: u32, frame: &Frame, r: R) -> R {
     R { x: r.x + x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 }
 }
 
+fn row_hash(buf: &[u8], stride: u32, y: u32, x: u32, w: u32) -> u64 {
+    let row = &buf[(y as usize * stride as usize + x as usize) * 4..][..w as usize * 4];
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for c in row.chunks(8) {
+        let mut b = [0u8; 8];
+        b[..c.len()].copy_from_slice(c);
+        h = (h ^ u64::from_le_bytes(b)).wrapping_mul(0x0100_0000_01b3);
+        h ^= h >> 29;
+    }
+    h
+}
+
+/// Looks for a vertical scroll inside `b`, the changed box: the largest block
+/// of rows that moved by the same distance. Returns the block's new place and
+/// the row it came from; the client's picture (`shadow`) and `frame` have the
+/// same size.
+fn detect_scroll(shadow: &[u8], width: u32, frame: &Frame, b: R) -> Option<(R, u32)> {
+    use std::collections::HashMap;
+    if b.h < 48 || b.w < 64 {
+        return None;
+    }
+    let old: Vec<u64> = (b.y..b.y + b.h).map(|y| row_hash(shadow, width, y, b.x, b.w)).collect();
+    let new: Vec<u64> = (b.y..b.y + b.h).map(|y| row_hash(&frame.rgba, width, y, b.x, b.w)).collect();
+    // Rows that exist once in the old picture say where a new row came from.
+    let mut seen: HashMap<u64, (usize, u32)> = HashMap::new();
+    for (i, h) in old.iter().enumerate() {
+        seen.entry(*h).or_insert((i, 0)).1 += 1;
+    }
+    let mut votes: HashMap<i64, u32> = HashMap::new();
+    for (j, h) in new.iter().enumerate() {
+        if let Some(&(i, 1)) = seen.get(h) {
+            if i != j {
+                *votes.entry(j as i64 - i as i64).or_default() += 1;
+            }
+        }
+    }
+    let (&dy, &n) = votes.iter().max_by_key(|(d, n)| (**n, -d.abs()))?;
+    if n < 16 || n * 4 < b.h {
+        return None;
+    }
+    // The longest run of rows that match the old picture shifted by dy.
+    let matches = |j: usize| {
+        let i = j as i64 - dy;
+        i >= 0 && (i as usize) < old.len() && new[j] == old[i as usize]
+    };
+    let (mut best, mut start) = ((0usize, 0usize), 0usize);
+    for j in 0..=new.len() {
+        if j < new.len() && matches(j) {
+            continue;
+        }
+        if j - start > best.1 {
+            best = (start, j - start);
+        }
+        start = j + 1;
+    }
+    let (first, len) = best;
+    if len < 24 {
+        return None;
+    }
+    // Hashes can collide: compare the real pixels.
+    let row_len = b.w as usize * 4;
+    for j in first..first + len {
+        let src_y = (b.y as i64 + j as i64 - dy) as usize;
+        let a = &shadow[(src_y * width as usize + b.x as usize) * 4..][..row_len];
+        let c = &frame.rgba[((b.y as usize + j) * width as usize + b.x as usize) * 4..][..row_len];
+        if a != c {
+            return None;
+        }
+    }
+    let dst = R { x: b.x, y: b.y + first as u32, w: b.w, h: len as u32 };
+    Some((dst, (dst.y as i64 - dy) as u32))
+}
+
+/// Does what the client does on `CopyRect`: moves the block inside its picture.
+fn apply_copy(shadow: &mut [u8], width: u32, dst: R, src_y: u32) {
+    let (stride, row) = (width as usize * 4, dst.w as usize * 4);
+    let at = |y: u32| y as usize * stride + dst.x as usize * 4;
+    let rows: Box<dyn Iterator<Item = u32>> = if dst.y > src_y { Box::new((0..dst.h).rev()) } else { Box::new(0..dst.h) };
+    for i in rows {
+        let from = at(src_y + i);
+        shadow.copy_within(from..from + row, at(dst.y + i));
+    }
+}
+
+fn put_rect_header(msg: &mut Vec<u8>, x: u32, y: u32, w: u32, h: u32, encoding: i32) {
+    for v in [x, y, w, h] {
+        msg.extend_from_slice(&(v as u16).to_be_bytes());
+    }
+    msg.extend_from_slice(&encoding.to_be_bytes());
+}
+
+/// The Cursor pseudo-encoding: the shape in the client's pixel format and a
+/// bitmask; no cursor at all is an empty one.
+fn put_cursor(msg: &mut Vec<u8>, cursor: Option<&CursorImage>, fmt: &PixFmt) {
+    let Some(c) = cursor else {
+        put_rect_header(msg, 0, 0, 0, 0, -239);
+        return;
+    };
+    put_rect_header(msg, c.hot_x.min(c.width), c.hot_y.min(c.height), c.width, c.height, -239);
+    let pixels = &c.rgba[..(c.width * c.height * 4) as usize];
+    for p in pixels.chunks_exact(4) {
+        let un = |v: u8| if p[3] == 0 { 0 } else { (v as u32 * 255 / p[3] as u32).min(255) as u8 };
+        fmt.put(msg, fmt.pack(un(p[0]), un(p[1]), un(p[2])));
+    }
+    for row in pixels.chunks_exact(c.width as usize * 4) {
+        for byte in row.chunks(32) {
+            let mut m = 0u8;
+            for (i, p) in byte.chunks_exact(4).enumerate() {
+                m |= ((p[3] >= 128) as u8) << (7 - i);
+            }
+            msg.push(m);
+        }
+    }
+}
+
 /// Server-to-client updates, for as long as the connection lives.
 fn write_updates(s: &mut TcpStream, shared: &Shared, ctx: &Ctx, initial: (u32, u32)) -> Result<()> {
     let mut known = initial;
@@ -797,37 +1269,77 @@ fn write_updates(s: &mut TcpStream, shared: &Shared, ctx: &Ctx, initial: (u32, u
     let mut zlib = Compress::new(Compression::fast(), true);
     let mut msg = Vec::new();
     let mut body = Vec::new();
+    // The cursor shape the client has (`Some(None)`: none), and whether it
+    // was told that it may resize the desktop.
+    let mut cursor_sent: Option<Option<u32>> = None;
+    let mut ext_sent = false;
+    let mut clip_serial = ctx.host.clipboard_serial();
     loop {
-        let (request, fmt, enc) = {
+        let (request, fmt, enc, outbox) = {
             let mut st = shared.state.lock().unwrap();
-            loop {
-                if st.dead {
-                    return Ok(());
-                }
-                if let Some(r) = st.request.take() {
-                    break (r, st.fmt, st.enc);
-                }
-                st = shared.wake.wait(st).unwrap();
+            if st.dead {
+                return Ok(());
             }
+            (st.request.take(), st.fmt, st.enc, std::mem::take(&mut st.outbox))
+        };
+        for m in outbox {
+            s.write_all(&m)?;
+        }
+        let serial = ctx.host.clipboard_serial();
+        if serial != clip_serial {
+            clip_serial = serial;
+            let text = ctx.host.clipboard_text();
+            if text.len() <= CLIP_MAX {
+                s.write_all(&if enc.ext_clipboard { ext_clip_msg(CLIP_NOTIFY | CLIP_UTF8, &[]) } else { latin1_clip_msg(&text) })?;
+            }
+        }
+        let Some(request) = request else {
+            // Nothing asked for: sleep until something does (the clipboard may change meanwhile).
+            let st = shared.state.lock().unwrap();
+            if !st.dead && st.request.is_none() && st.outbox.is_empty() {
+                let _ = shared.wake.wait_timeout(st, POLL).unwrap();
+            }
+            continue;
         };
         // Requests that arrive while this one is served must not get lost.
         let keep = |request: Request| {
             let mut st = shared.state.lock().unwrap();
             st.request = Some(merge(Some(request), st.request.take().unwrap_or(request)).clone());
         };
-        let Some(frame) = ctx.frame() else {
+        let Some(frame) = ctx.frame(!enc.cursor) else {
             keep(request);
             std::thread::sleep(POLL);
             continue;
         };
         let mut resized = false;
-        if (frame.width, frame.height) != known && enc.desktop_size {
+        if (frame.width, frame.height) != known && (enc.desktop_size || enc.ext_desktop) {
             known = (frame.width, frame.height);
             shadow = vec![0u8; known.0 as usize * known.1 as usize * 4];
             shared.state.lock().unwrap().size = known;
             resized = true;
         }
-        // Without DesktopSize support the client keeps its old size: send what fits.
+        // ExtendedDesktopSize: announces the feature, answers SetDesktopSize
+        // (x = reason: 0 the server, 1 this client; y = status).
+        let mut ext_rect: Option<(u32, u32)> = None;
+        if enc.ext_desktop {
+            let mut st = shared.state.lock().unwrap();
+            if let Some(status) = st.resize_reply.take() {
+                ext_rect = Some((1, status));
+            } else if let Some(wait) = st.resize {
+                if resized || known == wait.target {
+                    ext_rect = Some((1, 0));
+                    st.resize = None;
+                } else if wait.since.elapsed() > RESIZE_WAIT {
+                    ext_rect = Some((1, 2));
+                    st.resize = None;
+                }
+            }
+            if ext_rect.is_none() && (resized || !ext_sent) {
+                ext_rect = Some((0, 0));
+            }
+            ext_sent = true;
+        }
+        // Without a size encoding the client keeps its old size: send what fits.
         let (w, h) = (known.0.min(frame.width), known.1.min(frame.height));
         let wanted = request.rect.clip(w, h);
         let region = if resized {
@@ -837,7 +1349,25 @@ fn write_updates(s: &mut TcpStream, shared: &Shared, ctx: &Ctx, initial: (u32, u
         } else {
             wanted
         };
-        if region.is_empty() && !resized {
+        let mut parts = if region.is_empty() { Vec::new() } else { vec![region] };
+        let mut copy = None;
+        if enc.copy_rect && request.incremental && !resized && known == (frame.width, frame.height) {
+            if let Some((dst, src_y)) = detect_scroll(&shadow, known.0, &frame, region) {
+                apply_copy(&mut shadow, known.0, dst, src_y);
+                copy = Some((dst, src_y));
+                let (end, dst_end) = (region.y + region.h, dst.y + dst.h);
+                parts = [R { h: dst.y - region.y, ..region }, R { y: dst_end, h: end - dst_end, ..region }]
+                    .into_iter()
+                    .filter(|p| p.h > 0)
+                    .map(|p| diff_box(&shadow, known.0, &frame, p))
+                    .filter(|p| !p.is_empty())
+                    .collect();
+            }
+        }
+        let key = frame.cursor_key();
+        let cursor_update = enc.cursor && cursor_sent != Some(key);
+        let size_rect = ext_rect.is_some() || (resized && enc.desktop_size);
+        if parts.is_empty() && copy.is_none() && !size_rect && !cursor_update {
             // Nothing new: keep the request pending and look again soon.
             keep(request);
             let st = shared.state.lock().unwrap();
@@ -848,34 +1378,51 @@ fn write_updates(s: &mut TcpStream, shared: &Shared, ctx: &Ctx, initial: (u32, u
         }
         msg.clear();
         msg.extend_from_slice(&[0, 0]);
-        msg.extend_from_slice(&(1 + resized as u16).to_be_bytes());
-        if resized {
-            msg.extend_from_slice(&[0, 0, 0, 0]);
-            msg.extend_from_slice(&(known.0 as u16).to_be_bytes());
-            msg.extend_from_slice(&(known.1 as u16).to_be_bytes());
-            msg.extend_from_slice(&(-223i32).to_be_bytes());
+        let count = size_rect as usize + copy.is_some() as usize + parts.len() + cursor_update as usize;
+        msg.extend_from_slice(&(count as u16).to_be_bytes());
+        if let Some((reason, status)) = ext_rect {
+            put_rect_header(&mut msg, reason, status, known.0, known.1, -308);
+            // One screen, covering all of it.
+            msg.extend_from_slice(&[1, 0, 0, 0]);
+            msg.extend_from_slice(&1u32.to_be_bytes());
+            for v in [0, 0, known.0, known.1] {
+                msg.extend_from_slice(&(v as u16).to_be_bytes());
+            }
+            msg.extend_from_slice(&0u32.to_be_bytes());
+        } else if size_rect {
+            put_rect_header(&mut msg, 0, 0, known.0, known.1, -223);
         }
-        for v in [region.x, region.y, region.w, region.h] {
-            msg.extend_from_slice(&(v as u16).to_be_bytes());
+        if let Some((dst, src_y)) = copy {
+            put_rect_header(&mut msg, dst.x, dst.y, dst.w, dst.h, 1);
+            msg.extend_from_slice(&(dst.x as u16).to_be_bytes());
+            msg.extend_from_slice(&(src_y as u16).to_be_bytes());
         }
-        if enc.zrle {
-            msg.extend_from_slice(&16i32.to_be_bytes());
-            body.clear();
-            encode_zrle_tiles(&frame, region, &fmt, &mut body);
-            let mut packed = Vec::new();
-            deflate(&mut zlib, &body, &mut packed)?;
-            msg.extend_from_slice(&(packed.len() as u32).to_be_bytes());
-            msg.extend_from_slice(&packed);
-        } else {
-            msg.extend_from_slice(&0i32.to_be_bytes());
-            encode_raw(&frame, region, &fmt, &mut msg);
+        for part in &parts {
+            if enc.zrle {
+                put_rect_header(&mut msg, part.x, part.y, part.w, part.h, 16);
+                body.clear();
+                encode_zrle_tiles(&frame, *part, &fmt, &mut body);
+                let mut packed = Vec::new();
+                deflate(&mut zlib, &body, &mut packed)?;
+                msg.extend_from_slice(&(packed.len() as u32).to_be_bytes());
+                msg.extend_from_slice(&packed);
+            } else {
+                put_rect_header(&mut msg, part.x, part.y, part.w, part.h, 0);
+                encode_raw(&frame, *part, &fmt, &mut msg);
+            }
+        }
+        if cursor_update {
+            put_cursor(&mut msg, frame.cursor.as_ref().filter(|_| key.is_some()), &fmt);
+            cursor_sent = Some(key);
         }
         s.write_all(&msg)?;
-        for y in region.y..region.y + region.h {
-            let a = (y as usize * known.0 as usize + region.x as usize) * 4;
-            let b = (y as usize * frame.width as usize + region.x as usize) * 4;
-            let n = region.w as usize * 4;
-            shadow[a..a + n].copy_from_slice(&frame.rgba[b..b + n]);
+        for part in &parts {
+            for y in part.y..part.y + part.h {
+                let a = (y as usize * known.0 as usize + part.x as usize) * 4;
+                let b = (y as usize * frame.width as usize + part.x as usize) * 4;
+                let n = part.w as usize * 4;
+                shadow[a..a + n].copy_from_slice(&frame.rgba[b..b + n]);
+            }
         }
     }
 }
@@ -951,7 +1498,7 @@ mod tests {
                 rgba.extend_from_slice(&[c[0], c[1], c[2], 0xFF]);
             }
         }
-        Frame { width: w, height: h, rgba }
+        Frame { width: w, height: h, rgba, cursor: None }
     }
 
     /// Reference decoder for the tiles `encode_zrle_tiles` makes.
@@ -1008,6 +1555,46 @@ mod tests {
                                 put(x, y, pal[idx as usize]);
                             }
                             pos += row_bytes;
+                        }
+                    }
+                    128 | 130..=255 => {
+                        // RLE: a run's length is 1 plus the sum of bytes up to the first one below 255.
+                        let pal: Vec<[u8; 3]> = if kind == 128 {
+                            Vec::new()
+                        } else {
+                            let n = kind as usize - 128;
+                            pos += n * cp;
+                            (0..n).map(|i| unpack(&data[pos - (n - i) * cp..pos - (n - i - 1) * cp])).collect()
+                        };
+                        let mut left = (tw * th) as usize;
+                        let mut at = 0u32;
+                        while left > 0 {
+                            let (colour, run_follows) = if kind == 128 {
+                                let c = unpack(&data[pos..pos + cp]);
+                                pos += cp;
+                                (c, true)
+                            } else {
+                                let b = data[pos];
+                                pos += 1;
+                                (pal[(b & 127) as usize], b & 128 != 0)
+                            };
+                            let mut run = 1usize;
+                            if run_follows {
+                                loop {
+                                    let b = data[pos];
+                                    pos += 1;
+                                    run += b as usize;
+                                    if b != 255 {
+                                        break;
+                                    }
+                                }
+                            }
+                            assert!(run <= left, "run beyond the tile");
+                            for _ in 0..run {
+                                put(at % tw, at / tw, colour);
+                                at += 1;
+                            }
+                            left -= run;
                         }
                     }
                     k => panic!("unexpected subencoding {k}"),
@@ -1069,12 +1656,27 @@ mod tests {
     #[derive(Default)]
     struct MockHost {
         frame: Mutex<Option<(u32, u32, Vec<u8>)>>,
+        cursor: Mutex<Option<CursorImage>>,
         events: Mutex<Vec<String>>,
+        /// What `resize` answers; the picture is not changed by it.
+        can_resize: std::sync::atomic::AtomicBool,
+        clip: Mutex<(u64, String)>,
     }
 
     impl VncHost for MockHost {
         fn frame(&self) -> Option<Frame> {
-            self.frame.lock().unwrap().clone().map(|(width, height, rgba)| Frame { width, height, rgba })
+            let cursor = self.cursor.lock().unwrap().clone();
+            self.frame.lock().unwrap().clone().map(|(width, height, rgba)| Frame { width, height, rgba, cursor })
+        }
+        fn resize(&self, width: u32, height: u32) -> bool {
+            self.events.lock().unwrap().push(format!("resize {width}x{height}"));
+            self.can_resize.load(Ordering::SeqCst)
+        }
+        fn clipboard_serial(&self) -> u64 {
+            self.clip.lock().unwrap().0
+        }
+        fn clipboard_text(&self) -> String {
+            self.clip.lock().unwrap().1.clone()
         }
         fn key(&self, qcode: &str, down: bool) {
             self.events.lock().unwrap().push(format!("key {qcode} {}", if down { "down" } else { "up" }));
@@ -1162,11 +1764,18 @@ mod tests {
 
     /// Reads one FramebufferUpdate with a single rectangle.
     fn read_update(c: &mut TcpStream) -> (Vec<(R, i32)>, Vec<u8>) {
+        let (rects, mut datas) = read_update_all(c);
+        (rects, datas.pop().unwrap_or_default())
+    }
+
+    /// Every rectangle's data.
+    fn read_update_all(c: &mut TcpStream) -> (Vec<(R, i32)>, Vec<Vec<u8>>) {
         let head = read_n(c, 4).unwrap();
         assert_eq!(head[0], 0);
         let n = u16::from_be_bytes([head[2], head[3]]);
-        let (mut rects, mut data) = (Vec::new(), Vec::new());
+        let (mut rects, mut datas) = (Vec::new(), Vec::new());
         for _ in 0..n {
+            let mut data = Vec::new();
             let h = read_n(c, 12).unwrap();
             let g = |i: usize| u16::from_be_bytes([h[i], h[i + 1]]) as u32;
             let enc = i32::from_be_bytes(h[8..12].try_into().unwrap());
@@ -1179,10 +1788,18 @@ mod tests {
                     data = read_n(c, len).unwrap();
                 }
                 -223 => {}
+                -308 => data = read_n(c, 4 + 16).unwrap(),
+                1 => data = read_n(c, 4).unwrap(),
+                -239 => {
+                    // Cursor: 4 bytes per pixel in the native format plus the mask.
+                    let n = (r.w * r.h * 4 + r.w.div_ceil(8) * r.h) as usize;
+                    data = read_n(c, n).unwrap();
+                }
                 e => panic!("encoding {e}"),
             }
+            datas.push(data);
         }
-        (rects, data)
+        (rects, datas)
     }
 
     #[test]
@@ -1272,4 +1889,339 @@ mod tests {
         let any = TcpListener::bind("0.0.0.0:0").unwrap();
         assert!(serve(any, host, VncOptions { name: "x".into(), password: Some("pw".into()) }).is_ok());
     }
-}
+
+    fn rle_frame() -> Frame {
+        let (w, h) = (128u32, 64u32);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let c = if x < 64 {
+                    // 20 colours in runs of 8: palette RLE is the smallest.
+                    let i = (x / 8 + y) % 20 * 12;
+                    [i as u8, 255 - i as u8, 30]
+                } else {
+                    // Hundreds of colours in runs of 3: plain RLE.
+                    let i = (x - 64) / 3;
+                    [(i * 11 + y * 7) as u8, (i * 5 + y * 13) as u8, (i * 3 + y) as u8]
+                };
+                rgba.extend_from_slice(&[c[0], c[1], c[2], 0xFF]);
+            }
+        }
+        Frame { width: w, height: h, rgba, cursor: None }
+    }
+
+    #[test]
+    fn zrle_rle_tiles() {
+        let frame = rle_frame();
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        encode_zrle_tiles(&frame, R { x: 0, y: 0, w: 64, h: 64 }, &NATIVE, &mut left);
+        encode_zrle_tiles(&frame, R { x: 64, y: 0, w: 64, h: 64 }, &NATIVE, &mut right);
+        assert_eq!(left[0], 128 + 20, "palette RLE tile");
+        assert_eq!(right[0], 128, "plain RLE tile");
+        assert!(left.len() < 64 * 64 * 3 / 3 && right.len() < 64 * 64 * 3 / 2);
+        let mut all = Vec::new();
+        encode_zrle_tiles(&frame, R { x: 0, y: 0, w: 128, h: 64 }, &NATIVE, &mut all);
+        assert_eq!(all, [left, right].concat());
+        let pixels = decode_zrle(&all, 128, 64, &NATIVE);
+        for y in 0..64 {
+            for x in 0..128 {
+                assert_eq!(pixels[y * 128 + x], pixel(&frame, x as u32, y as u32), "({x},{y})");
+            }
+        }
+        // 16-bit clients get RLE tiles too.
+        let f16 = PixFmt { bpp: 16, depth: 16, big_endian: true, max: [31, 63, 31], shift: [11, 5, 0] };
+        let mut raw = Vec::new();
+        encode_zrle_tiles(&frame, R { x: 0, y: 0, w: 128, h: 64 }, &f16, &mut raw);
+        assert_eq!(decode_zrle_be16(&raw, 128, 64).len(), 128 * 64);
+    }
+
+    /// Only checks that 16-bit big-endian data parses to the end (the decoder
+    /// above reads little-endian pixels, which does not matter for lengths).
+    fn decode_zrle_be16(data: &[u8], w: u32, h: u32) -> Vec<[u8; 3]> {
+        let fmt = PixFmt { bpp: 16, depth: 16, big_endian: false, max: [31, 63, 31], shift: [11, 5, 0] };
+        decode_zrle(data, w, h, &fmt)
+    }
+
+    #[test]
+    fn run_lengths() {
+        for (len, bytes) in [(1usize, vec![0u8]), (255, vec![254]), (256, vec![255, 0]), (511, vec![255, 255, 0]), (600, vec![255, 255, 89])] {
+            let mut out = Vec::new();
+            put_rl(&mut out, len);
+            assert_eq!(out, bytes, "{len}");
+            assert_eq!(rl_len(len), bytes.len());
+        }
+    }
+
+    #[test]
+    fn cursor_shape_or_drawn_in() {
+        let host = Arc::new(MockHost::default());
+        let frame = test_frame(100, 80);
+        *host.frame.lock().unwrap() = Some((100, 80, frame.rgba.clone()));
+        let cursor = CursorImage {
+            visible: true,
+            x: 10,
+            y: 12,
+            width: 2,
+            height: 2,
+            hot_x: 1,
+            hot_y: 0,
+            serial: 1,
+            // opaque red, nothing, half red (premultiplied), nothing
+            rgba: vec![255, 0, 0, 255, 0, 0, 0, 0, 128, 0, 0, 128, 0, 0, 0, 0],
+        };
+        *host.cursor.lock().unwrap() = Some(cursor.clone());
+        let addr = start(host.clone(), None);
+
+        // Client with Cursor: the picture stays clean, the shape comes along.
+        let (mut c, ..) = connect(addr, None).unwrap();
+        set_encodings(&mut c, &[0, -239]);
+        c.write_all(&rect_request(false, 100, 80)).unwrap();
+        let (rects, datas) = read_update_all(&mut c);
+        assert_eq!(rects, vec![(R { x: 0, y: 0, w: 100, h: 80 }, 0), (R { x: 1, y: 0, w: 2, h: 2 }, -239)]);
+        assert_eq!(datas[0], frame.rgba);
+        // Pixels (R, G, B, unused) un-premultiplied, then one mask byte per row, MSB first.
+        assert_eq!(datas[1], vec![255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x80]);
+        // The same shape is not sent again, a new one is.
+        c.write_all(&rect_request(true, 100, 80)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        host.cursor.lock().unwrap().as_mut().unwrap().serial = 2;
+        let (rects, _) = read_update(&mut c);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].1, -239);
+        // A hidden cursor is an empty one.
+        c.write_all(&rect_request(true, 100, 80)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        host.cursor.lock().unwrap().as_mut().unwrap().visible = false;
+        let (rects, datas) = read_update_all(&mut c);
+        assert_eq!(rects, vec![(R { x: 0, y: 0, w: 0, h: 0 }, -239)]);
+        assert!(datas[0].is_empty());
+        host.cursor.lock().unwrap().as_mut().unwrap().visible = true;
+
+        // Client without it: the cursor is part of the picture.
+        std::thread::sleep(Duration::from_millis(60)); // the shared frame is rebuilt
+        let (mut c, ..) = connect(addr, None).unwrap();
+        set_encodings(&mut c, &[0]);
+        c.write_all(&rect_request(false, 100, 80)).unwrap();
+        let (rects, data) = read_update(&mut c);
+        assert_eq!(rects, vec![(R { x: 0, y: 0, w: 100, h: 80 }, 0)]);
+        let at = |x: usize, y: usize| data[(y * 100 + x) * 4..][..3].to_vec();
+        let was = |x: usize, y: usize| frame.rgba[(y * 100 + x) * 4..][..3].to_vec();
+        assert_eq!(at(10, 12), vec![255, 0, 0]);
+        assert_eq!(at(11, 12), was(11, 12));
+        assert_eq!(at(10, 13)[0], (128 + was(10, 13)[0] as u32 * 127 / 255) as u8);
+        // Partly off the picture is clipped, not a crash.
+        let mut edge = frame.with_cursor_drawn();
+        edge.cursor = Some(CursorImage { x: -1, y: 79, ..cursor });
+        assert_eq!(edge.with_cursor_drawn().rgba.len(), frame.rgba.len());
+    }
+
+    fn set_desktop_size(c: &mut TcpStream, w: u16, h: u16) {
+        let mut m = vec![251, 0];
+        m.extend_from_slice(&w.to_be_bytes());
+        m.extend_from_slice(&h.to_be_bytes());
+        m.extend_from_slice(&[1, 0]);
+        m.extend_from_slice(&1u32.to_be_bytes());
+        for v in [0u16, 0, w, h] {
+            m.extend_from_slice(&v.to_be_bytes());
+        }
+        m.extend_from_slice(&0u32.to_be_bytes());
+        c.write_all(&m).unwrap();
+    }
+
+    #[test]
+    fn extended_desktop_size() {
+        let host = Arc::new(MockHost::default());
+        *host.frame.lock().unwrap() = Some((100, 80, test_frame(100, 80).rgba));
+        let addr = start(host.clone(), None);
+        let (mut c, ..) = connect(addr, None).unwrap();
+        set_encodings(&mut c, &[0, -223, -308]);
+        c.write_all(&rect_request(false, 100, 80)).unwrap();
+        let (rects, datas) = read_update_all(&mut c);
+        // Announced with the first update: reason 0 (server), status 0.
+        assert_eq!(rects[0], (R { x: 0, y: 0, w: 100, h: 80 }, -308));
+        assert_eq!(rects[1].1, 0);
+        // One screen: id 1 at 0,0 with the full size.
+        assert_eq!(&datas[0][..4], &[1, 0, 0, 0]);
+        assert_eq!(&datas[0][4..], [0, 0, 0, 1, 0, 0, 0, 0, 0, 100, 0, 80, 0, 0, 0, 0]);
+
+        // A guest without anything that resizes: "prohibited" (1), still 100x80.
+        set_desktop_size(&mut c, 640, 480);
+        c.write_all(&rect_request(true, 100, 80)).unwrap();
+        let (rects, _) = read_update(&mut c);
+        assert_eq!(rects, vec![(R { x: 1, y: 1, w: 100, h: 80 }, -308)]);
+        // Out of range: invalid layout (3).
+        set_desktop_size(&mut c, 10, 10);
+        c.write_all(&rect_request(true, 100, 80)).unwrap();
+        let (rects, _) = read_update(&mut c);
+        assert_eq!(rects, vec![(R { x: 1, y: 3, w: 100, h: 80 }, -308)]);
+        assert_eq!(host.events.lock().unwrap().iter().filter(|e| e.starts_with("resize")).count(), 1);
+
+        // A guest that follows: the answer comes with the new size.
+        host.can_resize.store(true, Ordering::SeqCst);
+        set_desktop_size(&mut c, 120, 90);
+        c.write_all(&rect_request(true, 100, 80)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        *host.frame.lock().unwrap() = Some((120, 90, test_frame(120, 90).rgba));
+        let (rects, _) = read_update(&mut c);
+        assert_eq!(rects[0], (R { x: 1, y: 0, w: 120, h: 90 }, -308));
+        assert_eq!(rects[1], (R { x: 0, y: 0, w: 120, h: 90 }, 0));
+        assert!(host.events.lock().unwrap().contains(&"resize 120x90".to_string()));
+    }
+
+    #[test]
+    fn clipboard_to_client() {
+        let host = Arc::new(MockHost::default());
+        *host.frame.lock().unwrap() = Some((8, 8, vec![0; 8 * 8 * 4]));
+        let addr = start(host.clone(), None);
+
+        // Plain ServerCutText is Latin-1.
+        let (mut c, ..) = connect(addr, None).unwrap();
+        set_encodings(&mut c, &[0]);
+        std::thread::sleep(Duration::from_millis(100));
+        *host.clip.lock().unwrap() = (1, "h\u{e9}llo \u{20ac}".into());
+        let head = read_n(&mut c, 8).unwrap();
+        assert_eq!(&head[..4], &[3, 0, 0, 0]);
+        let len = u32::from_be_bytes(head[4..].try_into().unwrap()) as usize;
+        assert_eq!(read_n(&mut c, len).unwrap(), b"h\xe9llo ?");
+
+        // Extended Clipboard: capabilities, notify, request, provide as UTF-8.
+        let (mut c, ..) = connect(addr, None).unwrap();
+        set_encodings(&mut c, &[0, EXT_CLIPBOARD]);
+        // The client's form of the message has type 6.
+        let from_client = |flags: u32, payload: &[u8]| {
+            let mut m = ext_clip_msg(flags, payload);
+            m[0] = 6;
+            m
+        };
+        let read_ext = |c: &mut TcpStream| {
+            let head = read_n(c, 8).unwrap();
+            assert_eq!(&head[..4], &[3, 0, 0, 0]);
+            let len = i32::from_be_bytes(head[4..].try_into().unwrap());
+            assert!(len < 0);
+            let body = read_n(c, len.unsigned_abs() as usize).unwrap();
+            (u32::from_be_bytes(body[..4].try_into().unwrap()), body[4..].to_vec())
+        };
+        let (flags, rest) = read_ext(&mut c);
+        assert_eq!(flags, CLIP_CAPS | CLIP_UTF8 | CLIP_REQUEST | CLIP_PEEK | CLIP_NOTIFY | CLIP_PROVIDE);
+        assert_eq!(rest, (CLIP_MAX as u32).to_be_bytes());
+        *host.clip.lock().unwrap() = (2, "gr\u{fc}\u{df}e \u{20ac}\nzwei".into());
+        assert_eq!(read_ext(&mut c).0, CLIP_NOTIFY | CLIP_UTF8);
+        c.write_all(&from_client(CLIP_REQUEST | CLIP_UTF8, &[])).unwrap();
+        let (flags, packed) = read_ext(&mut c);
+        assert_eq!(flags, CLIP_PROVIDE | CLIP_UTF8);
+        assert_eq!(ext_clip_text(CLIP_UTF8, &packed).unwrap(), "gr\u{fc}\u{df}e \u{20ac}\nzwei");
+
+        // And back: the client provides text (CRLF, NUL terminated).
+        use flate2::write::ZlibEncoder;
+        let text = "\u{e4}\u{20ac}\r\nx\0";
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&(text.len() as u32).to_be_bytes()).unwrap();
+        z.write_all(text.as_bytes()).unwrap();
+        c.write_all(&from_client(CLIP_PROVIDE | CLIP_UTF8, &z.finish().unwrap())).unwrap();
+        assert_eq!(wait_for(&host, 1), ["clip \u{e4}\u{20ac}\nx"]);
+        // A notify gets a request for UTF-8.
+        c.write_all(&from_client(CLIP_NOTIFY | CLIP_UTF8, &[])).unwrap();
+        assert_eq!(read_ext(&mut c).0, CLIP_REQUEST | CLIP_UTF8);
+    }
+
+    #[test]
+    fn colour_map_clients_get_bgr233() {
+        let host = Arc::new(MockHost::default());
+        let frame = test_frame(100, 80);
+        *host.frame.lock().unwrap() = Some((100, 80, frame.rgba.clone()));
+        let addr = start(host, None);
+        let (mut c, ..) = connect(addr, None).unwrap();
+        let set_format = |c: &mut TcpStream, bpp: u8| {
+            let mut m = vec![0, 0, 0, 0, bpp, bpp, 0, 0];
+            m.extend_from_slice(&[0; 12]);
+            c.write_all(&m).unwrap();
+        };
+        set_format(&mut c, 8);
+        set_encodings(&mut c, &[0]);
+        c.write_all(&rect_request(false, 100, 80)).unwrap();
+        let head = read_n(&mut c, 6).unwrap();
+        assert_eq!(head, [1, 0, 0, 0, 1, 0]);
+        let map = read_n(&mut c, 256 * 6).unwrap();
+        let entry = |i: usize| [0, 2, 4].map(|o| u16::from_be_bytes([map[i * 6 + o], map[i * 6 + o + 1]]));
+        assert_eq!(entry(0b11_111_111), [65535; 3]);
+        assert_eq!(entry(0b01_000_101), [(65535u32 * 5 / 7) as u16, 0, 65535 / 3]);
+        // One byte per pixel (the test reader assumes four).
+        assert_eq!(read_n(&mut c, 4 + 12).unwrap()[..2], [0, 0]);
+        let data = read_n(&mut c, 100 * 80).unwrap();
+        // Every index maps back to roughly the colour that was there.
+        for (i, p) in frame.rgba.chunks_exact(4).enumerate().step_by(97) {
+            let e = entry(data[i] as usize);
+            for k in 0..3 {
+                assert!((e[k] as i32 / 257 - p[k] as i32).abs() <= [19, 19, 43][k], "pixel {i}");
+            }
+        }
+        // Wider colour maps cannot be served: the connection ends.
+        set_format(&mut c, 16);
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        assert!(c.read(&mut [0u8; 1]).map_or(true, |n| n == 0), "connection should be closed");
+    }
+
+    #[test]
+    fn scrolling_becomes_copyrect() {
+        let host = Arc::new(MockHost::default());
+        let (w, h) = (128u32, 160u32);
+        let row = |y: u32| -> Vec<u8> {
+            (0..w).flat_map(|x| [(x * 7 + y * 31) as u8 ^ (y >> 2) as u8, (x * 3 + y * 17) as u8, (y * 5 + x) as u8, 0xFF]).collect()
+        };
+        let picture = |shift: u32| -> Vec<u8> { (0..h).flat_map(|y| row(y + shift)).collect() };
+        let first = picture(0);
+        *host.frame.lock().unwrap() = Some((w, h, first.clone()));
+        let addr = start(host.clone(), None);
+        let (mut c, ..) = connect(addr, None).unwrap();
+        set_encodings(&mut c, &[1, 0]);
+        c.write_all(&rect_request(false, w as u16, h as u16)).unwrap();
+        let (_, data) = read_update(&mut c);
+        assert_eq!(data, first);
+        // Content moves up by 16 rows, new rows appear at the bottom.
+        c.write_all(&rect_request(true, w as u16, h as u16)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let second = picture(16);
+        *host.frame.lock().unwrap() = Some((w, h, second.clone()));
+        let (rects, datas) = read_update_all(&mut c);
+        assert_eq!(rects[0], (R { x: 0, y: 0, w, h: 144 }, 1));
+        assert_eq!(datas[0], [0, 0, 0, 16]);
+        assert_eq!(rects[1], (R { x: 0, y: 144, w, h: 16 }, 0));
+        // What a client makes of it is the new picture.
+        let mut client = first;
+        apply_copy(&mut client, w, rects[0].0, 16);
+        client[144 * w as usize * 4..].copy_from_slice(&datas[1]);
+        assert_eq!(client, second);
+        // ...and scrolling the other way, with the copy running downwards.
+        c.write_all(&rect_request(true, w as u16, h as u16)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let third = picture(8);
+        *host.frame.lock().unwrap() = Some((w, h, third.clone()));
+        let (rects, datas) = read_update_all(&mut c);
+        assert_eq!(rects[0].1, 1);
+        assert_eq!(datas[0], [0, 0, 0, 0]);
+        assert_eq!(rects[0].0.y, 8);
+        let mut client = second;
+        apply_copy(&mut client, w, rects[0].0, 0);
+        for (r, d) in rects[1..].iter().zip(&datas[1..]) {
+            for y in 0..r.0.h {
+                let at = ((r.0.y + y) * w + r.0.x) as usize * 4;
+                client[at..at + r.0.w as usize * 4].copy_from_slice(&d[(y * r.0.w) as usize * 4..][..r.0.w as usize * 4]);
+            }
+        }
+        assert_eq!(client, third);
+    }
+
+    #[test]
+    fn too_many_clients_are_told_so() {
+        let host = Arc::new(MockHost::default());
+        *host.frame.lock().unwrap() = Some((8, 8, vec![0; 8 * 8 * 4]));
+        let addr = start(host, None);
+        let _held: Vec<_> = (0..MAX_CLIENTS).map(|_| connect(addr, None).unwrap()).collect();
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(read_n(&mut c, 12).unwrap(), b"RFB 003.008\n");
+        c.write_all(b"RFB 003.008\n").unwrap();
+        assert_eq!(read_u8(&mut c).unwrap(), 0);
+        let len = u32::from_be_bytes(read_n(&mut c, 4).unwrap().try_into().unwrap()) as usize;
+        assert_eq!(read_n(&mut c, len).unwrap(), b"Too many connections");
+    }}

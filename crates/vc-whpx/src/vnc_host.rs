@@ -9,7 +9,7 @@ use vc_core::VmBundle;
 
 use crate::vm::Vm;
 use crate::vmm::CurrentVm;
-use crate::vnc::{self, Frame, VncHost, VncOptions};
+use crate::vnc::{self, CursorImage, Frame, VncHost, VncOptions};
 use crate::keymap;
 
 struct Host {
@@ -26,8 +26,21 @@ impl Host {
 
 impl VncHost for Host {
     fn frame(&self) -> Option<Frame> {
-        let (width, height, rgba) = self.vm()?.framebuffer_rgba()?;
-        Some(Frame { width, height, rgba })
+        // The cursor goes along as a shape, the server draws it where a client wants that.
+        let vm = self.vm()?;
+        let (width, height, rgba) = vm.framebuffer_rgba_with_cursor(false)?;
+        let cursor = vm.cursor_state().map(|c| CursorImage {
+            visible: c.visible,
+            x: c.x,
+            y: c.y,
+            width: c.width,
+            height: c.height,
+            hot_x: c.hot_x,
+            hot_y: c.hot_y,
+            serial: c.serial,
+            rgba: c.rgba,
+        });
+        Some(Frame { width, height, rgba, cursor })
     }
 
     fn key(&self, qcode: &str, down: bool) {
@@ -56,6 +69,18 @@ impl VncHost for Host {
         if let Some(vm) = self.vm() {
             vm.clipboard_set(text);
         }
+    }
+
+    fn resize(&self, width: u32, height: u32) -> bool {
+        self.vm().is_some_and(|vm| vm.request_resolution(width, height))
+    }
+
+    fn clipboard_serial(&self) -> u64 {
+        self.vm().map_or(0, |vm| vm.clipboard_serial())
+    }
+
+    fn clipboard_text(&self) -> String {
+        self.vm().map(|vm| vm.clipboard_get().1).unwrap_or_default()
     }
 }
 
