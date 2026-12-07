@@ -1,5 +1,6 @@
 //! Copy and paste (version 4) as spoken by `vmware-user` of open-vm-tools
-//! (plugin `dndcp`) in Linux guests, host side. Only plain text is handled.
+//! (plugin `dndcp`) in Linux guests, host side. Text goes both ways, files only
+//! from the host to the guest.
 //!
 //! Transport: the guest sends an RPCI `copypaste.transport <packet>` and the
 //! host answers with a TCLO command of the same name to the guest's
@@ -15,7 +16,12 @@
 //!   answers `SEND_CLIPBOARD` with a serialized `CPClipboard` (an empty or
 //!   "not changed" clip when there is nothing new),
 //! * host to guest: the host sends `RECV_CLIPBOARD` with a `CPClipboard`; the
-//!   guest takes over the X11 selections (CLIPBOARD and PRIMARY).
+//!   guest takes over the X11 selections (CLIPBOARD and PRIMARY),
+//! * files from the host: the same `RECV_CLIPBOARD`, with the files inline as
+//!   `CPFORMAT_FILECONTENTS` (see `filedrop`); vmware-user writes them to a
+//!   staging directory and offers them as copied files, so they are pasted
+//!   with Ctrl+V in the file manager. (Drag and drop of the same data
+//!   crashes the GTK 4 build of vmware-user, see `filedrop`.)
 //!
 //! Reimplemented from the protocol (open-vm-tools is LGPL), not copied.
 
@@ -53,14 +59,17 @@ const SRC_HOST: u32 = 1;
 pub const CAP_VALID: u32 = 1 << 0;
 pub const CAP_CP: u32 = 1 << 2;
 pub const CAP_PLAIN_TEXT_CP: u32 = 1 << 4;
+/// Without this the guest ignores files that come with the clipboard.
+pub const CAP_FILE_CONTENT_CP: u32 = 1 << 12;
 /// What this host accepts.
-const OUR_CAPS: u32 = CAP_VALID | CAP_CP | CAP_PLAIN_TEXT_CP;
+const OUR_CAPS: u32 = CAP_VALID | CAP_CP | CAP_PLAIN_TEXT_CP | CAP_FILE_CONTENT_CP;
 
 /// Protocol version announced in ping, requests and clipboards.
 const VERSION_MAJOR: u32 = 4;
 
 /// `DND_CPFORMAT`: `CPFORMAT_TEXT` is 1, `CPFORMAT_MAX` is 11.
 const FORMAT_TEXT: u32 = 1;
+const FORMAT_FILECONTENTS: u32 = 5;
 const FORMAT_MAX: u32 = 11;
 
 /// How often the host asks the guest for its clipboard, and how long it
@@ -340,11 +349,39 @@ impl DndCp {
         if !self.ready || text.is_empty() || text.len() + 1 >= MAX_ITEM || binary.len() > MAX_BINARY {
             return Vec::new();
         }
+        vec![self.send_clipboard(binary)]
+    }
+
+    /// The first packet of a `RECV_CLIPBOARD` with `binary`.
+    fn send_clipboard(&mut self, binary: Vec<u8>) -> Vec<u8> {
         let session = self.next_session();
         let mut message = Outgoing::new(cmd::RECV_CLIPBOARD, session, [VERSION_MAJOR, 0, OUR_CAPS, 0, 0, 0], binary);
         let (packet, done) = message.next_packet();
         self.outgoing = (!done).then_some(message);
-        vec![packet]
+        packet
+    }
+
+    /// Packets that put files on the guest clipboard; `file_contents` is the
+    /// XDR `CPFileContents` of `filedrop::file_contents`.
+    pub fn push_files(&mut self, file_contents: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if !self.ready {
+            return Err("the guest has no open-vm-tools desktop session (vmware-user) that takes clipboard data");
+        }
+        let binary = encode_file_clipboard(file_contents);
+        if file_contents.len() >= MAX_ITEM || binary.len() > MAX_BINARY {
+            return Err("too much data for the clipboard of open-vm-tools (4 MB)");
+        }
+        if self.outgoing.is_some() {
+            return Err("the previous clipboard transfer is still running");
+        }
+        // The clipboard now holds files, not the text a guest-side request would get.
+        self.host_text = None;
+        Ok(self.send_clipboard(binary))
+    }
+
+    /// Whether pieces of a big clipboard are still waiting for the guest to ask for them.
+    pub fn sending(&self) -> bool {
+        self.outgoing.is_some()
     }
 }
 
@@ -366,14 +403,26 @@ pub struct Clip {
 /// number of formats, per format 1 byte "exists", 4 bytes size and the data
 /// (text is NUL terminated UTF-8), and a final "changed" byte.
 pub fn encode_clipboard(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() + 64);
+    let mut data = text.as_bytes().to_vec();
+    data.push(0);
+    encode_item(FORMAT_TEXT, &data)
+}
+
+/// A clipboard that holds the files of `CPFileContents` (see
+/// `filedrop::file_contents`).
+pub fn encode_file_clipboard(file_contents: &[u8]) -> Vec<u8> {
+    encode_item(FORMAT_FILECONTENTS, file_contents)
+}
+
+/// A serialized clipboard with the one item `format` (`data` as it is).
+fn encode_item(present: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 64);
     out.extend_from_slice(&FORMAT_MAX.to_le_bytes());
     for format in 1..FORMAT_MAX {
-        if format == FORMAT_TEXT {
+        if format == present {
             out.push(1);
-            out.extend_from_slice(&(text.len() as u32 + 1).to_le_bytes());
-            out.extend_from_slice(text.as_bytes());
-            out.push(0);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
         } else {
             out.push(0);
             out.extend_from_slice(&0u32.to_le_bytes());
@@ -466,13 +515,13 @@ mod tests {
         assert!(dnd.ready());
         let reply = &reaction.packets[0];
         // cmd, type CP, src host, session 0, status 0, params 4 0 caps 0 0 0, sizes 0.
-        assert_eq!(words(reply), [2, 2, 1, 0, 0, 4, 0, 0x15, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(words(reply), [2, 2, 1, 0, 0, 4, 0, 0x1015, 0, 0, 0, 0, 0, 0]);
         assert_eq!(reply.len(), HEADER_SIZE);
 
         // Request for the guest clipboard.
         let t = Instant::now();
         let request = dnd.poll(t).unwrap();
-        assert_eq!(words(&request), [2000, 2, 1, 1, 0, 4, 0, 0x15, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(words(&request), [2000, 2, 1, 1, 0, 4, 0, 0x1015, 0, 0, 0, 0, 0, 0]);
         // Not again before the answer or the timeout.
         assert!(dnd.poll(t + Duration::from_secs(2)).is_none());
         let answer = guest_packet(cmd::SEND_CLIPBOARD, 1, [4, 0, 0, 0, 0, 0], &encode_clipboard("from guest"));
@@ -522,6 +571,43 @@ mod tests {
         assert_eq!(decode_clipboard(&binary).unwrap().text.unwrap(), text);
         // Nothing left to send.
         assert!(dnd.handle_packet(&request_next).packets.is_empty());
+    }
+
+    #[test]
+    fn files_go_on_the_clipboard() {
+        let x = encode_file_clipboard(b"DATA");
+        // 11 formats; only FILECONTENTS (5) is present, with 4 bytes.
+        let mut expect = vec![11, 0, 0, 0];
+        for format in 1..11 {
+            if format == 5 {
+                expect.extend_from_slice(&[1, 4, 0, 0, 0, b'D', b'A', b'T', b'A']);
+            } else {
+                expect.extend_from_slice(&[0, 0, 0, 0, 0]);
+            }
+        }
+        expect.push(1);
+        assert_eq!(x, expect);
+
+        let mut dnd = DndCp::default();
+        assert!(dnd.push_files(b"DATA").is_err());
+        dnd.handle_packet(&guest_packet(cmd::PING, 0, [4, 0, 0x15, 0, 0, 0], &[]));
+        let packet = dnd.push_files(b"DATA").unwrap();
+        assert_eq!(&words(&packet)[..5], &[2002, 2, 1, 1, 0]);
+        assert_eq!(&packet[HEADER_SIZE..], &expect[..]);
+        assert!(!dnd.sending());
+        // Too big for one message: refused with a reason.
+        assert!(dnd.push_files(&vec![0; MAX_ITEM]).unwrap_err().contains("4 MB"));
+
+        // A bigger one goes in pieces and keeps the channel busy meanwhile.
+        let big = vec![7u8; 200_000];
+        let first = dnd.push_files(&big).unwrap();
+        assert_eq!(first.len(), MAX_PACKET);
+        assert!(dnd.sending());
+        assert!(dnd.push_files(b"x").is_err());
+        let next = guest_packet(cmd::REQUEST_NEXT, 2, [2002, words(&first)[11], 0, 0, 0, 0], &[]);
+        while dnd.sending() {
+            assert_eq!(dnd.handle_packet(&next).packets.len(), 1);
+        }
     }
 
     #[test]

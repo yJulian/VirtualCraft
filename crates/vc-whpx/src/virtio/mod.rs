@@ -1,5 +1,6 @@
 //! virtio 1.x devices on the PCI transport ("modern" interface, MSI-X).
 
+pub mod balloon;
 pub mod blk;
 pub mod fs;
 pub mod net;
@@ -182,6 +183,15 @@ pub trait VirtioDevice: Send {
     /// Handles available buffers of `queue`; returns true if any were used.
     fn process(&mut self, queue: usize, queues: &mut [Virtqueue], mem: &GuestMemory) -> bool;
     fn reset(&mut self) {}
+    /// The driver accepted these features (FEATURES_OK); queue roles may depend on them.
+    fn set_driver_features(&mut self, _features: u64) {}
+    /// Device state for live snapshots (`None`: nothing beyond the transport's).
+    fn save_state(&self) -> Option<Value> {
+        None
+    }
+    fn restore_state(&mut self, _state: &Value) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -314,6 +324,30 @@ impl VirtioPci {
         }
     }
 
+    /// Tells the driver that the device configuration changed (config-change
+    /// interrupt), e.g. a new balloon target.
+    pub fn notify_config_change(&mut self) {
+        if self.status & STATUS_DRIVER_OK == 0 {
+            return;
+        }
+        self.config_generation = self.config_generation.wrapping_add(1);
+        self.signal(self.config_vector, 2);
+    }
+
+    /// Access to the queues for device-side actions outside `kick` (returning
+    /// a held-back balloon stats buffer).
+    pub fn with_queues<R>(&mut self, f: impl FnOnce(&mut [Virtqueue], &GuestMemory) -> R) -> R {
+        f(&mut self.queues, &self.mem)
+    }
+
+    /// Interrupts the driver for `queue` (after the device used buffers outside `kick`).
+    pub fn notify_queue(&mut self, queue: usize) {
+        if let Some(q) = self.queues.get(queue) {
+            let v = q.msix_vector;
+            self.signal(v, 1);
+        }
+    }
+
     fn reset(&mut self) {
         self.status = 0;
         self.driver_features = 0;
@@ -381,6 +415,9 @@ impl VirtioPci {
                     self.status = v & !STATUS_FEATURES_OK; // refuse legacy drivers
                 } else {
                     let newly_ok = v & STATUS_DRIVER_OK != 0 && self.status & STATUS_DRIVER_OK == 0;
+                    if v & STATUS_FEATURES_OK != 0 && self.status & STATUS_FEATURES_OK == 0 {
+                        self.dev.set_driver_features(self.driver_features);
+                    }
                     self.status = v;
                     if newly_ok {
                         for q in 0..self.queues.len() {
@@ -512,17 +549,27 @@ impl PciDevice for VirtioPci {
     }
 
     fn save_state(&self) -> Value {
-        pci::with_config(
+        let mut state = pci::with_config(
             save_fields!(self; device_feature_sel, driver_feature_sel, driver_features, status, config_generation,
                 queue_sel, queues, config_vector, isr, msix, msix_pending),
             &self.cfg,
-        )
+        );
+        if let Some(dev) = self.dev.save_state() {
+            state["device"] = dev;
+        }
+        state
     }
 
     fn restore_state(&mut self, state: &Value) -> Result<()> {
         load_fields!(self, state; device_feature_sel, driver_feature_sel, driver_features, status, config_generation,
             queue_sel, queues, config_vector, isr, msix, msix_pending);
         self.cfg.restore(&state["config"])?;
+        if self.status & STATUS_FEATURES_OK != 0 {
+            self.dev.set_driver_features(self.driver_features);
+        }
+        if !state["device"].is_null() {
+            self.dev.restore_state(&state["device"])?;
+        }
         Ok(())
     }
 

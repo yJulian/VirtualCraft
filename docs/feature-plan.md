@@ -107,9 +107,13 @@ Conventions for everyone working on this:
 ### 9. Audio and USB
 * **Audio**: Intel HDA controller (ICH6, 8086:2668) + a simple output codec
   (like QEMU's `hda-output`: one DAC, line out), 44.1/48 kHz 16-bit stereo
-  output via WASAPI shared mode (`windows` crate). Input later. Config
-  `hardware.audio: bool` (default on for graphical VMs created by the
-  wizard). `vc-whpx/src/hda.rs` + `audio_out.rs`.
+  output via WASAPI shared mode (`windows` crate). The codec is duplex (like
+  `hda-duplex`): the ADC behind a mic-in pin gets the host's default
+  microphone through WASAPI capture (`audio_in.rs`, opened only while the
+  guest records; silence otherwise). Config `hardware.audio: bool` (default
+  on for graphical VMs created by the wizard) and `hardware.audio_input: bool`
+  (default off for privacy; CLI `set --audio-input on|off`).
+  `vc-whpx/src/hda.rs` + `audio_out.rs` + `audio_in.rs`.
 * **USB passthrough** (second step, own work package): xHCI controller
   (needed for USB 2/3 devices; UHCI tablet stays) + host access through
   **UsbDk** (loaded dynamically, like Npcap). GUI: USB menu in the display
@@ -127,6 +131,8 @@ Conventions for everyone working on this:
   Linux: open-vm-tools copy/paste (CPv4 over the DnD RPC channel) – larger,
   second step. GUI: toggle in Settings (off / host→guest / both).
   **Status**: Windows (vc-agent) and the host sync are done: RPCI `vc.clipboard.capability <app> 1`, `vc.clipboard.part|set <text>` (guest→host, chunked at 48 KiB), TCLO `vc.clipboard.push <text>` (host→guest), QMP `vc-clipboard-get`/`vc-clipboard-set`. Linux with open-vm-tools is done too (`crates/vc-whpx/src/dndcp.rs`, CP v4 over `copypaste.transport` to `toolbox-dnd`; the host answers `vmx.capability.copypaste_version` with 4, sends `Set_Option copypaste 1`, answers the guest's PING, polls `REQUEST_CLIPBOARD` once a second and pushes `RECV_CLIPBOARD`; text only, multi-packet both ways, up to ~4 MiB). Verified on Fedora 45 live (GNOME/Wayland, vmware-user runs on XWayland): guest to host, host to guest, umlauts, >64 KiB. Known quirk: the first host push after a cold boot was not pasted by GNOME Shell in three tries (later pushes work); `VC_DNDCP_TRACE=1` logs the packets.
+
+* **Drag and drop of files, host to guest**: files dropped on the display of a running VM (egui `dropped_files`; elsewhere a dropped `.vcraft` still imports) go over QMP `vc-drop-files {"paths":[..]}` into the guest, progress in `vc-drop-status`; GUI: status bar text + toast, folders are recursed (symlinks skipped, at most 20 000 entries). Windows: `vc-agent` takes TCLO `vc.file.start|dir|begin|part|end|done` (base64 chunks of 36 KiB, each acknowledged) into `Desktop\VirtualCraft Drops` (never overwrites, Explorer selects the first item), announced with RPCI `vc.file.capability <app> 1`, limit 4 GiB. Linux: open-vm-tools gets the files on its clipboard (CP v4 `RECV_CLIPBOARD` with the files inline as `CPFORMAT_FILECONTENTS`, `crates/vc-whpx/src/dndcp.rs`, `filedrop.rs`); vmware-user stages them and they are pasted with Ctrl+V in the guest's file manager (limit about 4 MB per drop; larger files: shared folder / virtio-fs). Verified on Fedora 45 live (GNOME/Wayland): two files incl. an umlaut name pasted into Nautilus with Ctrl+V (the host must announce `CAP_FILE_CONTENT_CP` in its ping reply, else vmware-user stages the files but never offers them; `VC_DROP=<secs>:<path>[|<path>]` in the `boot_uefi` example does a drop). The Windows agent path is unit tested only (no Windows guest run). **Why not a real drag and drop, why no HGFS server**: the drag (`SRC_DRAG_BEGIN` on `dnd.transport`) aborts the GTK 4 build of vmware-user (Fedora 45: uncaught `out_of_range` in `DnDUIX11::OnSrcDragBegin`, it never fills its staged-file list) and the GTK 3 one needs an X11 session; the file-list variant (`CPFORMAT_FILELIST`) makes the host write the files through the *guest's* HGFS server, reachable only via an `ft.transport` channel that open-vm-tools never registers over GuestRpc.
 
 ## Wave 3
 

@@ -48,6 +48,7 @@ pub struct CreateRequest {
     pub adapter: VideoAdapter,
     pub accel3d: bool,
     pub tpm: bool,
+    pub secure_boot: bool,
     pub audio: bool,
     pub disk: DiskChoice,
     pub disk_size_gib: u64,
@@ -158,11 +159,13 @@ impl Template {
         r.firmware = Firmware::Uefi;
         r.headless = false;
         r.tpm = false;
+        r.secure_boot = false;
         r.audio = true;
         r.disk = DiskChoice::New;
         let (os, cpus, mem, disk) = match self {
             Template::Windows11 => {
                 r.tpm = true;
+                r.secure_boot = true;
                 (OsType::Windows, 4, 8192, 64)
             }
             Template::Windows10 => {
@@ -308,6 +311,7 @@ impl CreateDialog {
                 adapter: VideoAdapter::Std,
                 accel3d: false,
                 tpm: false,
+                secure_boot: false,
                 audio: true,
                 disk: DiskChoice::New,
                 disk_size_gib: 32,
@@ -1160,6 +1164,9 @@ impl CreateDialog {
 
         section(ui, "Security");
         ui.checkbox(&mut r.tpm, "TPM 2.0 (state kept in the VM)");
+        if r.mode == BootMode::Firmware && r.firmware == Firmware::Uefi {
+            ui.checkbox(&mut r.secure_boot, "Secure Boot (native backend, Microsoft keys)");
+        }
         ui.checkbox(&mut r.audio, "Sound (Intel HD Audio, output)");
 
         section(ui, "Network");
@@ -1684,6 +1691,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
     cfg.hardware.cpus = req.cpus;
     cfg.hardware.memory_mib = req.memory_mib;
     cfg.hardware.tpm = req.tpm;
+    cfg.hardware.secure_boot = req.secure_boot && req.mode == BootMode::Firmware && req.firmware == Firmware::Uefi;
     cfg.hardware.audio = req.audio && !req.headless;
     cfg.display.mode = if req.headless { DisplayMode::Headless } else { DisplayMode::Graphical };
     cfg.display.adapter = req.adapter;

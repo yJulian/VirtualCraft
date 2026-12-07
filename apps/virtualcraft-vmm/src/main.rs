@@ -18,6 +18,9 @@ struct Args {
     session_port: u16,
     #[arg(long)]
     serial_port: u16,
+    /// Serve the display over VNC on this port (settings from the bundle's [vnc]).
+    #[arg(long)]
+    vnc_port: Option<u16>,
     /// Run the bundle as Hyper-V VM instead of on the native VMM.
     #[arg(long)]
     hyperv: bool,
@@ -64,6 +67,7 @@ fn main() -> anyhow::Result<()> {
             qmp_port: a.qmp_port,
             session_port: a.session_port,
             serial_port: a.serial_port,
+            vnc_port: a.vnc_port,
         })
     }
 }

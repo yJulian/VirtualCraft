@@ -7,7 +7,7 @@ use eframe::egui::{self, RichText};
 use vc_core::disktools::{self, DiskOp};
 use vc_core::{
     Accelerator, BackendKind, BootOrder, ClipboardMode, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
-    NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
+    HostShutdown, NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
 };
 
 pub enum SettingsAction {
@@ -28,6 +28,10 @@ pub struct SettingsEditor {
     blockers_checked: Instant,
     /// Inline resize dialog: disk index, its current size, the wanted size in GiB.
     resize: Option<(usize, u64, u64)>,
+    /// Existing VM groups to pick from (set by the caller).
+    pub groups: Vec<String>,
+    /// The tags field as typed (the list is parsed from it).
+    tags_text: String,
 }
 
 const GIB: u64 = 1 << 30;
@@ -45,6 +49,68 @@ fn tool_item(ui: &mut egui::Ui, label: &str, reason: Option<&str>) -> bool {
 fn show_in_folder(path: &std::path::Path) {
     let native: PathBuf = path.components().collect();
     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", native.display())).spawn();
+}
+
+/// VNC server of the native VMM: enable, listen address, port, password.
+fn vnc_settings(ui: &mut egui::Ui, vnc: &mut vc_core::Vnc) {
+    let was_enabled = vnc.enabled;
+    ui.checkbox(&mut vnc.enabled, "VNC server (native backend, any VNC viewer)")
+        .on_hover_text("Use the VM without VirtualCraft, e.g. from another machine. The keyboard layout of the guest applies to typed keys.");
+    if vnc.enabled && !was_enabled && vnc.password.is_empty() {
+        vnc.password = vc_core::Vnc::generate_password();
+    }
+    if !vnc.enabled {
+        return;
+    }
+    egui::Grid::new("set-vnc").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+        ui.label("Listen on");
+        let all = vnc.listen_addr() == "0.0.0.0";
+        let text = if all { "All interfaces (0.0.0.0)".to_string() } else if vnc.is_loopback() { "This computer only".to_string() } else { vnc.listen_addr().to_string() };
+        egui::ComboBox::from_id_salt("set-vnc-listen").selected_text(text).show_ui(ui, |ui| {
+            if ui.selectable_label(vnc.is_loopback(), "This computer only (127.0.0.1)").clicked() {
+                vnc.listen.clear();
+            }
+            if ui.selectable_label(all, "All interfaces (0.0.0.0)").clicked() {
+                vnc.listen = "0.0.0.0".into();
+            }
+        });
+        ui.end_row();
+        ui.label("Port");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut vnc.port).range(0..=65535).custom_formatter(|v, _| {
+                if v == 0.0 { "automatic".to_string() } else { format!("{v}") }
+            }));
+            ui.label(RichText::new("automatic = first free port from 5900").weak());
+        });
+        ui.end_row();
+        ui.label("Password");
+        let show_id = ui.id().with("vnc-show-password");
+        let mut show = ui.data(|d| d.get_temp::<bool>(show_id)).unwrap_or(false);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut vnc.password).password(!show).desired_width(140.0));
+            ui.checkbox(&mut show, "Show");
+            if ui.button("Generate").clicked() {
+                vnc.password = vc_core::Vnc::generate_password();
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(show_id, show));
+        ui.end_row();
+    });
+    if vnc.password.chars().count() > 8 {
+        ui.label(RichText::new("VNC only uses the first 8 characters of the password.").weak());
+    }
+    if !vnc.is_loopback() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            if vnc.password.is_empty() {
+                "A password is required when listening on the network."
+            } else {
+                "Reachable from the network. VNC traffic is not encrypted: use it only in trusted networks or through a tunnel."
+            },
+        );
+    } else if vnc.password.is_empty() {
+        ui.label(RichText::new("No password: every program on this computer can connect.").weak());
+    }
 }
 
 fn opt_path_edit(ui: &mut egui::Ui, value: &mut Option<PathBuf>, enabled: bool) {
@@ -93,6 +159,8 @@ impl SettingsEditor {
             tool_blockers: Vec::new(),
             blockers_checked: Instant::now(),
             resize: None,
+            groups: Vec::new(),
+            tags_text: vc_core::config::join_tags(&vm.config.tags),
         };
         e.check_tools();
         e
@@ -158,6 +226,31 @@ impl SettingsEditor {
                     ui.label("Backend");
                     combo!(ui, "set-backend", c.backend.kind, BackendKind);
                     ui.end_row();
+                    ui.label("Group");
+                    ui.horizontal(|ui| {
+                        let mut text = c.group.clone().unwrap_or_default();
+                        let known = &self.groups;
+                        egui::ComboBox::from_id_salt("set-group")
+                            .selected_text(if text.is_empty() { "No group" } else { text.as_str() })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut text, String::new(), "No group");
+                                for g in known {
+                                    ui.selectable_value(&mut text, g.clone(), g);
+                                }
+                            });
+                        ui.add(egui::TextEdit::singleline(&mut text).hint_text("or a new group").desired_width(140.0));
+                        c.group = (!text.trim().is_empty()).then(|| text.trim().to_string());
+                    });
+                    ui.end_row();
+                    ui.label("Tags").on_hover_text("Comma separated; search with tag:name");
+                    // Re-read the field when the config changed elsewhere (discard, reload).
+                    if vc_core::config::parse_tags(&self.tags_text) != c.tags {
+                        self.tags_text = vc_core::config::join_tags(&c.tags);
+                    }
+                    if ui.add(egui::TextEdit::singleline(&mut self.tags_text).hint_text("linux, work").desired_width(320.0)).changed() {
+                        c.tags = vc_core::config::parse_tags(&self.tags_text);
+                    }
+                    ui.end_row();
                 });
 
                 ui.add_space(8.0);
@@ -183,8 +276,31 @@ impl SettingsEditor {
                     ui.label("TPM");
                     ui.checkbox(&mut c.hardware.tpm, "TPM 2.0 (state kept in the VM bundle)");
                     ui.end_row();
+                    ui.label("Secure Boot");
+                    ui.add_enabled(
+                        c.hardware.firmware == Firmware::Uefi,
+                        egui::Checkbox::new(&mut c.hardware.secure_boot, "UEFI Secure Boot (native backend; changing it resets the UEFI boot entries)"),
+                    );
+                    ui.end_row();
                     ui.label("Sound");
                     ui.checkbox(&mut c.hardware.audio, "Intel HD Audio, output (native backend)");
+                    ui.end_row();
+                    ui.label("Microphone");
+                    ui.add_enabled(
+                        c.hardware.audio,
+                        egui::Checkbox::new(&mut c.hardware.audio_input, "Pass the host microphone to the guest (off by default for privacy)"),
+                    );
+                    ui.end_row();
+                    ui.label("Memory balloon").on_hover_text(
+                        "virtio-balloon: the guest can give memory back to Windows (Linux has the driver built in; Windows needs the virtio-win balloon driver)",
+                    );
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut c.hardware.balloon, "Return unused guest memory to the host (native backend)");
+                        ui.add_enabled(
+                            c.hardware.balloon,
+                            egui::Checkbox::new(&mut c.hardware.free_page_reporting, "Free page reporting (the guest reports free memory by itself)"),
+                        );
+                    });
                     ui.end_row();
                     ui.label("Display");
                     combo!(ui, "set-display", c.display.mode, DisplayMode);
@@ -231,6 +347,9 @@ impl SettingsEditor {
                 if let Some(i) = remove {
                     c.usb.remove(i);
                 }
+                ui.add_space(8.0);
+                ui.heading("Remote access");
+                vnc_settings(ui, &mut c.vnc);
                 ui.add_space(8.0);
                 ui.heading("Boot");
                 egui::Grid::new("set-boot").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
@@ -427,6 +546,55 @@ impl SettingsEditor {
                     }
                 }
                 ui.weak("Linux guest: sudo mount -t virtiofs <tag> /mnt/<tag>. Windows guests need the virtio-win \"viofs\" driver and WinFsp.");
+
+                ui.add_space(8.0);
+                ui.heading("Start and stop");
+                egui::Grid::new("set-startstop").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    let s = &mut c.startup;
+                    ui.label("Windows sign-in");
+                    ui.checkbox(&mut s.autostart, "Start when I sign in to Windows")
+                        .on_hover_text("Runs virtualcraft-cli autostart at sign-in: no window, the VMs start one after the other");
+                    ui.end_row();
+                    if s.autostart {
+                        ui.label("Delay");
+                        ui.add(egui::DragValue::new(&mut s.delay_secs).range(0..=3600).suffix(" s"))
+                            .on_hover_text("Wait this long before this VM is started (after the one before it)");
+                        ui.end_row();
+                        ui.label("Order");
+                        ui.add(egui::DragValue::new(&mut s.order).range(-99..=99))
+                            .on_hover_text("Lower numbers start first, then by name");
+                        ui.end_row();
+                    }
+                    ui.label("When Windows shuts down");
+                    combo!(ui, "set-hostshutdown", s.on_host_shutdown, HostShutdown);
+                    ui.end_row();
+                });
+                if c.startup.on_host_shutdown != HostShutdown::Nothing {
+                    ui.weak("Native backend only. Saving the state keeps the VM's memory; it resumes at its next start. A guest shutdown that takes too long is cut off.");
+                }
+
+                ui.add_space(8.0);
+                ui.heading("Automatic snapshots");
+                egui::Grid::new("set-autosnap").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    let a = &mut c.auto_snapshot;
+                    ui.label("Before start");
+                    ui.checkbox(&mut a.before_start, "Take a snapshot before each start");
+                    ui.end_row();
+                    ui.label("While running");
+                    ui.horizontal(|ui| {
+                        ui.label("every");
+                        ui.add(egui::DragValue::new(&mut a.interval_hours).range(0..=720).custom_formatter(|v, _| if v == 0.0 { "off".into() } else { format!("{v}") }));
+                        ui.label("hours (native backend)");
+                    });
+                    ui.end_row();
+                    ui.label("Keep");
+                    ui.add(egui::DragValue::new(&mut a.keep).range(0..=100).suffix(" automatic snapshots"))
+                        .on_hover_text("Older automatic snapshots are deleted at the next start; your own snapshots and snapshots that linked clones build on are never deleted");
+                    ui.end_row();
+                });
+                if c.auto_snapshot.is_enabled() {
+                    ui.weak("Needs VHDX disks inside the VM bundle. Automatic snapshots are marked \"automatic\" in the Snapshots tab.");
+                }
             });
             ui.add_space(10.0);
         });

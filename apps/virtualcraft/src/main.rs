@@ -9,6 +9,7 @@ mod clone_dialog;
 mod console;
 mod create;
 mod display;
+mod filedrop;
 #[cfg(windows)]
 mod gpu_view;
 #[cfg(not(windows))]
@@ -152,6 +153,7 @@ struct App {
     /// Only the VM display, on the whole screen.
     fullscreen: bool,
     confirm: Option<Confirm>,
+    group_dialog: Option<GroupDialog>,
     show_host: bool,
     filter: String,
     snapshot_name: String,
@@ -188,6 +190,7 @@ impl App {
             toasts: Vec::new(),
             fullscreen: false,
             confirm: None,
+            group_dialog: None,
             show_host: false,
             filter: String::new(),
             snapshot_name: String::new(),
@@ -230,6 +233,17 @@ impl App {
         } else {
             self.open_bundle(&path);
         }
+    }
+
+    /// Brings the Windows sign-in entry in line with the VMs' autostart
+    /// settings (on a thread: it runs reg.exe).
+    fn sync_autostart(&self) {
+        let wanted = self.vms.iter().any(|v| v.bundle.as_ref().is_ok_and(|b| b.config.startup.autostart));
+        std::thread::spawn(move || {
+            if let Err(e) = vc_core::autostart::apply(wanted) {
+                eprintln!("Sign-in entry: {e:#}");
+            }
+        });
     }
 
     fn reload(&mut self) {
@@ -325,8 +339,11 @@ impl App {
         let backends = self.backends.clone();
         let name = vm.config.name.clone();
         self.spawn(ctx, format!("Start “{name}”"), move |_| {
-            let kind = backends.start(&vm, &StartOptions { window })?;
-            Ok(JobDone::Message(format!("“{name}” started ({})", kind.label())))
+            let (kind, warning) = backends.start_noted(&vm, &StartOptions { window })?;
+            Ok(JobDone::Message(match warning {
+                Some(w) => format!("“{name}” started ({}). {w}", kind.label()),
+                None => format!("“{name}” started ({})", kind.label()),
+            }))
         });
         self.tab = if self.selected_bundle().is_some_and(|b| b.config.is_headless()) { Tab::Console } else { Tab::Display };
     }
@@ -385,6 +402,13 @@ impl App {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        // Files dropped on the display of a running VM go into the guest.
+        if !dropped.is_empty() {
+            if let Some(d) = self.display.as_mut().filter(|d| d.takes_drop(ctx)) {
+                d.drop_files(ctx, dropped);
+                return;
+            }
+        }
         for p in dropped {
             if self.create.as_mut().is_some_and(|d| d.drop_file(&p)) {
                 continue;
@@ -580,85 +604,168 @@ impl App {
                             }
                         });
                     }
-                    let filter = self.filter.to_lowercase();
-                    let mut shown = 0;
-                    for e in &self.vms {
-                        let (name, state) = match &e.bundle {
-                            Ok(b) => (b.config.name.clone(), Some(self.poller.state(&b.root))),
-                            Err(_) => (e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), None),
-                        };
-                        if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
-                            continue;
+                    let matching: Vec<&VmEntry> = self.vms.iter().filter(|e| list_matches(e, &self.filter)).collect();
+                    let searching = !self.filter.trim().is_empty();
+                    let groups = self.group_names();
+                    if groups.is_empty() {
+                        for e in &matching {
+                            self.list_entry(ui, e, &groups, &mut action);
                         }
-                        shown += 1;
-                        let selected = self.selected.as_ref() == Some(&e.path);
-                        let resp = vm_row(ui, e, &name, state.as_ref(), selected, self.settings.get(&e.path).is_some_and(|s| s.is_dirty()));
-                        if resp.clicked() {
-                            action = Some(ListAction::Select(e.path.clone()));
-                        }
-                        let Ok(b) = &e.bundle else {
-                            resp.context_menu(|ui| {
-                                if ui.button("Remove from list").clicked() {
-                                    action = Some(ListAction::Forget(e.path.clone()));
+                    } else {
+                        // Groups in the library's order, VMs without a group at the end.
+                        let dragging = egui::DragAndDrop::has_payload_of_type::<DraggedVm>(ctx);
+                        for g in &groups {
+                            let members: Vec<&&VmEntry> = matching.iter().filter(|e| entry_group(e).is_some_and(|x| x.eq_ignore_ascii_case(g))).collect();
+                            if searching && members.is_empty() {
+                                continue;
+                            }
+                            // A search opens the groups that hold hits.
+                            let collapsed = self.lib.is_group_collapsed(g) && !searching;
+                            let head = group_header(ui, g, members.len(), collapsed, true);
+                            if head.clicked() {
+                                action = Some(ListAction::ToggleGroup(g.clone()));
+                            }
+                            if let Some(d) = head.dnd_release_payload::<DraggedVm>() {
+                                action = Some(ListAction::MoveToGroup(d.path.clone(), Some(g.clone())));
+                            }
+                            head.context_menu(|ui| {
+                                if ui.button("Rename group …").clicked() {
+                                    action = Some(ListAction::RenameGroup(g.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Delete group").on_hover_text("The VMs in it are kept").clicked() {
+                                    action = Some(ListAction::DeleteGroup(g.clone()));
                                     ui.close_menu();
                                 }
                             });
-                            continue;
-                        };
-                        let active = state.as_ref().is_some_and(|s| s.is_active());
-                        if resp.double_clicked() {
-                            action = Some(if active { ListAction::Show(e.path.clone()) } else { ListAction::Start(b.clone()) });
+                            if !collapsed {
+                                for e in members {
+                                    egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+                                        self.list_entry(ui, e, &groups, &mut action);
+                                    });
+                                }
+                            }
                         }
-                        resp.context_menu(|ui| {
-                            let mut pick = |a: ListAction, ui: &mut egui::Ui| {
-                                action = Some(a);
-                                ui.close_menu();
-                            };
-                            if active {
-                                if ui.button("Show display").clicked() {
-                                    pick(ListAction::Show(e.path.clone()), ui);
-                                }
-                                if ui.button("Shut down").clicked() {
-                                    pick(ListAction::Shutdown(b.clone()), ui);
-                                }
-                                if ui.button("Power off …").clicked() {
-                                    pick(ListAction::PowerOff(b.clone()), ui);
-                                }
-                            } else if ui.button("▶ Start").clicked() {
-                                pick(ListAction::Start(b.clone()), ui);
+                        let loose: Vec<&&VmEntry> = matching.iter().filter(|e| entry_group(e).is_none()).collect();
+                        if !loose.is_empty() || (dragging && !searching) {
+                            let head = group_header(ui, "Ungrouped", loose.len(), false, false);
+                            if let Some(d) = head.dnd_release_payload::<DraggedVm>() {
+                                action = Some(ListAction::MoveToGroup(d.path.clone(), None));
                             }
-                            ui.separator();
-                            if ui.button("Settings").clicked() {
-                                pick(ListAction::Tab(e.path.clone(), Tab::Settings), ui);
+                            for e in loose {
+                                self.list_entry(ui, e, &groups, &mut action);
                             }
-                            if ui.button("Snapshots").clicked() {
-                                pick(ListAction::Tab(e.path.clone(), Tab::Snapshots), ui);
-                            }
-                            if ui.add_enabled(!active, egui::Button::new("Export …")).clicked() {
-                                pick(ListAction::Export(b.clone()), ui);
-                            }
-                            if ui.button("Clone …").clicked() {
-                                pick(ListAction::Clone(b.clone()), ui);
-                            }
-                            if ui.button("Show in folder").clicked() {
-                                open_in_file_manager(&b.root);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.add_enabled(!active, egui::Button::new("Remove …")).clicked() {
-                                pick(ListAction::Remove(b.clone()), ui);
-                            }
-                        });
+                        }
                     }
-                    if shown == 0 && !self.vms.is_empty() {
+                    if matching.is_empty() && !self.vms.is_empty() {
                         ui.add_space(16.0);
                         ui.vertical_centered(|ui| ui.label(RichText::new("No VM matches the search").color(chrome::Palette::WEAK)));
+                    }
+                    // The dragged VM follows the pointer.
+                    if let (Some(d), Some(pos)) = (egui::DragAndDrop::payload::<DraggedVm>(ctx), ctx.pointer_latest_pos()) {
+                        egui::Area::new(egui::Id::new("vm-drag-ghost"))
+                            .order(egui::Order::Tooltip)
+                            .fixed_pos(pos + egui::vec2(14.0, 10.0))
+                            .interactable(false)
+                            .show(ctx, |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(RichText::new(&d.name).strong()));
+                            });
                     }
                 });
             });
         if let Some(a) = action {
             self.list_action(ctx, a);
         }
+    }
+
+    /// Groups in display order, from the library's order and what the VMs use.
+    fn group_names(&self) -> Vec<String> {
+        vc_core::library::ordered_groups(&self.lib.config.groups, self.vms.iter().filter_map(|e| e.bundle.as_ref().ok()?.config.group.as_deref()))
+    }
+
+    /// One VM of the list: row, drag source and context menu.
+    fn list_entry(&self, ui: &mut egui::Ui, e: &VmEntry, groups: &[String], action: &mut Option<ListAction>) {
+        let (name, state) = match &e.bundle {
+            Ok(b) => (b.config.name.clone(), Some(self.poller.state(&b.root))),
+            Err(_) => (e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), None),
+        };
+        let selected = self.selected.as_ref() == Some(&e.path);
+        let resp = vm_row(ui, e, &name, state.as_ref(), selected, self.settings.get(&e.path).is_some_and(|s| s.is_dirty()));
+        if resp.clicked() {
+            *action = Some(ListAction::Select(e.path.clone()));
+        }
+        resp.dnd_set_drag_payload(DraggedVm { path: e.path.clone(), name: name.clone() });
+        let Ok(b) = &e.bundle else {
+            resp.context_menu(|ui| {
+                if ui.button("Remove from list").clicked() {
+                    *action = Some(ListAction::Forget(e.path.clone()));
+                    ui.close_menu();
+                }
+            });
+            return;
+        };
+        let active = state.as_ref().is_some_and(|s| s.is_active());
+        if resp.double_clicked() {
+            *action = Some(if active { ListAction::Show(e.path.clone()) } else { ListAction::Start(b.clone()) });
+        }
+        resp.context_menu(|ui| {
+            let mut pick = |a: ListAction, ui: &mut egui::Ui| {
+                *action = Some(a);
+                ui.close_menu();
+            };
+            if active {
+                if ui.button("Show display").clicked() {
+                    pick(ListAction::Show(e.path.clone()), ui);
+                }
+                if ui.button("Shut down").clicked() {
+                    pick(ListAction::Shutdown(b.clone()), ui);
+                }
+                if ui.button("Power off …").clicked() {
+                    pick(ListAction::PowerOff(b.clone()), ui);
+                }
+            } else if ui.button("▶ Start").clicked() {
+                pick(ListAction::Start(b.clone()), ui);
+            }
+            ui.separator();
+            if ui.button("Settings").clicked() {
+                pick(ListAction::Tab(e.path.clone(), Tab::Settings), ui);
+            }
+            if ui.button("Snapshots").clicked() {
+                pick(ListAction::Tab(e.path.clone(), Tab::Snapshots), ui);
+            }
+            ui.menu_button("Move to group", |ui| {
+                let current = b.config.group.as_deref();
+                for g in groups {
+                    let here = current.is_some_and(|c| c.eq_ignore_ascii_case(g));
+                    if ui.add_enabled(!here, egui::Button::new(g)).clicked() {
+                        pick(ListAction::MoveToGroup(e.path.clone(), Some(g.clone())), ui);
+                    }
+                }
+                if !groups.is_empty() {
+                    ui.separator();
+                }
+                if ui.add_enabled(current.is_some(), egui::Button::new("No group")).clicked() {
+                    pick(ListAction::MoveToGroup(e.path.clone(), None), ui);
+                }
+                if ui.button("New group …").clicked() {
+                    pick(ListAction::NewGroup(Some(e.path.clone())), ui);
+                }
+            });
+            if ui.add_enabled(!active, egui::Button::new("Export …")).clicked() {
+                pick(ListAction::Export(b.clone()), ui);
+            }
+            if ui.button("Clone …").clicked() {
+                pick(ListAction::Clone(b.clone()), ui);
+            }
+            if ui.button("Show in folder").clicked() {
+                open_in_file_manager(&b.root);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.add_enabled(!active, egui::Button::new("Remove …")).clicked() {
+                pick(ListAction::Remove(b.clone()), ui);
+            }
+        });
     }
 
     fn list_action(&mut self, ctx: &egui::Context, action: ListAction) {
@@ -691,6 +798,83 @@ impl App {
                 }
                 self.reload();
             }
+            ListAction::MoveToGroup(path, group) => {
+                let result = match self.vms.iter().find(|v| v.path == path).and_then(|v| v.bundle.as_ref().ok()).cloned() {
+                    Some(b) => self.lib.set_vm_group(&b, group.as_deref()),
+                    None => Ok(()),
+                };
+                match result {
+                    Ok(()) => {
+                        // A VM dropped into a folded group would vanish: open it.
+                        if let Some(g) = &group {
+                            let _ = self.lib.set_group_collapsed(g, false);
+                        }
+                    }
+                    Err(e) => self.toast(format!("{e:#}"), true),
+                }
+                self.reload();
+            }
+            ListAction::NewGroup(vm) => self.group_dialog = Some(GroupDialog { rename: None, vm, name: String::new() }),
+            ListAction::RenameGroup(old) => self.group_dialog = Some(GroupDialog { rename: Some(old.clone()), vm: None, name: old }),
+            ListAction::DeleteGroup(name) => {
+                let count = self.vms.iter().filter(|e| entry_group(e).is_some_and(|g| g.eq_ignore_ascii_case(&name))).count();
+                match self.lib.delete_group(&name) {
+                    Ok(()) => self.toast(format!("Group “{name}” deleted – its {count} VM{} stay in the list", if count == 1 { "" } else { "s" }), false),
+                    Err(e) => self.toast(format!("{e:#}"), true),
+                }
+                self.reload();
+            }
+            ListAction::ToggleGroup(name) => {
+                let collapsed = self.lib.is_group_collapsed(&name);
+                if let Err(e) = self.lib.set_group_collapsed(&name, !collapsed) {
+                    self.toast(format!("{e:#}"), true);
+                }
+            }
+        }
+    }
+
+    /// Name prompt for a new or renamed group.
+    fn group_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.group_dialog else { return };
+        let (mut ok, mut close) = (false, false);
+        let frame = egui::Frame::popup(&ctx.style()).inner_margin(20).corner_radius(12.0);
+        let resp = egui::Modal::new(egui::Id::new("group-dialog")).frame(frame).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new(if d.rename.is_some() { "Rename group" } else { "New group" }).size(17.0).strong());
+            ui.add_space(8.0);
+            let edit = ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Group name").desired_width(f32::INFINITY));
+            edit.request_focus();
+            let valid = !d.name.trim().is_empty();
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid {
+                ok = true;
+            }
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if d.rename.is_some() { "Rename" } else { "Create" };
+                if ui.add_enabled(valid, chrome::primary_button(label).min_size(egui::vec2(100.0, 30.0))).clicked() {
+                    ok = true;
+                }
+                if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(90.0, 30.0))).clicked() {
+                    close = true;
+                }
+            });
+        });
+        close |= resp.should_close();
+        if ok {
+            let d = self.group_dialog.take().unwrap();
+            let result = match (&d.rename, &d.vm) {
+                (Some(old), _) => self.lib.rename_group(old, &d.name),
+                (None, vm) => self.lib.add_group(&d.name).and_then(|()| match vm.as_ref().and_then(|p| self.vms.iter().find(|v| &v.path == p)).and_then(|v| v.bundle.as_ref().ok()).cloned() {
+                    Some(b) => self.lib.set_vm_group(&b, Some(&d.name)),
+                    None => Ok(()),
+                }),
+            };
+            if let Err(e) = result {
+                self.toast(format!("{e:#}"), true);
+            }
+            self.reload();
+        } else if close {
+            self.group_dialog = None;
         }
     }
 
@@ -995,6 +1179,9 @@ impl App {
                     ui.add_space(depth as f32 * 18.0);
                     ui.label(RichText::new(&s.name).strong());
                     ui.label(RichText::new(s.created.with_timezone(&chrono_local()).format("%Y-%m-%d %H:%M").to_string()).weak());
+                    if s.auto {
+                        ui.label(RichText::new("automatic").weak()).on_hover_text("Taken by the automatic snapshot policy; pruned when it is over the limit");
+                    }
                     if s.is_live() {
                         ui.label(RichText::new("▶ with memory").weak()).on_hover_text("Taken while the VM was running: restoring it resumes the VM at that point");
                     }
@@ -1083,8 +1270,10 @@ impl App {
                     c.ui(ui);
                 }
                 Tab::Settings => {
+                    let groups = self.group_names();
                     let editor = self.settings.entry(vm.root.clone()).or_insert_with(|| SettingsEditor::new(&vm));
                     editor.sync(&vm);
+                    editor.groups = groups;
                     if let Some(action) = editor.ui(ui, state.is_active()) {
                         self.settings_action(ctx, &vm, action);
                     }
@@ -1153,8 +1342,12 @@ impl App {
                         if let Some(s) = self.settings.get_mut(&vm.root) {
                             s.saved(cfg);
                         }
+                        if let Some(g) = &b.config.group {
+                            let _ = self.lib.add_group(g);
+                        }
                         self.reload();
                         self.toast("Settings saved", false);
+                        self.sync_autostart();
                     }
                     Err(e) => self.toast(format!("{e:#}"), true),
                 }
@@ -1227,6 +1420,8 @@ impl App {
                 None => {}
             }
         }
+
+        self.group_dialog_ui(ctx);
 
         if let Some(confirm) = &mut self.confirm {
             let mut close = false;
@@ -1370,6 +1565,10 @@ impl App {
                         }
                     }
                     ui.separator();
+                }
+                if let Some(text) = self.display.as_ref().and_then(|d| d.drop_progress()) {
+                    ui.spinner();
+                    ui.label(text);
                 }
             });
         });
@@ -1589,11 +1788,78 @@ enum ListAction {
     Remove(VmBundle),
     /// Drop a library entry whose bundle is gone.
     Forget(PathBuf),
+    /// Put the VM at this path into a group (`None`: out of any group).
+    MoveToGroup(PathBuf, Option<String>),
+    /// Ask for a group name; with a VM path, the VM moves into the new group.
+    NewGroup(Option<PathBuf>),
+    RenameGroup(String),
+    DeleteGroup(String),
+    ToggleGroup(String),
+}
+
+/// Drag-and-drop payload: a VM of the list on its way to a group header.
+struct DraggedVm {
+    path: PathBuf,
+    name: String,
+}
+
+/// A name prompt for groups (new group, optionally for a VM, or rename).
+struct GroupDialog {
+    /// `Some(old name)`: renaming; otherwise a new group.
+    rename: Option<String>,
+    /// VM that moves into the new group.
+    vm: Option<PathBuf>,
+    name: String,
+}
+
+fn entry_group(e: &VmEntry) -> Option<&str> {
+    e.bundle.as_ref().ok()?.config.group.as_deref()
+}
+
+/// Search of the VM list: name, tags and group (see `VmConfig::matches_query`).
+fn list_matches(e: &VmEntry, query: &str) -> bool {
+    match &e.bundle {
+        Ok(b) => b.config.matches_query(query),
+        Err(_) => {
+            let name = e.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            query.to_lowercase().split_whitespace().all(|w| name.contains(w))
+        }
+    }
+}
+
+/// Header of a group in the VM list: fold arrow, name and number of VMs.
+/// Also the drop target for dragged VMs.
+fn group_header(ui: &mut egui::Ui, name: &str, count: usize, collapsed: bool, foldable: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), if foldable { egui::Sense::click() } else { egui::Sense::hover() });
+    let dropping = resp.dnd_hover_payload::<DraggedVm>().is_some();
+    let p = ui.painter();
+    if dropping {
+        p.rect_filled(rect, 6.0, chrome::Palette::ACCENT.gamma_multiply(0.25));
+        p.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, chrome::Palette::ACCENT), egui::StrokeKind::Inside);
+    } else if resp.hovered() && foldable {
+        p.rect_filled(rect, 6.0, Color32::from_white_alpha(8));
+    }
+    let c = egui::pos2(rect.min.x + 14.0, rect.center().y);
+    let color = chrome::Palette::WEAK;
+    let tri = if !foldable {
+        Vec::new()
+    } else if collapsed {
+        vec![c + egui::vec2(-2.5, -4.5), c + egui::vec2(-2.5, 4.5), c + egui::vec2(3.5, 0.0)]
+    } else {
+        vec![c + egui::vec2(-4.5, -2.5), c + egui::vec2(4.5, -2.5), c + egui::vec2(0.0, 3.5)]
+    };
+    if !tri.is_empty() {
+        p.add(egui::Shape::convex_polygon(tri, color, egui::Stroke::NONE));
+    }
+    let clip = p.with_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)));
+    clip.text(egui::pos2(rect.min.x + 28.0, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), color.gamma_multiply(1.3));
+    clip.text(egui::pos2(rect.max.x - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), egui::FontId::proportional(12.0), color);
+    resp
 }
 
 /// One entry of the VM list: status, name and a line of details.
 fn vm_row(ui: &mut egui::Ui, e: &VmEntry, name: &str, state: Option<&VmState>, selected: bool, unsaved: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), egui::Sense::click_and_drag());
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 8.0, chrome::Palette::ACCENT.gamma_multiply(0.22));
@@ -1622,10 +1888,13 @@ fn vm_row(ui: &mut egui::Ui, e: &VmEntry, name: &str, state: Option<&VmState>, s
     let (sub, sub_color) = match (&e.bundle, state) {
         (Err(_), _) => ("Bundle not found".to_string(), Color32::from_rgb(220, 120, 60)),
         (Ok(_), Some(s)) if s.is_active() => (s.label(), color),
-        (Ok(b), _) => (
-            format!("{} · {} vCPU · {}", b.config.os.label(), b.config.hardware.cpus, format_size(b.config.hardware.memory_mib << 20)),
-            chrome::Palette::WEAK,
-        ),
+        (Ok(b), _) => {
+            let tags: String = b.config.tags.iter().map(|t| format!(" #{t}")).collect();
+            (
+                format!("{} · {} vCPU · {}{tags}", b.config.os.label(), b.config.hardware.cpus, format_size(b.config.hardware.memory_mib << 20)),
+                chrome::Palette::WEAK,
+            )
+        }
     };
     clip.text(egui::pos2(x, rect.center().y + 10.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(12.0), sub_color);
     resp

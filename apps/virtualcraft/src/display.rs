@@ -140,6 +140,8 @@ enum Done {
     Clipboard(egui::ColorImage),
     /// The ISO now in the drive.
     Iso(Option<PathBuf>),
+    /// Progress or result of files dropped into the VM.
+    Drop(crate::filedrop::Report),
 }
 
 /// Pictures\VirtualCraft (home directory as the fallback).
@@ -177,6 +179,11 @@ pub struct DisplayView {
     /// Set by the app while the window is full screen (no toolbar).
     pub fullscreen: bool,
     fullscreen_request: bool,
+    /// Where the picture was last drawn (screen) and in which pass: files
+    /// dropped there go into the VM.
+    picture: Option<(Rect, u64)>,
+    /// Status bar text while files are being dropped into the VM.
+    drop_progress: Option<String>,
 }
 
 impl DisplayView {
@@ -217,7 +224,30 @@ impl DisplayView {
             cursor_texture: None,
             fullscreen: false,
             fullscreen_request: false,
+            picture: None,
+            drop_progress: None,
         }
+    }
+
+    /// Whether files dropped now land on the picture (the pointer position of
+    /// a drag from outside is not always known: then the display wins).
+    pub fn takes_drop(&self, ctx: &egui::Context) -> bool {
+        let Some((rect, pass)) = self.picture else { return false };
+        ctx.cumulative_pass_nr() <= pass + 2 && ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| rect.contains(p))
+    }
+
+    /// Status bar text while files are being dropped into the VM.
+    pub fn drop_progress(&self) -> Option<&str> {
+        self.drop_progress.as_deref()
+    }
+
+    /// Sends dropped files into the guest.
+    pub fn drop_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let (tx, ctx) = (self.jobs.0.clone(), ctx.clone());
+        crate::filedrop::spawn(&self.vm, paths, move |r| {
+            let _ = tx.send(Done::Drop(r));
+            ctx.request_repaint();
+        });
     }
 
     fn send(&self, events: Vec<InputEvent>) {
@@ -370,6 +400,11 @@ impl DisplayView {
             inner.inner
         };
 
+        self.picture = Some((rect, ui.ctx().cumulative_pass_nr()));
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) && self.takes_drop(ui.ctx()) {
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Drop files to copy them into the VM", egui::FontId::proportional(20.0), Color32::WHITE);
+        }
         if response.clicked() && !self.capture {
             self.capture = true;
             return;
@@ -415,6 +450,8 @@ impl DisplayView {
                 Done::Notice(text, error) => self.notices.push_back((text, error)),
                 Done::Clipboard(img) => ctx.copy_image(img),
                 Done::Iso(iso) => self.iso = iso,
+                Done::Drop(crate::filedrop::Report::Progress(text)) => self.drop_progress = text,
+                Done::Drop(crate::filedrop::Report::Notice(text, error)) => self.notices.push_back((text, error)),
             }
         }
     }

@@ -5,6 +5,8 @@ use std::time::Duration;
 
 #[path = "clipboard.rs"]
 mod clipboard;
+#[path = "files.rs"]
+mod files;
 
 // ---------------------------------------------------------------------------
 // Backdoor and message channels (open-vm-tools lib/message)
@@ -348,12 +350,14 @@ fn handle(command: &str) -> String {
                     "tools.capability.display_topology_set 1",
                     "tools.capability.resolution_server toolbox 1",
                     "vc.clipboard.capability toolbox 1",
+                    "vc.file.capability toolbox 1",
                 ] {
                     rpci.request(cap);
                 }
             }
             "OK ".into()
         }
+        c if c.starts_with("vc.file.") => files::handle(command),
         "vc.clipboard.push" => {
             let text = command.split_once(' ').map_or("", |(_, t)| t);
             if clipboard::set_text(text) {

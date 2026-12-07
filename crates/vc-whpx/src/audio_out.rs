@@ -170,14 +170,14 @@ impl PcmSink for AudioOut {
 
 /// Sample layout of the endpoint's mix format.
 #[derive(Clone, Copy)]
-struct Layout {
-    rate: u32,
-    channels: usize,
-    float: bool,
-    bits: usize,
+pub(crate) struct Layout {
+    pub(crate) rate: u32,
+    pub(crate) channels: usize,
+    pub(crate) float: bool,
+    pub(crate) bits: usize,
 }
 
-unsafe fn layout_of(fmt: *const WAVEFORMATEX) -> Layout {
+pub(crate) unsafe fn layout_of(fmt: *const WAVEFORMATEX) -> Layout {
     // The structure is packed; read through unaligned copies.
     let f = std::ptr::read_unaligned(fmt);
     let tag = f.wFormatTag;

@@ -137,6 +137,43 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
+    // VC_BALLOON_LOG=<n>: every n seconds the working set and balloon figures;
+    // VC_BALLOON_TARGET="60:512;200:1024": at second 60 ask the guest to shrink to 512 MiB, ...
+    if let Some(every) = env("VC_BALLOON_LOG").and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0) {
+        let with_vm = with_vm.clone();
+        std::thread::spawn(move || {
+            for i in 1.. {
+                std::thread::sleep(Duration::from_secs(every));
+                let ws = vc_core::stats::process_metrics(std::process::id()).map_or(0, |m| m.working_set >> 20);
+                with_vm(&|vm| {
+                    if let Some(b) = vm.balloon() {
+                        b.refresh_stats();
+                    }
+                    let b = vm.balloon().map(|b| b.shared().to_json());
+                    eprintln!("\n[balloon t={}s working set {ws} MiB: {}]", i * every, b.map_or("no device".into(), |b| b.to_string()));
+                });
+            }
+        });
+    }
+    if let Some(script) = env("VC_BALLOON_TARGET") {
+        let with_vm = with_vm.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            for entry in script.split(';') {
+                let Some((at, mib)) = entry.split_once(':') else { continue };
+                let (at, mib): (u64, u64) = (at.trim().parse().unwrap_or(0), mib.trim().parse().unwrap_or(0));
+                if let Some(wait) = Duration::from_secs(at).checked_sub(start.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+                with_vm(&|vm| {
+                    if let Some(b) = vm.balloon() {
+                        eprintln!("\n[balloon target {mib} MiB]");
+                        b.set_target(mib << 20);
+                    }
+                });
+            }
+        });
+    }
     {
         let current = current.clone();
         let quit = quit.clone();
@@ -151,6 +188,32 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // VC_DROP=<seconds>:<path>[|<path>...]: drop host files into the guest then
+    if let Some(spec) = env("VC_DROP") {
+        let (secs, paths) = spec.split_once(':').unwrap_or(("0", ""));
+        let secs: u64 = secs.parse()?;
+        let paths: Vec<std::path::PathBuf> = paths.split('|').map(Into::into).collect();
+        let current = current.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            let Some(vm) = current.lock().unwrap().clone() else { return };
+            // VC_DROP_TWICE=1: again after 15 s (GNOME may ignore the first clipboard after boot)
+            for round in 0..if std::env::var_os("VC_DROP_TWICE").is_some() { 2 } else { 1 } {
+                if round > 0 {
+                    std::thread::sleep(Duration::from_secs(15));
+                }
+                eprintln!("[Drop {paths:?}: {:?}]", vm.drop_files(&paths).map(|s| s.state));
+                for _ in 0..600 {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let status = vm.drop_status();
+                    eprintln!("[Drop status {status:?}]");
+                    if format!("{:?}", status.state) != "Running" {
+                        break;
+                    }
+                }
+            }
+        });
+    }
     if let Some((secs, path)) = env("VC_SAVE").as_deref().and_then(|v| v.split_once(':')) {
         let (secs, path): (u64, String) = (secs.parse()?, path.into());
         let current = current.clone();
@@ -206,7 +269,10 @@ fn main() -> anyhow::Result<()> {
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
             audio: env("VC_AUDIO").is_some(),
+            audio_input: env("VC_AUDIO_INPUT").is_some(),
             usb_xhci: false,
+            // VC_BALLOON=1: virtio-balloon with free page reporting, 0: balloon only
+            balloon: env("VC_BALLOON").map(|v| v != "0"),
             windows_guest: false,
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
             // VC_SHARE=<tag>=<dir>[,ro]

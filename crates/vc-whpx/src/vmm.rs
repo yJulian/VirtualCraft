@@ -18,16 +18,18 @@ use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
 use crate::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
-use crate::{firmware, keymap, native_disk_format, png, usb_host};
+use crate::{firmware, keymap, native_disk_format, png, secureboot, usb_host};
 
 pub struct VmmArgs {
     pub bundle: PathBuf,
     pub qmp_port: u16,
     pub session_port: u16,
     pub serial_port: u16,
+    /// Port of the built-in VNC server ([vnc] enabled in the VM config).
+    pub vnc_port: Option<u16>,
 }
 
-type CurrentVm = Arc<Mutex<Option<Arc<Vm>>>>;
+pub(crate) type CurrentVm = Arc<Mutex<Option<Arc<Vm>>>>;
 
 /// Last absolute pointer position (normalized and in guest pixels for the
 /// PS/2 fallback) and button state.
@@ -149,13 +151,25 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         None => {
             let fw = firmware::locate().with_context(firmware::missing_hint)?;
             let vars_path = bundle.nvram_dir().join("efivars.fd");
-            if !vars_path.exists() {
+            let secure_boot = cfg.hardware.secure_boot;
+            // Create the variable store; it is recreated when Secure Boot was switched
+            // (boot entries of the guest are lost).
+            let existing = vars_path.exists().then(|| std::fs::read(&vars_path)).transpose().context("read UEFI variable store")?;
+            if let Some(vars) = secureboot::reconcile(existing.as_deref(), &fw.vars_template()?, secure_boot)? {
+                if existing.is_some() {
+                    eprintln!("Secure Boot setting changed: UEFI variable store recreated (boot entries reset)");
+                }
                 std::fs::create_dir_all(bundle.nvram_dir())?;
-                std::fs::write(&vars_path, fw.vars_template()?).context("create UEFI variable store")?;
+                std::fs::write(&vars_path, vars).context("create UEFI variable store")?;
             }
-            eprintln!("UEFI-Firmware: {}", fw.describe());
+            eprintln!("UEFI-Firmware: {}{}", fw.describe(), if secure_boot { " (Secure Boot)" } else { "" });
+            let code = if secure_boot {
+                fw.secure_boot_code()?.context("this UEFI firmware has no Secure Boot build (OVMF_CODE.secboot.fd)")?
+            } else {
+                fw.code().context("read UEFI firmware")?
+            };
             BootSpec::Uefi {
-                code: fw.code().context("read UEFI firmware")?,
+                code,
                 vars: std::fs::read(&vars_path).context("read UEFI variable store")?,
                 vars_path,
             }
@@ -238,7 +252,9 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         shutdown_ctrl_alt_del: cfg.os != OsType::Windows,
         usb_tablet: cfg.display.mode == DisplayMode::Graphical,
         audio: cfg.hardware.audio,
+        audio_input: cfg.hardware.audio_input,
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
+        balloon: cfg.hardware.balloon.then_some(cfg.hardware.free_page_reporting),
         windows_guest: cfg.os == OsType::Windows,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
@@ -297,11 +313,17 @@ pub fn run(args: VmmArgs) -> Result<()> {
     let current: CurrentVm = Arc::new(Mutex::new(None));
     let quit = Arc::new(AtomicBool::new(false));
 
+    crate::hostshutdown::spawn(current.clone(), quit.clone(), bundle.root.clone());
+    crate::autosnap::spawn(current.clone(), bundle.root.clone());
     let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("bind serial port")?;
     spawn_serial_server(serial_listener, clients, current.clone());
     for port in [args.session_port, args.qmp_port] {
         let listener = TcpListener::bind(("127.0.0.1", port)).context("bind monitor port")?;
         spawn_monitor_server(listener, current.clone(), quit.clone(), bundle.root.clone());
+    }
+
+    if let Some(port) = args.vnc_port {
+        crate::vnc_host::start(current.clone(), &bundle, port)?;
     }
 
     // A restored live snapshot: continue where it was taken.
@@ -491,7 +513,7 @@ fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBo
 }
 
 /// The running VM's side of a live snapshot.
-struct LiveVm<'a>(&'a Vm);
+pub(crate) struct LiveVm<'a>(pub(crate) &'a Vm);
 
 impl vc_core::snapshot::LiveVm for LiveVm<'_> {
     fn save_state(&mut self, path: &Path) -> Result<()> {
@@ -508,7 +530,7 @@ impl vc_core::snapshot::LiveVm for LiveVm<'_> {
 }
 
 /// Live snapshot: pause, save machine state and freeze the disks, continue.
-fn live_snapshot(vm: &Vm, bundle: &Path, name: &str) -> Result<Value> {
+pub(crate) fn live_snapshot(vm: &Vm, bundle: &Path, name: &str, auto: bool) -> Result<Value> {
     let bundle = VmBundle::open(bundle)?;
     let t = Instant::now();
     let was_running = vm.pause_sync()?;
@@ -517,8 +539,23 @@ fn live_snapshot(vm: &Vm, bundle: &Path, name: &str) -> Result<Value> {
         vm.resume();
     }
     let snapshot = result?;
+    if auto {
+        vc_core::snapshot::mark_auto(&bundle, snapshot.id)?;
+    }
     eprintln!("Live snapshot “{}” taken in {:.1} s", snapshot.name, t.elapsed().as_secs_f64());
     Ok(json!({ "id": snapshot.id.to_string() }))
+}
+
+/// `vc-drop-files` / `vc-drop-status`: how the latest file drop stands.
+fn drop_status_json(s: &crate::guest_rpc::DropStatus) -> Value {
+    use crate::guest_rpc::DropState;
+    let state = match s.state {
+        DropState::Idle => "idle",
+        DropState::Running => "running",
+        DropState::Done => "done",
+        DropState::Failed => "failed",
+    };
+    json!({ "state": state, "sent": s.sent, "total": s.total, "files": s.files, "message": s.message })
 }
 
 fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Result<Value> {
@@ -565,7 +602,27 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             File::create(filename)?.write_all(&data)?;
             Ok(json!({}))
         }
-        "vc-stats" => Ok(need_vm()?.shared.stats.to_json()),
+        "vc-stats" => {
+            let vm = need_vm()?;
+            let mut stats = vm.shared.stats.to_json();
+            if let Some(b) = vm.balloon() {
+                b.refresh_stats();
+                stats["balloon"] = b.shared().to_json();
+            }
+            Ok(stats)
+        }
+        // QEMU's balloon commands: `value` is the memory size the guest should shrink to.
+        "balloon" => {
+            let vm = need_vm()?;
+            let bytes = args.get("value").and_then(Value::as_u64).context("value (bytes) missing")?;
+            vm.balloon().context("the VM has no balloon device (enable it in the VM settings)")?.set_target(bytes);
+            Ok(json!({}))
+        }
+        "query-balloon" => {
+            let vm = need_vm()?;
+            let b = vm.balloon().context("the VM has no balloon device (enable it in the VM settings)")?;
+            Ok(json!({ "actual": b.shared().actual_bytes() }))
+        }
         "vc-display" => {
             if !need_vm()?.has_display() {
                 bail!("No display – the VM runs in console mode");
@@ -587,6 +644,17 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let text = args.get("text").and_then(Value::as_str).context("text missing")?;
             Ok(json!({ "supported": need_vm()?.clipboard_set(text) }))
         }
+        "vc-drop-files" => {
+            let paths: Vec<PathBuf> = args
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect())
+                .filter(|p: &Vec<PathBuf>| !p.is_empty())
+                .context("paths missing")?;
+            let status = need_vm()?.drop_files(&paths)?;
+            Ok(drop_status_json(&status))
+        }
+        "vc-drop-status" => Ok(drop_status_json(&need_vm()?.drop_status())),
         "input-send-event" => {
             let vm = need_vm()?;
             let events = args.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -696,7 +764,13 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
         "vc-snapshot" => {
             let vm = need_vm()?;
             let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
-            live_snapshot(&vm, bundle, name)
+            live_snapshot(&vm, bundle, name, false)
+        }
+        // What a Windows shutdown would do (see hostshutdown.rs); for testing.
+        "vc-host-shutdown" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("save").parse().map_err(anyhow::Error::msg)?;
+            crate::hostshutdown::run_action(action)?;
+            Ok(json!({}))
         }
         "query-virtualcraft" => {
             let vm = need_vm()?;

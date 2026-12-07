@@ -262,6 +262,184 @@ pub struct VmConfig {
     /// Easy-install setup disc handling.
     #[serde(default, skip_serializing_if = "UnattendSettings::is_default")]
     pub unattend: UnattendSettings,
+    /// Built-in VNC (RFB) server of the native VMM for remote access.
+    #[serde(default, skip_serializing_if = "Vnc::is_default")]
+    pub vnc: Vnc,
+    /// Group (folder) in the VM list; `None` = ungrouped. Travels with
+    /// `.vcraft` packages, the order of the groups lives in the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Free-form labels for searching and filtering (`tag:linux`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Start with Windows and what to do when Windows shuts down.
+    #[serde(default, skip_serializing_if = "Startup::is_default")]
+    pub startup: Startup,
+    /// Automatic snapshots (before each start, periodically while running).
+    #[serde(default, skip_serializing_if = "AutoSnapshot::is_default")]
+    pub auto_snapshot: AutoSnapshot,
+}
+
+/// Remote access over VNC (native backend). The password is the VNC
+/// password; the protocol only uses its first 8 characters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Vnc {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address to listen on; empty means loopback only (`127.0.0.1`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen: String,
+    /// TCP port; 0 picks a free one starting at 5900.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub port: u16,
+    /// Without a password the server only starts on a loopback address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+fn is_zero(v: &u16) -> bool {
+    *v == 0
+}
+
+impl Vnc {
+    pub fn is_default(&self) -> bool {
+        *self == Vnc::default()
+    }
+
+    /// The configured listen address, loopback if empty.
+    pub fn listen_addr(&self) -> &str {
+        if self.listen.trim().is_empty() { "127.0.0.1" } else { self.listen.trim() }
+    }
+
+    /// True if only this machine can connect.
+    pub fn is_loopback(&self) -> bool {
+        self.listen_addr().parse::<std::net::IpAddr>().map(|a| a.is_loopback()).unwrap_or(false)
+    }
+
+    /// A fresh 8-character password (the most a VNC client sends).
+    pub fn generate_password() -> String {
+        const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        random_bytes().iter().take(8).map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()
+    }
+
+    /// Checks the settings; returns the reason a VNC server would not start.
+    pub fn problem(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        if self.listen_addr().parse::<std::net::IpAddr>().is_err() {
+            return Some(format!("VNC listen address '{}' is not an IP address", self.listen_addr()));
+        }
+        if !self.is_loopback() && self.password.is_empty() {
+            return Some("VNC on a non-loopback address needs a password".into());
+        }
+        None
+    }
+}
+
+/// 16 random bytes from the operating system (for passwords and challenges).
+pub fn random_bytes() -> [u8; 16] {
+    *Uuid::new_v4().as_bytes()
+}
+
+labeled_enum! {
+    /// What the VM process does when the host shuts down or signs out.
+    pub enum HostShutdown {
+        Nothing => ("nothing", "Do nothing (the VM stops with Windows)"),
+        Save => ("save", "Save the state (resume at the next start)"),
+        Shutdown => ("shutdown", "Shut down the guest"),
+    }
+    default = Nothing
+}
+
+/// Autostart with the user's Windows session and behaviour at host shutdown.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Startup {
+    /// Start the VM when the user signs in to Windows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autostart: bool,
+    /// Seconds to wait before this VM is started (after the one before it).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub delay_secs: u32,
+    /// Autostart order: lower numbers first, then by name.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub order: i32,
+    #[serde(default, skip_serializing_if = "is_default_host_shutdown")]
+    pub on_host_shutdown: HostShutdown,
+}
+
+impl Startup {
+    pub fn is_default(&self) -> bool {
+        *self == Startup::default()
+    }
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_default_host_shutdown(v: &HostShutdown) -> bool {
+    *v == HostShutdown::default()
+}
+
+fn default_keep() -> u32 {
+    5
+}
+
+fn is_default_keep(v: &u32) -> bool {
+    *v == default_keep()
+}
+
+/// Policy for automatic snapshots (see [`crate::autosnap`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoSnapshot {
+    /// Snapshot a stopped VM right before it is started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_start: bool,
+    /// While running: snapshot every N hours (0 = never).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub interval_hours: u32,
+    /// How many automatic snapshots to keep (oldest ones are pruned).
+    #[serde(default = "default_keep", skip_serializing_if = "is_default_keep")]
+    pub keep: u32,
+}
+
+impl Default for AutoSnapshot {
+    fn default() -> Self {
+        AutoSnapshot { before_start: false, interval_hours: 0, keep: default_keep() }
+    }
+}
+
+impl AutoSnapshot {
+    pub fn is_default(&self) -> bool {
+        *self == AutoSnapshot::default()
+    }
+
+    /// Any automatic snapshot is configured.
+    pub fn is_enabled(&self) -> bool {
+        self.before_start || self.interval_hours > 0
+    }
+}
+
+/// Splits a comma separated tag list: trimmed, empty and duplicate (case
+/// insensitive) entries dropped, order kept.
+pub fn parse_tags(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Inverse of [`parse_tags`].
+pub fn join_tags(tags: &[String]) -> String {
+    tags.join(", ")
 }
 
 /// What happens to the Easy-install setup disc once the guest reports that
@@ -309,12 +487,18 @@ impl VmConfig {
             shares: Vec::new(),
             usb: Vec::new(),
             unattend: UnattendSettings::default(),
+            vnc: Vnc::default(),
+            group: None,
+            tags: Vec::new(),
+            startup: Startup::default(),
+            auto_snapshot: AutoSnapshot::default(),
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;
             cfg.hardware.firmware = Firmware::Uefi;
             // Windows 11 requires a TPM 2.0.
             cfg.hardware.tpm = true;
+            cfg.hardware.secure_boot = true;
             // Inbox driver in every Windows version, emulated by both backends.
             cfg.network.model = NicModel::E1000;
         }
@@ -333,6 +517,23 @@ impl VmConfig {
 
     pub fn is_headless(&self) -> bool {
         self.display.mode == DisplayMode::Headless
+    }
+
+    /// Whether the VM matches a search query: whitespace separated words that
+    /// must all match. `tag:x` / `group:x` look at tags / group only, plain
+    /// words at name, tags and group; everything case-insensitive substring.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let tag_hit = |w: &str| self.tags.iter().any(|t| t.to_lowercase().contains(w));
+        let group_hit = |w: &str| self.group.as_ref().is_some_and(|g| g.to_lowercase().contains(w));
+        query.to_lowercase().split_whitespace().all(|w| {
+            if let Some(t) = w.strip_prefix("tag:") {
+                tag_hit(t)
+            } else if let Some(g) = w.strip_prefix("group:") {
+                group_hit(g)
+            } else {
+                self.name.to_lowercase().contains(w) || tag_hit(w) || group_hit(w)
+            }
+        })
     }
 }
 
@@ -375,12 +576,36 @@ pub struct Hardware {
     /// TPM 2.0 for the guest (state in `nvram/tpm2.json`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tpm: bool,
+    /// UEFI Secure Boot (native backend: OVMF with Microsoft keys enrolled; Hyper-V decides by guest OS).
+    /// Changing it recreates the UEFI variables (boot entries are reset).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure_boot: bool,
     /// Intel HD Audio with a line-out codec (native VMM; output only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio: bool,
+    /// Pass the host's default microphone to the guest (needs `audio`; off by
+    /// default for privacy).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_input: bool,
     /// xHCI (USB 3) controller for passthrough devices; implied by [[usb]].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usb_xhci: bool,
+    /// virtio-balloon (native VMM): the guest gives memory back to the host on
+    /// request. Off for VMs saved before it existed, on for new ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub balloon: bool,
+    /// Free page reporting of the balloon: the guest tells the host which
+    /// pages are free, so they leave the host working set by themselves.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub free_page_reporting: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 fn is_default_gpu(g: &GpuMode) -> bool {
@@ -401,8 +626,12 @@ impl Default for Hardware {
             cpu_model: None,
             gpu: GpuMode::None,
             tpm: false,
+            secure_boot: false,
             audio: false,
+            audio_input: false,
             usb_xhci: false,
+            balloon: true,
+            free_page_reporting: true,
         }
     }
 }
@@ -521,6 +750,60 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: VmConfig = toml::from_str(&text).unwrap();
         assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn vnc_section_is_skipped_by_default_and_validated() {
+        let mut cfg = VmConfig::new("Test", OsType::Linux);
+        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("vnc"));
+        cfg.vnc = Vnc { enabled: true, listen: "0.0.0.0".into(), port: 5905, password: "pw".into() };
+        let back: VmConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.vnc, cfg.vnc);
+        assert_eq!(cfg.vnc.problem(), None);
+        cfg.vnc.password.clear();
+        assert!(cfg.vnc.problem().is_some(), "no password on the network");
+        cfg.vnc.listen.clear();
+        assert_eq!(cfg.vnc.problem(), None, "loopback may go without");
+        assert_eq!(Vnc::generate_password().len(), 8);
+    }
+
+    #[test]
+    fn management_fields_roundtrip_and_stay_out_of_defaults() {
+        let plain = toml::to_string_pretty(&VmConfig::new("Plain", OsType::Linux)).unwrap();
+        for key in ["group", "tags", "startup", "auto_snapshot"] {
+            assert!(!plain.contains(key), "{key} must be skipped when default:\n{plain}");
+        }
+        let mut cfg = VmConfig::new("Managed", OsType::Linux);
+        cfg.group = Some("Work".into());
+        cfg.tags = parse_tags("linux, Dev,linux , ,test");
+        assert_eq!(cfg.tags, ["linux", "Dev", "test"]);
+        cfg.startup = Startup { autostart: true, delay_secs: 30, order: -1, on_host_shutdown: HostShutdown::Save };
+        cfg.auto_snapshot = AutoSnapshot { before_start: true, interval_hours: 6, keep: 3 };
+        let back: VmConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg, back);
+        // Partial tables fall back to defaults.
+        let back: VmConfig = toml::from_str(&format!(
+            "{}\n[auto_snapshot]\nbefore_start = true\n",
+            toml::to_string_pretty(&VmConfig::new("P", OsType::Linux)).unwrap()
+        ))
+        .unwrap();
+        assert_eq!(back.auto_snapshot, AutoSnapshot { before_start: true, interval_hours: 0, keep: 5 });
+    }
+
+    #[test]
+    fn search_matches_name_tags_and_group() {
+        let mut cfg = VmConfig::new("Build Server", OsType::Linux);
+        cfg.tags = vec!["Linux".into(), "ci".into()];
+        cfg.group = Some("Work".into());
+        assert!(cfg.matches_query(""));
+        assert!(cfg.matches_query("build"));
+        assert!(cfg.matches_query("tag:linux"));
+        assert!(cfg.matches_query("tag:linux ci"));
+        assert!(cfg.matches_query("linux")); // plain text also looks at tags
+        assert!(cfg.matches_query("group:work"));
+        assert!(!cfg.matches_query("tag:build"), "tag: looks at tags only");
+        assert!(!cfg.matches_query("tag:win"));
+        assert!(!cfg.matches_query("build windows"));
     }
 
     #[test]

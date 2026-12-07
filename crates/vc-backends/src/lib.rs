@@ -75,13 +75,21 @@ impl Backends {
     }
 
     pub fn start(&self, vm: &VmBundle, opts: &StartOptions) -> Result<BackendKind> {
+        self.start_noted(vm, opts).map(|(kind, _)| kind)
+    }
+
+    /// Like [`Self::start`]; also returns a warning if the automatic
+    /// "before start" snapshot (see `vc_core::autosnap`) could not be taken
+    /// (the VM is started anyway).
+    pub fn start_noted(&self, vm: &VmBundle, opts: &StartOptions) -> Result<(BackendKind, Option<String>)> {
         let problems = vm.validate();
         if !problems.is_empty() {
             bail!("{}", problems.join("\n"));
         }
         let backend = self.select(vm)?;
+        let warning = vc_core::autosnap::before_start(vm);
         backend.start(vm, opts)?;
-        Ok(backend.kind())
+        Ok((backend.kind(), warning))
     }
 
     /// Notes for the overview, depending on the backend that would run the VM.

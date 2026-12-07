@@ -4,6 +4,8 @@ use anyhow::{bail, Result};
 
 use crate::sys;
 
+const PAGE: u64 = 4096;
+
 struct Region {
     gpa: u64,
     size: u64,
@@ -67,6 +69,31 @@ impl GuestMemory {
 
     pub fn is_ram(&self, gpa: u64, len: usize) -> bool {
         self.host_ptr(gpa, len).is_some()
+    }
+
+    /// Gives the whole 4 KiB pages inside `gpa..gpa + len` back to Windows
+    /// (balloon, free page reporting). The range stays committed and mapped
+    /// into the partition, so the guest can touch it again at any time; the
+    /// host supplies fresh pages on the next access. Returns the bytes released.
+    pub fn discard(&self, gpa: u64, len: u64) -> u64 {
+        let start = (gpa + PAGE - 1) & !(PAGE - 1);
+        let end = gpa.saturating_add(len) & !(PAGE - 1);
+        if end <= start {
+            return 0;
+        }
+        let size = (end - start) as usize;
+        let Some(p) = self.host_ptr(start, size) else { return 0 };
+        // SAFETY: the range lies inside one committed allocation of ours.
+        let done = unsafe {
+            sys::DiscardVirtualMemory(p as _, size) == 0
+                // Older hosts: at least let Windows reclaim the pages under pressure.
+                || !sys::VirtualAlloc(p as _, size, sys::MEM_RESET, sys::PAGE_READWRITE).is_null()
+        };
+        if done {
+            size as u64
+        } else {
+            0
+        }
     }
 
     pub fn write(&self, gpa: u64, data: &[u8]) -> Result<()> {
@@ -192,5 +219,64 @@ impl Drop for GuestMemory {
             // SAFETY: allocated by VirtualAlloc in `new`.
             unsafe { sys::VirtualFree(r.host as _, 0, sys::MEM_RELEASE) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    struct WsExInfo {
+        address: *mut u8,
+        attributes: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32QueryWorkingSetEx(process: isize, info: *mut WsExInfo, cb: u32) -> i32;
+    }
+
+    /// Whether the page at `p` is in the process working set.
+    fn resident(p: *mut u8) -> bool {
+        let mut info = WsExInfo { address: p, attributes: 0 };
+        // SAFETY: one correctly sized entry for the current process.
+        let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), &mut info, std::mem::size_of::<WsExInfo>() as u32) };
+        ok != 0 && info.attributes & 1 != 0
+    }
+
+    #[test]
+    fn discard_drops_whole_pages_from_the_working_set() {
+        let mem = GuestMemory::new(&[(0x10_0000, 4 << 20)]).unwrap();
+        let base = mem.regions().next().unwrap().2;
+        mem.write(0x10_0000, &vec![0xAB; 4 << 20]).unwrap();
+        assert!(resident(base));
+
+        // 0x10_0800..0x12_0800: pages 0x10_1000..0x12_0000 are whole
+        assert_eq!(mem.discard(0x10_0800, 0x2_0000), 0x1_F000);
+        let page = |gpa: u64| unsafe { base.add((gpa - 0x10_0000) as usize) };
+        assert!(resident(page(0x10_0000)), "the partial first page stays");
+        assert!(!resident(page(0x10_1000)));
+        assert!(!resident(page(0x11_F000)));
+        assert!(resident(page(0x12_0000)), "the partial last page stays");
+        assert!(resident(page(0x20_0000)));
+
+        // Still mapped and usable: the guest gets (zeroed) memory again.
+        let mut b = [0xFFu8; 8];
+        mem.read(0x10_1000, &mut b).unwrap();
+        assert_eq!(b, [0; 8]);
+        mem.write(0x10_1000, &[1, 2, 3]).unwrap();
+        // Untouched neighbours keep their contents.
+        mem.read(0x12_0000, &mut b).unwrap();
+        assert_eq!(b, [0xAB; 8]);
+    }
+
+    #[test]
+    fn discard_outside_ram_or_below_a_page_does_nothing() {
+        let mem = GuestMemory::new(&[(0, 1 << 20)]).unwrap();
+        assert_eq!(mem.discard(0x800, 0x1000), 0); // no whole page
+        assert_eq!(mem.discard(2 << 20, 0x1000), 0); // outside
+        assert_eq!(mem.discard(0xF_F000, 0x2000), 0); // crosses the end
     }
 }

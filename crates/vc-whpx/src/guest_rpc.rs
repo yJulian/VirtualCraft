@@ -18,6 +18,7 @@ use std::time::Instant;
 use vc_core::unattend;
 
 use crate::dndcp::{self, DndCp};
+use crate::filedrop::{AgentSend, Plan};
 
 /// The TCLO application of `vmware-user`, which runs `dndcp`.
 const DND_APP: &str = "toolbox-dnd";
@@ -69,6 +70,48 @@ struct Channel {
     /// commands waiting for its next poll.
     app: Option<String>,
     queue: Vec<Vec<u8>>,
+    /// The command delivered last was a `vc.file.*` one (its result is the
+    /// next message of the guest).
+    last_file: bool,
+}
+
+/// How a file drop to the guest stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DropState {
+    #[default]
+    Idle,
+    Running,
+    Done,
+    Failed,
+}
+
+/// Progress of the latest file drop (see `vc-drop-status`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DropStatus {
+    pub state: DropState,
+    pub sent: u64,
+    pub total: u64,
+    pub files: usize,
+    /// The reason of a failure, or a note on a finished drop.
+    pub message: String,
+}
+
+/// How files reach the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropMethod {
+    /// The Windows guest agent takes them in chunks.
+    Agent,
+    /// open-vm-tools: the files go on the guest clipboard (copy and paste channel).
+    VmTools,
+}
+
+/// File drops: the guest agent's TCLO application and the transfer to it.
+#[derive(Default)]
+struct Files {
+    app: Option<String>,
+    send: Option<AgentSend>,
+    /// The method and size of the latest drop.
+    last: Option<(DropMethod, u64, usize)>,
 }
 
 #[derive(Default)]
@@ -86,6 +129,7 @@ pub struct GuestRpc {
     clipboard: Clipboard,
     /// Copy and paste with open-vm-tools (`vmware-user`, application `toolbox-dnd`).
     dndcp: DndCp,
+    files: Files,
     /// The guest reported the end of the unattended installation.
     setup_done: bool,
 }
@@ -155,7 +199,13 @@ impl GuestRpc {
                             ch.queue.push(transport_command(&packet));
                         }
                     }
+                    if ch.app.is_some() && ch.app == self.files.app && ch.queue.is_empty() {
+                        if let Some(command) = self.files.send.as_mut().and_then(|s| s.next()) {
+                            ch.queue.push(command.into_bytes());
+                        }
+                    }
                     if let Some(next) = (!ch.queue.is_empty()).then(|| ch.queue.remove(0)) {
+                        ch.last_file = next.starts_with(b"vc.file.");
                         if next.starts_with(b"DisplayTopology_Set") || next.starts_with(b"Resolution_Set") {
                             eprintln!("guest-rpc: delivering “{}”", String::from_utf8_lossy(&next));
                         }
@@ -221,6 +271,7 @@ impl GuestRpc {
                 app: None,
                 // A new tools loop starts with a reset (answered "OK ATR <app>").
                 queue: if tclo { vec![b"reset".to_vec()] } else { Vec::new() },
+                last_file: false,
             },
         );
         Some((id, cookie))
@@ -241,6 +292,13 @@ impl GuestRpc {
             }
         }
         let text = String::from_utf8_lossy(&ch.incoming).trim_end_matches('\0').to_string();
+        if ch.tclo && std::mem::take(&mut ch.last_file) {
+            // The agent's answer to a `vc.file.*` command.
+            if let Some(send) = &mut self.files.send {
+                send.acked(&text);
+            }
+            return;
+        }
         if ch.tclo {
             // The result of our previous command.
             if let Some(app) = text.strip_prefix("OK ATR ") {
@@ -302,6 +360,14 @@ impl GuestRpc {
                 if let (Some(app), Some(on)) = (words.next(), words.next()) {
                     self.clipboard.app = (on == "1").then(|| app.to_string());
                     eprintln!("guest-rpc: clipboard agent “{app}” {}", if on == "1" { "ready" } else { "off" });
+                }
+                "1 ".into()
+            }
+            // The agent takes dropped files (`vc.file.*` commands).
+            "vc.file.capability" => {
+                if let (Some(app), Some(on)) = (words.next(), words.next()) {
+                    self.files.app = (on == "1").then(|| app.to_string());
+                    eprintln!("guest-rpc: file drop agent “{app}” {}", if on == "1" { "ready" } else { "off" });
                 }
                 "1 ".into()
             }
@@ -393,6 +459,72 @@ impl GuestRpc {
         if let Some(text) = reaction.text {
             self.guest_clipboard_changed(text);
         }
+    }
+
+    /// How a file drop can reach the guest right now (the agent comes first).
+    pub fn drop_method(&self) -> Option<DropMethod> {
+        let agent = self.files.app.as_deref().is_some_and(|app| self.channels.values().any(|c| c.tclo && c.app.as_deref() == Some(app)));
+        if agent {
+            Some(DropMethod::Agent)
+        } else {
+            self.dndcp.ready().then_some(DropMethod::VmTools)
+        }
+    }
+
+    /// Starts sending `plan` to the guest agent.
+    pub fn drop_to_agent(&mut self, plan: Plan) -> Result<(), String> {
+        if self.drop_method() != Some(DropMethod::Agent) {
+            return Err("the guest agent is not running".into());
+        }
+        if self.drop_status().state == DropState::Running {
+            return Err("another drop is still in progress".into());
+        }
+        self.files.last = Some((DropMethod::Agent, plan.bytes, plan.files));
+        self.files.send = Some(AgentSend::new(plan));
+        Ok(())
+    }
+
+    /// Puts files (`file_contents`: XDR from `filedrop::file_contents`) on the
+    /// clipboard of an open-vm-tools guest.
+    pub fn drop_to_vmtools(&mut self, file_contents: &[u8], files: usize, bytes: u64) -> Result<(), String> {
+        if self.drop_status().state == DropState::Running {
+            return Err("another drop is still in progress".into());
+        }
+        let packet = self.dndcp.push_files(file_contents).map_err(str::to_string)?;
+        self.files.send = None;
+        self.files.last = Some((DropMethod::VmTools, bytes, files));
+        self.send_transport(vec![packet]);
+        Ok(())
+    }
+
+    /// Progress of the latest file drop.
+    pub fn drop_status(&mut self) -> DropStatus {
+        let Some((method, total, files)) = self.files.last else { return DropStatus::default() };
+        let mut status = DropStatus { total, files, ..Default::default() };
+        match method {
+            DropMethod::Agent => {
+                let Some(send) = self.files.send.as_mut() else { return DropStatus::default() };
+                status.sent = send.sent;
+                if send.stalled(Instant::now()) || send.error().is_some() {
+                    status.state = DropState::Failed;
+                    status.message = send.error().unwrap_or_default().to_string();
+                } else if send.complete() {
+                    status.state = DropState::Done;
+                } else {
+                    status.state = DropState::Running;
+                }
+            }
+            DropMethod::VmTools => {
+                if self.dndcp.sending() {
+                    status.state = DropState::Running;
+                } else {
+                    status.state = DropState::Done;
+                    status.sent = total;
+                    status.message = "The files are on the VM's clipboard: paste them with Ctrl+V in its file manager".into();
+                }
+            }
+        }
+        status
     }
 
     /// Whether a guest application takes resolution requests.
@@ -626,9 +758,110 @@ mod tests {
         assert!(tclo.receive().contains("to guest"));
     }
 
+    fn drop_plan(name: &str, content: &[u8]) -> (std::path::PathBuf, Plan) {
+        let dir = std::env::temp_dir().join(format!("vc-rpc-drop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), content).unwrap();
+        let plan = crate::filedrop::collect(&[dir.join("note.txt")]).unwrap();
+        (dir, plan)
+    }
+
     #[test]
-    fn tools_loop_gets_the_resolution() {
-        let mut rpc = GuestRpc::new(true);
+    fn files_go_to_the_agent_step_by_step() {
+        let mut rpc = GuestRpc::new(false);
+        let (dir, plan) = drop_plan("agent", b"hello");
+        assert_eq!(rpc.drop_method(), None);
+        assert!(rpc.drop_to_agent(plan.clone()).is_err());
+        let (id, cookie) = {
+            let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
+            tclo.send("");
+            assert_eq!(tclo.receive(), "reset");
+            tclo.send("OK ATR toolbox");
+            assert_eq!(tclo.receive(), "Capabilities_Register");
+            (tclo.id, tclo.cookie)
+        };
+        {
+            let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+            rpci.send("vc.file.capability toolbox 1");
+            assert_eq!(rpci.receive(), "1 ");
+        }
+        assert_eq!(rpc.drop_method(), Some(DropMethod::Agent));
+        rpc.drop_to_agent(plan.clone()).unwrap();
+        assert!(rpc.drop_to_agent(plan).is_err());
+        let mut tclo = Guest { rpc: &mut rpc, id, cookie };
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "vc.file.start 1 5");
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "vc.file.begin 5 note.txt");
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "vc.file.part aGVsbG8=");
+        assert_eq!(tclo.rpc.drop_status(), DropStatus { state: DropState::Running, sent: 5, total: 5, files: 1, message: String::new() });
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "vc.file.end");
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "vc.file.done");
+        // The last acknowledgement ends the drop; then the channel is idle.
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "");
+        assert_eq!(tclo.rpc.drop_status().state, DropState::Done);
+
+        // A failure of the agent is reported and stops the transfer.
+        let (dir2, plan) = drop_plan("agent2", b"x");
+        tclo.rpc.drop_to_agent(plan).unwrap();
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "vc.file.start 1 1");
+        tclo.send("ERROR Desktop not writable");
+        assert_eq!(tclo.receive(), "");
+        let status = tclo.rpc.drop_status();
+        assert_eq!((status.state, status.message.as_str()), (DropState::Failed, "Desktop not writable"));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn files_go_to_open_vm_tools_through_the_clipboard() {
+        let mut rpc = GuestRpc::new(false);
+        let (dir, plan) = drop_plan("vmtools", b"hello");
+        let contents = crate::filedrop::file_contents(&plan).unwrap();
+        assert!(rpc.drop_to_vmtools(&contents, 1, 5).is_err());
+        let (id, cookie) = {
+            let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
+            tclo.send("");
+            assert_eq!(tclo.receive(), "reset");
+            tclo.send("OK ATR toolbox-dnd");
+            assert_eq!(tclo.receive(), "Capabilities_Register");
+            tclo.send("OK ");
+            assert_eq!(tclo.receive(), "Set_Option copypaste 1");
+            (tclo.id, tclo.cookie)
+        };
+        {
+            let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+            let mut ping = vec![0u8; dndcp::HEADER_SIZE];
+            ping[0] = 1;
+            ping[20] = 4;
+            ping[28] = 0x15;
+            let mut request = format!("{} ", dndcp::COMMAND).into_bytes();
+            request.extend_from_slice(&ping);
+            rpci.send_bytes(&request);
+            assert_eq!(rpci.receive(), "1 ");
+        }
+        assert_eq!(rpc.drop_method(), Some(DropMethod::VmTools));
+        rpc.drop_to_vmtools(&contents, 1, 5).unwrap();
+        assert_eq!(rpc.drop_status().state, DropState::Done);
+        let mut tclo = Guest { rpc: &mut rpc, id, cookie };
+        // The ping reply, then the clipboard with the file inside.
+        tclo.send("OK ");
+        assert!(tclo.receive().starts_with("copypaste.transport "));
+        tclo.send("OK ");
+        let clip = tclo.receive();
+        assert!(clip.starts_with("copypaste.transport "));
+        assert!(clip.contains("note.txt") && clip.contains("hello"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tools_loop_gets_the_resolution() {        let mut rpc = GuestRpc::new(true);
         rpc.request_resolution(1920, 1080);
 
         let (tclo_id, tclo_cookie) = {

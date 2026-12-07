@@ -76,6 +76,20 @@ impl Ports {
     }
 }
 
+/// Picks the port of a VM's own VNC server: the configured one (must be
+/// free) or the first free one from 5900 on, tested on the listen address.
+pub fn pick_vnc_port(vnc: &crate::config::Vnc) -> Result<u16> {
+    let addr = vnc.listen_addr().to_string();
+    let free = |p: u16| TcpListener::bind((addr.as_str(), p)).is_ok();
+    if vnc.port != 0 {
+        if !free(vnc.port) {
+            bail!("VNC port {} on {addr} is already in use", vnc.port);
+        }
+        return Ok(vnc.port);
+    }
+    (5900..6100).find(|p| free(*p)).context("no free VNC port")
+}
+
 pub fn serial_log_path(vm: &VmBundle) -> PathBuf {
     vm.runtime_dir().join(SERIAL_LOG)
 }
@@ -252,7 +266,11 @@ pub fn summary(vm: &VmBundle) -> Option<RuntimeSummary> {
         accelerator: info.accelerator,
         started: info.started,
         serial: format!("127.0.0.1:{}", info.serial_port),
-        vnc: info.vnc_port.map(|p| format!("127.0.0.1:{p}")),
+        vnc: info.vnc_port.map(|p| {
+            // Only the native VMM's own server can listen elsewhere.
+            let host = if info.backend == BackendKind::Native { vm.config.vnc.listen_addr() } else { "127.0.0.1" };
+            format!("{host}:{p}")
+        }),
     })
 }
 
@@ -289,6 +307,17 @@ pub fn pause(vm: &VmBundle) -> Result<()> {
 
 pub fn resume(vm: &VmBundle) -> Result<()> {
     control(vm)?.execute("cont", None).map(drop)
+}
+
+/// Asks the guest of a running VM to shrink to `bytes` of memory (QMP `balloon`).
+pub fn set_balloon(vm: &VmBundle, bytes: u64) -> Result<()> {
+    control(vm)?.execute("balloon", Some(json!({ "value": bytes }))).map(drop)
+}
+
+/// Balloon figures of a running native VM (the `balloon` part of `vc-stats`).
+pub fn balloon_info(vm: &VmBundle) -> Result<crate::stats::BalloonInfo> {
+    let reply = control(vm)?.execute("vc-stats", None)?;
+    Ok(crate::stats::VmCounters::from_json(&reply)?.balloon.context("the VM has no balloon device")?)
 }
 
 /// Takes a live snapshot of a running VM through its VM process (native
@@ -501,6 +530,58 @@ impl ClipboardLink {
     pub fn set(&mut self, text: &str) -> Result<bool> {
         let r = self.qmp.execute("vc-clipboard-set", Some(json!({ "text": text })))?;
         Ok(r["supported"].as_bool().unwrap_or(false))
+    }
+}
+
+/// Dropping host files into a running guest (native backend: `vc-drop-files`
+/// and `vc-drop-status` over QMP).
+pub struct DropLink {
+    qmp: Qmp,
+}
+
+/// How a file drop stands (`state`: idle, running, done or failed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DropStatus {
+    pub state: String,
+    pub sent: u64,
+    pub total: u64,
+    pub files: u64,
+    /// The reason of a failure, or a note on a finished drop.
+    pub message: String,
+}
+
+impl DropStatus {
+    fn parse(r: &serde_json::Value) -> Self {
+        DropStatus {
+            state: r["state"].as_str().unwrap_or("idle").to_string(),
+            sent: r["sent"].as_u64().unwrap_or(0),
+            total: r["total"].as_u64().unwrap_or(0),
+            files: r["files"].as_u64().unwrap_or(0),
+            message: r["message"].as_str().unwrap_or_default().to_string(),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.state == "running"
+    }
+}
+
+impl DropLink {
+    pub fn open(vm: &VmBundle) -> Result<Self> {
+        let mut qmp = control(vm)?;
+        qmp.set_timeout(Duration::from_secs(60))?;
+        Ok(DropLink { qmp })
+    }
+
+    /// Starts dropping `paths` (files and folders). Errors say why the guest
+    /// cannot take them.
+    pub fn drop_files(&mut self, paths: &[PathBuf]) -> Result<DropStatus> {
+        let args = json!({ "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>() });
+        Ok(DropStatus::parse(&self.qmp.execute("vc-drop-files", Some(args))?))
+    }
+
+    pub fn status(&mut self) -> Result<DropStatus> {
+        Ok(DropStatus::parse(&self.qmp.execute("vc-drop-status", None)?))
     }
 }
 

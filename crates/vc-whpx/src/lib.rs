@@ -10,6 +10,12 @@
 
 pub mod backend;
 pub mod firmware;
+pub mod secureboot;
+pub mod vnc;
+#[cfg(windows)]
+mod vnc_host;
+mod autosnap;
+mod hostshutdown;
 #[cfg(windows)]
 pub mod keymap;
 #[cfg(windows)]
@@ -36,6 +42,8 @@ mod ahci;
 mod aml;
 #[cfg(windows)]
 mod ata;
+#[cfg(windows)]
+mod audio_in;
 #[cfg(windows)]
 mod audio_out;
 #[cfg(windows)]
@@ -92,6 +100,7 @@ pub mod pci;
 pub mod screen;
 #[cfg(windows)]
 mod dndcp;
+mod filedrop;
 mod guest_rpc;
 #[cfg(windows)]
 pub mod svga;
