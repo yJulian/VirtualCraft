@@ -16,12 +16,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 const CODE_NAMES: [&str; 3] = ["OVMF_CODE.fd", "OVMF_CODE_4M.fd", "edk2-x86_64-code.fd"];
+const SECBOOT_CODE_NAME: &str = "OVMF_CODE.secboot.fd";
 const VARS_NAMES: [&str; 3] = ["OVMF_VARS.fd", "OVMF_VARS_4M.fd", "edk2-i386-vars.fd"];
 
 #[cfg(feature = "bundled-firmware")]
 static BUNDLED_CODE: &[u8] = include_bytes!("../../../firmware/OVMF_CODE.fd");
 #[cfg(feature = "bundled-firmware")]
 static BUNDLED_VARS: &[u8] = include_bytes!("../../../firmware/OVMF_VARS.fd");
+/// Build with `SECURE_BOOT_ENABLE`, without SMM (see `firmware/README.md`).
+#[cfg(feature = "bundled-firmware")]
+static BUNDLED_CODE_SECBOOT: &[u8] = include_bytes!("../../../firmware/OVMF_CODE.secboot.fd");
 
 #[derive(Debug, Clone)]
 enum Source {
@@ -42,6 +46,22 @@ impl UefiFirmware {
             Source::Files { code, .. } => std::fs::read(code).with_context(|| format!("read {}", code.display())),
             #[cfg(feature = "bundled-firmware")]
             Source::Bundled => Ok(BUNDLED_CODE.to_vec()),
+        }
+    }
+
+    /// The code volume built with Secure Boot support (`OVMF_CODE.secboot.fd`), if available.
+    pub fn secure_boot_code(&self) -> Result<Option<Vec<u8>>> {
+        match &self.source {
+            Source::Files { code, .. } => {
+                let p = code.with_file_name(SECBOOT_CODE_NAME);
+                if p.is_file() {
+                    Ok(Some(std::fs::read(&p).with_context(|| format!("read {}", p.display()))?))
+                } else {
+                    Ok(None)
+                }
+            }
+            #[cfg(feature = "bundled-firmware")]
+            Source::Bundled => Ok(Some(BUNDLED_CODE_SECBOOT.to_vec())),
         }
     }
 

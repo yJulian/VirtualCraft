@@ -270,6 +270,9 @@ struct SetArgs {
     /// TPM 2.0 on or off
     #[arg(long)]
     tpm: Option<bool>,
+    /// UEFI Secure Boot on or off (native backend; recreates the UEFI variables, boot entries are reset)
+    #[arg(long, value_parser = parse_on_off)]
+    secure_boot: Option<bool>,
     #[arg(long)]
     headless: bool,
     #[arg(long)]
@@ -439,6 +442,15 @@ enum SnapshotCommand {
     Restore { vm: String, snapshot: String },
     /// Deletes a snapshot (its data is merged into the states built on it)
     Delete { vm: String, snapshot: String },
+}
+
+/// "on"/"off" (also true/false, yes/no, 1/0) for switches.
+fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(format!("expected on or off, got \"{s}\"")),
+    }
 }
 
 fn main() {
@@ -652,6 +664,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("GPU:         {}", c.hardware.gpu.label());
             }
             println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
+            println!("Secure Boot: {}", if c.hardware.secure_boot { "on" } else { "off" });
             if let Some(k) = &c.boot.kernel {
                 println!("Kernel:      {}", k.display());
             }
@@ -726,6 +739,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(t) = a.tpm {
                 c.hardware.tpm = t;
+            }
+            if let Some(on) = a.secure_boot {
+                c.hardware.secure_boot = on;
+                if on && c.hardware.firmware != Firmware::Uefi {
+                    bail!("Secure Boot needs UEFI firmware");
+                }
+                if on && c.hardware.firmware == Firmware::Uefi {
+                    eprintln!("note: the UEFI variables are recreated at the next start (boot entries reset)");
+                }
             }
             if a.headless {
                 c.display.mode = DisplayMode::Headless;

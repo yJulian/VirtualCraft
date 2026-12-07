@@ -10,6 +10,7 @@
 
 pub mod backend;
 pub mod firmware;
+pub mod secureboot;
 #[cfg(windows)]
 pub mod keymap;
 #[cfg(windows)]
