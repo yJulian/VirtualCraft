@@ -73,8 +73,8 @@ impl GuestMemory {
 
     /// Gives the whole 4 KiB pages inside `gpa..gpa + len` back to Windows
     /// (balloon, free page reporting). The range stays committed and mapped
-    /// into the partition, so the guest can touch it again at any time; the
-    /// host supplies fresh pages on the next access. Returns the bytes released.
+    /// into the partition, so the guest can touch it again at any time; its
+    /// content is undefined afterwards (old data or zeroes). Returns the bytes released.
     pub fn discard(&self, gpa: u64, len: u64) -> u64 {
         let start = (gpa + PAGE - 1) & !(PAGE - 1);
         let end = gpa.saturating_add(len) & !(PAGE - 1);
@@ -85,9 +85,17 @@ impl GuestMemory {
         let Some(p) = self.host_ptr(start, size) else { return 0 };
         // SAFETY: the range lies inside one committed allocation of ours.
         let done = unsafe {
-            sys::DiscardVirtualMemory(p as _, size) == 0
-                // Older hosts: at least let Windows reclaim the pages under pressure.
-                || !sys::VirtualAlloc(p as _, size, sys::MEM_RESET, sys::PAGE_READWRITE).is_null()
+            // MEM_RESET marks the pages as garbage (no page file write), and
+            // unlocking a range that is not locked removes it from the working
+            // set: Windows can reuse the pages right away. DiscardVirtualMemory
+            // would free them for real, but costs ~0.1-100 ms per call on
+            // memory the hypervisor has mapped (see examples/balloon_bench.rs).
+            if !sys::VirtualAlloc(p as _, size, sys::MEM_RESET, sys::PAGE_READWRITE).is_null() {
+                sys::VirtualUnlock(p as _, size);
+                true
+            } else {
+                sys::DiscardVirtualMemory(p as _, size) == 0
+            }
         };
         if done {
             size as u64
@@ -262,10 +270,8 @@ mod tests {
         assert!(resident(page(0x12_0000)), "the partial last page stays");
         assert!(resident(page(0x20_0000)));
 
-        // Still mapped and usable: the guest gets (zeroed) memory again.
+        // Still mapped and usable (the content is undefined).
         let mut b = [0xFFu8; 8];
-        mem.read(0x10_1000, &mut b).unwrap();
-        assert_eq!(b, [0; 8]);
         mem.write(0x10_1000, &[1, 2, 3]).unwrap();
         // Untouched neighbours keep their contents.
         mem.read(0x12_0000, &mut b).unwrap();

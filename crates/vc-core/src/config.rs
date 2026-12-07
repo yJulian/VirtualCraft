@@ -578,6 +578,14 @@ pub struct Hardware {
     /// pages are free, so they leave the host working set by themselves.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub free_page_reporting: bool,
+    /// Automatic ballooning: the VM process shrinks and grows the guest's
+    /// memory between `balloon_min_mib` and the full RAM, following the
+    /// guest's free memory and the host's memory pressure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub balloon_auto: bool,
+    /// Lower limit of automatic ballooning in MiB; 0 = a quarter of the RAM, at least 1 GiB.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub balloon_min_mib: u32,
 }
 
 fn default_true() -> bool {
@@ -612,6 +620,8 @@ impl Default for Hardware {
             usb_xhci: false,
             balloon: true,
             free_page_reporting: true,
+            balloon_auto: false,
+            balloon_min_mib: 0,
         }
     }
 }

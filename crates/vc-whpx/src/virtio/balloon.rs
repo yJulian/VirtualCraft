@@ -5,8 +5,29 @@
 //! queue.
 //!
 //! The pages stay mapped in the partition, so "giving back" is
-//! `DiscardVirtualMemory` (see `GuestMemory::discard`): the working set
-//! shrinks, and the guest gets fresh pages when it touches them again.
+//! `VirtualAlloc(MEM_RESET)` + `VirtualUnlock` (see `GuestMemory::discard`):
+//! the pages leave the working set and Windows can reuse them at once; the
+//! guest may touch them again at any time (content undefined).
+//!
+//! Why not `DiscardVirtualMemory`: on memory the hypervisor has mapped (and
+//! the guest touched) the kernel has to invalidate the second level tables
+//! per call. `examples/balloon_bench.rs` (2 GiB partition, guest wrote every
+//! page, every other page given back) measured:
+//!
+//! | method                                   | 4 KiB runs | 64 KiB runs | 1 MiB runs |
+//! |------------------------------------------|-----------:|------------:|-----------:|
+//! | DiscardVirtualMemory (the first version) |   0 MiB/s  |    0.2 MiB/s|    4 MiB/s |
+//! | OfferVirtualMemory                       |   0 MiB/s  |    0.4 MiB/s|    9 MiB/s |
+//! | WHvUnmap + decommit + recommit + remap   |   6 MiB/s  |  110 MiB/s  |  390 MiB/s |
+//! | MEM_RESET only (working set stays)       |  144 MiB/s |  1.8 GiB/s  |  3.4 GiB/s |
+//! | MEM_RESET + VirtualUnlock (used)         |  122 MiB/s |  0.9 GiB/s  |  1.1 GiB/s |
+//!
+//! (Discard needed 100-130 ms per scattered page.) `WHvAdviseGpaRange` exists
+//! in the DLL but only offers populate/pin hints, nothing that releases.
+//! Unmap and decommit are fast only for large runs and cannot be used for
+//! free page reporting anyway, because the guest reuses reported pages
+//! without telling the host. The first touch of memory by the guest costs
+//! about 100 us per 4 KiB page regardless of the method.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Sender};
@@ -83,6 +104,14 @@ impl BalloonShared {
         self.ram_bytes.saturating_sub(self.target_pages.load(Relaxed) as u64 * PAGE)
     }
 
+    /// `MemAvailable` of the guest and the age of that reading, once the
+    /// driver has delivered statistics.
+    pub fn guest_available(&self) -> Option<(u64, Duration)> {
+        let s = self.stats.lock().unwrap();
+        let v = s.values[6].or(s.values[4])?; // mem_available, else mem_free
+        Some((v, s.updated?.elapsed()))
+    }
+
     /// Part of the `vc-stats` reply.
     pub fn to_json(&self) -> Value {
         let s = self.stats.lock().unwrap();
@@ -146,7 +175,7 @@ impl BalloonHandle {
 }
 
 /// Discards ballooned pages off the vCPU threads: giving a scattered page
-/// back costs milliseconds (the hypervisor has to drop its mapping), so a
+/// back can cost milliseconds (the kernel has to invalidate the hypervisor mapping), so a
 /// 1 MiB inflate batch would stall the vCPU for seconds. Ballooned pages are
 /// not in use by the guest, so completing the buffer first is safe; the
 /// guest may only reuse a page after it deflated it, and drain makes that

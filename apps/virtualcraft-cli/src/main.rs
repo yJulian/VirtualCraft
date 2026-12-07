@@ -304,6 +304,12 @@ struct SetArgs {
     /// Memory balloon (the guest returns unused memory to the host) on or off
     #[arg(long, value_parser = parse_on_off)]
     balloon: Option<bool>,
+    /// Automatic ballooning: shrink/grow the guest memory by itself (needs the balloon)
+    #[arg(long, value_parser = parse_on_off)]
+    balloon_auto: Option<bool>,
+    /// Lower limit of automatic ballooning (e.g. 2G; 0 = a quarter of the RAM, at least 1 GiB)
+    #[arg(long)]
+    balloon_min: Option<String>,
     #[arg(long)]
     headless: bool,
     #[arg(long)]
@@ -371,6 +377,8 @@ impl SetArgs {
             && self.audio_input.is_none()
             && self.secure_boot.is_none()
             && self.balloon.is_none()
+            && self.balloon_auto.is_none()
+            && self.balloon_min.is_none()
             && self.vnc.is_none()
             && self.vnc_listen.is_none()
             && self.vnc_port.is_none()
@@ -883,6 +891,13 @@ fn run(cli: Cli) -> Result<()> {
                 (true, true) => "on, free page reporting",
                 (true, false) => "on",
             });
+            if c.hardware.balloon_auto {
+                let min = match c.hardware.balloon_min_mib {
+                    0 => "a quarter of the RAM, at least 1 GiB".to_string(),
+                    m => format_size((m as u64) << 20),
+                };
+                println!("Auto balloon: on, minimum {min}");
+            }
             if let Some(k) = &c.boot.kernel {
                 println!("Kernel:      {}", k.display());
             }
@@ -1019,6 +1034,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(on) = a.balloon {
                 c.hardware.balloon = on;
+            }
+            if let Some(on) = a.balloon_auto {
+                c.hardware.balloon_auto = on;
+            }
+            if let Some(m) = &a.balloon_min {
+                c.hardware.balloon_min_mib = parse_memory_mib(m)?.try_into().context("balloon minimum too large")?;
             }
             if a.headless {
                 c.display.mode = DisplayMode::Headless;

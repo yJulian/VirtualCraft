@@ -315,6 +315,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
 
     crate::hostshutdown::spawn(current.clone(), quit.clone(), bundle.root.clone());
     crate::autosnap::spawn(current.clone(), bundle.root.clone());
+    crate::balloon_auto::spawn(current.clone(), bundle.root.clone());
     let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("bind serial port")?;
     spawn_serial_server(serial_listener, clients, current.clone());
     for port in [args.session_port, args.qmp_port] {

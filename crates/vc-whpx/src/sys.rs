@@ -24,6 +24,8 @@ extern "system" {
     fn LoadLibraryW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     pub fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+    /// On a range that is not locked: removes it from the working set.
+    pub fn VirtualUnlock(addr: *mut c_void, size: usize) -> i32;
     pub fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
     /// Drops the pages of a committed range from the working set; the range
     /// stays committed and mapped. Returns 0 on success, else a Win32 error.
