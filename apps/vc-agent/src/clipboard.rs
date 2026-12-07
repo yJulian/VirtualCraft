@@ -76,6 +76,7 @@ extern "system" {
     fn GetClipboardData(format: u32) -> *mut c_void;
     fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -85,12 +86,13 @@ extern "system" {
     fn GlobalFree(mem: *mut c_void) -> *mut c_void;
     fn GlobalLock(mem: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(mem: *mut c_void) -> i32;
+    fn GlobalSize(mem: *mut c_void) -> usize;
 }
 
 /// Hash of the text that was last sent to the host or put there by it.
 static LAST: AtomicU64 = AtomicU64::new(0);
 
-fn hash(text: &str) -> u64 {
+fn hash<T: Hash + ?Sized>(text: &T) -> u64 {
     let mut h = DefaultHasher::new();
     text.hash(&mut h);
     h.finish() | 1
@@ -200,10 +202,164 @@ fn send(text: &str) {
 }
 
 fn changed() {
-    let Some(text) = read_text() else { return };
-    let h = hash(&text);
+    // Text wins when both are there (a copied table has a picture, too).
+    if let Some(text) = read_text().filter(|t| !t.is_empty()) {
+        let h = hash(&text);
+        if LAST.swap(h, Ordering::SeqCst) != h {
+            send(&text);
+        }
+        return;
+    }
+    let Some(png) = read_image() else { return };
+    let h = hash(&png[..]);
     if LAST.swap(h, Ordering::SeqCst) != h {
-        send(&text);
+        send_image(&png);
+    }
+}
+
+// ------------------------------------------------------------------ images
+
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
+/// Largest PNG shared with the host (the host refuses more).
+const MAX_PNG: usize = 16 << 20;
+/// Bytes of PNG per RPC message (base64 of it stays below the 64 KiB limit).
+const PIECE: usize = 36 * 1024;
+
+/// The clipboard format "PNG" that browsers, Office and Paint use.
+fn png_format() -> u32 {
+    static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: plain Win32 call with a NUL-terminated name.
+    *FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) })
+}
+
+/// Copies the bytes of a clipboard format (clipboard must be open).
+///
+/// # Safety
+/// The clipboard has to be open on this thread.
+unsafe fn format_bytes(format: u32) -> Option<Vec<u8>> {
+    if IsClipboardFormatAvailable(format) == 0 {
+        return None;
+    }
+    let mem = GetClipboardData(format);
+    if mem.is_null() {
+        return None;
+    }
+    let size = GlobalSize(mem);
+    let p = GlobalLock(mem) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(p, size).to_vec();
+    GlobalUnlock(mem);
+    Some(bytes)
+}
+
+/// The clipboard picture as a PNG file: the "PNG" format as it is, else a
+/// bitmap converted.
+fn read_image() -> Option<Vec<u8>> {
+    if !open_clipboard(std::ptr::null_mut()) {
+        return None;
+    }
+    // SAFETY: the clipboard is open.
+    let (png, dib) = unsafe {
+        let png = format_bytes(png_format()).filter(|b| b.starts_with(b"\x89PNG"));
+        let dib = if png.is_none() { format_bytes(CF_DIB) } else { None };
+        CloseClipboard();
+        (png, dib)
+    };
+    png.or_else(|| dib.and_then(|d| super::image::dib_to_png(&d)))
+}
+
+/// Puts `bytes` on the open clipboard as `format`.
+///
+/// # Safety
+/// The clipboard has to be open on this thread.
+unsafe fn put(format: u32, bytes: &[u8]) -> bool {
+    let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+    if mem.is_null() {
+        return false;
+    }
+    let p = GlobalLock(mem) as *mut u8;
+    let ok = !p.is_null() && {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        GlobalUnlock(mem);
+        !SetClipboardData(format, mem).is_null()
+    };
+    if !ok {
+        GlobalFree(mem);
+    }
+    ok
+}
+
+/// Replaces the clipboard with the picture `png` (as "PNG" and as a bitmap
+/// with alpha, from which Windows derives `CF_DIB` and `CF_BITMAP`), without
+/// sending it back.
+fn set_image(png: &[u8]) -> bool {
+    let Some(dib) = super::image::png_to_dibv5(png) else {
+        log("clipboard: the image from the host is not a PNG this agent can read");
+        return false;
+    };
+    LAST.store(hash(png), Ordering::SeqCst);
+    if !open_clipboard(std::ptr::null_mut()) {
+        return false;
+    }
+    // SAFETY: the clipboard is open; `put` hands the memory to the system.
+    unsafe {
+        EmptyClipboard();
+        let ok = put(png_format(), png) & put(CF_DIBV5, &dib);
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Sends the guest picture to the host: `vc.clipboard.img <i> <n> <base64>`.
+fn send_image(png: &[u8]) {
+    if png.len() > MAX_PNG {
+        log(&format!("clipboard: image of {} MiB not shared (limit {} MiB)", png.len() >> 20, MAX_PNG >> 20));
+        return;
+    }
+    let Some(rpci) = Channel::open(RPCI) else { return };
+    let count = png.chunks(PIECE).count();
+    for (i, piece) in png.chunks(PIECE).enumerate() {
+        if rpci.request(&format!("vc.clipboard.img {i} {count} {}", super::image::encode_base64(piece))).is_none() {
+            log("clipboard: the host did not take the image");
+            return;
+        }
+    }
+}
+
+/// Pieces of an image from the host that arrived so far.
+static PIECES: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+/// Handles `vc.clipboard.imgpush <i> <n> <base64>`; the last piece puts the
+/// image on the clipboard. Returns the TCLO reply.
+pub fn image_piece(command: &str) -> String {
+    let mut f = command.splitn(4, ' ').skip(1);
+    let index = f.next().and_then(|v| v.parse::<usize>().ok());
+    let count = f.next().and_then(|v| v.parse::<usize>().ok());
+    let data = f.next().and_then(super::files::decode_base64);
+    let (Some(index), Some(count), Some(data)) = (index, count, data) else {
+        return "ERROR Invalid arguments".into();
+    };
+    let mut pieces = PIECES.lock().unwrap();
+    if index == 0 {
+        pieces.clear();
+    }
+    if pieces.len() + data.len() > MAX_PNG {
+        pieces.clear();
+        return "ERROR Image too big".into();
+    }
+    pieces.extend_from_slice(&data);
+    if index + 1 < count {
+        return "OK ".into();
+    }
+    let png = std::mem::take(&mut *pieces);
+    drop(pieces);
+    if set_image(&png) {
+        "OK ".into()
+    } else {
+        "ERROR Clipboard busy or not a PNG".into()
     }
 }
 
@@ -255,8 +411,10 @@ pub fn start() {
                 return;
             }
             // What is on the clipboard at startup is not news for the host.
-            if let Some(text) = read_text() {
+            if let Some(text) = read_text().filter(|t| !t.is_empty()) {
                 LAST.store(hash(&text), Ordering::SeqCst);
+            } else if let Some(png) = read_image() {
+                LAST.store(hash(&png[..]), Ordering::SeqCst);
             }
             let mut msg: Msg = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

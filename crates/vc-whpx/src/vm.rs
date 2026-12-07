@@ -1102,6 +1102,19 @@ impl Vm {
         self.shared.guest_rpc.lock().unwrap().clipboard_set(text)
     }
 
+    /// The guest clipboard image (a PNG file) and whether it is the latest
+    /// thing the guest copied.
+    pub fn clipboard_image_get(&self) -> (bool, Vec<u8>) {
+        let rpc = self.shared.guest_rpc.lock().unwrap();
+        let (latest, png) = rpc.clipboard_image();
+        (latest, png.to_vec())
+    }
+
+    /// Puts an image (a PNG file) on the guest clipboard; false if nothing takes it.
+    pub fn clipboard_set_image(&self, png: &[u8]) -> bool {
+        self.shared.guest_rpc.lock().unwrap().clipboard_set_image(png)
+    }
+
     /// Drops host files into the guest (agent in Windows guests, the clipboard
     /// of open-vm-tools in Linux guests). Returns what was started; the
     /// progress is in [`Vm::drop_status`].

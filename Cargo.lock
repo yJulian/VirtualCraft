@@ -4148,6 +4148,9 @@ dependencies = [
 [[package]]
 name = "vc-agent"
 version = "0.1.0"
+dependencies = [
+ "png",
+]
 
 [[package]]
 name = "vc-backends"
@@ -4267,6 +4270,7 @@ dependencies = [
  "chrono",
  "directories",
  "eframe",
+ "png",
  "raw-window-handle",
  "rfd",
  "uuid",

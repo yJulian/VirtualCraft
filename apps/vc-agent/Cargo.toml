@@ -6,3 +6,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# PNG for clipboard images (already in the workspace through the GUI)
+png = "0.18"

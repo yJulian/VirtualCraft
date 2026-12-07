@@ -1,6 +1,6 @@
 //! Copy and paste (version 4) as spoken by `vmware-user` of open-vm-tools
-//! (plugin `dndcp`) in Linux guests, host side. Text goes both ways, files only
-//! from the host to the guest.
+//! (plugin `dndcp`) in Linux guests, host side. Text and PNG images go both
+//! ways, files only from the host to the guest.
 //!
 //! Transport: the guest sends an RPCI `copypaste.transport <packet>` and the
 //! host answers with a TCLO command of the same name to the guest's
@@ -59,10 +59,12 @@ const SRC_HOST: u32 = 1;
 pub const CAP_VALID: u32 = 1 << 0;
 pub const CAP_CP: u32 = 1 << 2;
 pub const CAP_PLAIN_TEXT_CP: u32 = 1 << 4;
+/// Images (PNG) on the clipboard; vmware-user only sends or takes them with this.
+pub const CAP_IMAGE_CP: u32 = 1 << 8;
 /// Without this the guest ignores files that come with the clipboard.
 pub const CAP_FILE_CONTENT_CP: u32 = 1 << 12;
 /// What this host accepts.
-const OUR_CAPS: u32 = CAP_VALID | CAP_CP | CAP_PLAIN_TEXT_CP | CAP_FILE_CONTENT_CP;
+const OUR_CAPS: u32 = CAP_VALID | CAP_CP | CAP_PLAIN_TEXT_CP | CAP_IMAGE_CP | CAP_FILE_CONTENT_CP;
 
 /// Protocol version announced in ping, requests and clipboards.
 const VERSION_MAJOR: u32 = 4;
@@ -70,6 +72,7 @@ const VERSION_MAJOR: u32 = 4;
 /// `DND_CPFORMAT`: `CPFORMAT_TEXT` is 1, `CPFORMAT_MAX` is 11.
 const FORMAT_TEXT: u32 = 1;
 const FORMAT_FILECONTENTS: u32 = 5;
+const FORMAT_IMG_PNG: u32 = 6;
 const FORMAT_MAX: u32 = 11;
 
 /// How often the host asks the guest for its clipboard, and how long it
@@ -190,6 +193,8 @@ pub struct Reaction {
     pub packets: Vec<Vec<u8>>,
     /// New clipboard text from the guest.
     pub text: Option<String>,
+    /// New clipboard image (a PNG file) from the guest.
+    pub png: Option<Vec<u8>>,
 }
 
 /// Host side of one guest's copy and paste channel.
@@ -206,6 +211,8 @@ pub struct DndCp {
     waiting: bool,
     /// The last text we put on the guest (answers a guest-side request).
     host_text: Option<String>,
+    /// The same for an image (PNG).
+    host_image: Option<Vec<u8>>,
 }
 
 impl DndCp {
@@ -307,7 +314,8 @@ impl DndCp {
             cmd::SEND_CLIPBOARD => {
                 self.waiting = false;
                 match decode_clipboard(&binary) {
-                    Some(clip) => out.text = clip.text.filter(|_| clip.changed),
+                    Some(clip) if clip.changed => (out.text, out.png) = (clip.text, clip.png),
+                    Some(_) => {}
                     None => eprintln!("dndcp: unreadable clipboard from the guest ({} bytes)", binary.len()),
                 }
             }
@@ -315,6 +323,8 @@ impl DndCp {
                 // The guest wants ours.
                 if let Some(text) = self.host_text.clone() {
                     out.packets.extend(self.push_text(&text));
+                } else if let Some(png) = self.host_image.clone() {
+                    out.packets.extend(self.push_image(&png));
                 }
             }
             cmd::REPLY => eprintln!("dndcp: reply to {} with status {}", hdr.params[0], hdr.status),
@@ -345,11 +355,29 @@ impl DndCp {
     /// ready or the text is too big.
     pub fn push_text(&mut self, text: &str) -> Vec<Vec<u8>> {
         self.host_text = Some(text.to_string());
+        self.host_image = None;
         let binary = encode_clipboard(text);
         if !self.ready || text.is_empty() || text.len() + 1 >= MAX_ITEM || binary.len() > MAX_BINARY {
             return Vec::new();
         }
         vec![self.send_clipboard(binary)]
+    }
+
+    /// Packets that put an image (a PNG file) on the guest's clipboard, like
+    /// [`push_text`](Self::push_text). Empty if the guest is not ready or the
+    /// image does not fit into the 4 MiB the protocol allows.
+    pub fn push_image(&mut self, png: &[u8]) -> Vec<Vec<u8>> {
+        self.host_image = Some(png.to_vec());
+        self.host_text = None;
+        if !self.ready || !Self::image_fits(png.len()) {
+            return Vec::new();
+        }
+        vec![self.send_clipboard(encode_image_clipboard(png))]
+    }
+
+    /// Whether a PNG of `len` bytes can go to the guest at all.
+    pub fn image_fits(len: usize) -> bool {
+        len > 0 && len < MAX_ITEM
     }
 
     /// The first packet of a `RECV_CLIPBOARD` with `binary`.
@@ -392,10 +420,12 @@ impl Outgoing {
     }
 }
 
-/// The text of a `CPClipboard` and whether the sender flagged it as changed.
+/// The text and PNG image of a `CPClipboard` and whether the sender flagged
+/// it as changed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Clip {
     pub text: Option<String>,
+    pub png: Option<Vec<u8>>,
     pub changed: bool,
 }
 
@@ -432,7 +462,12 @@ fn encode_item(present: u32, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Reads a serialized clipboard (`CPClipboard_Unserialize`), keeping the text.
+/// A clipboard that holds the image `png` (a PNG file).
+pub fn encode_image_clipboard(png: &[u8]) -> Vec<u8> {
+    encode_item(FORMAT_IMG_PNG, png)
+}
+
+/// Reads a serialized clipboard (`CPClipboard_Unserialize`), keeping text and image.
 pub fn decode_clipboard(buf: &[u8]) -> Option<Clip> {
     let mut pos = 0usize;
     let mut take = |n: usize| {
@@ -442,6 +477,7 @@ pub fn decode_clipboard(buf: &[u8]) -> Option<Clip> {
     };
     let formats = u32::from_le_bytes(take(4)?.try_into().ok()?).min(FORMAT_MAX);
     let mut text = None;
+    let mut png = None;
     for format in 1..formats {
         let exists = take(1)?[0] != 0;
         let size = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
@@ -450,13 +486,15 @@ pub fn decode_clipboard(buf: &[u8]) -> Option<Clip> {
             if format == FORMAT_TEXT {
                 let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
                 text = Some(String::from_utf8_lossy(&data[..end]).into_owned());
+            } else if format == FORMAT_IMG_PNG {
+                png = Some(data.to_vec());
             }
         }
     }
     // The "changed" byte may be missing from old senders: then it changed.
     let rest = &buf[pos..];
     let changed = rest.len() != 1 || rest[0] != 0;
-    Some(Clip { text, changed })
+    Some(Clip { text, png, changed })
 }
 
 #[cfg(test)]
@@ -485,7 +523,7 @@ mod tests {
         }
         expect.push(1);
         assert_eq!(encode_clipboard("hi"), expect);
-        assert_eq!(decode_clipboard(&expect), Some(Clip { text: Some("hi".into()), changed: true }));
+        assert_eq!(decode_clipboard(&expect), Some(Clip { text: Some("hi".into()), png: None, changed: true }));
 
         // "Not changed" clip of the guest: nothing but the flag cleared.
         let mut same = vec![11, 0, 0, 0];
@@ -493,14 +531,14 @@ mod tests {
             same.extend_from_slice(&[0, 0, 0, 0, 0]);
         }
         same.push(0);
-        assert_eq!(decode_clipboard(&same), Some(Clip { text: None, changed: false }));
+        assert_eq!(decode_clipboard(&same), Some(Clip { text: None, png: None, changed: false }));
 
         // Truncated and oversized items are refused.
         assert_eq!(decode_clipboard(&expect[..9]), None);
         assert_eq!(decode_clipboard(&[11, 0, 0, 0, 1, 255, 255, 0, 0, b'x']), None);
         // Flag missing: counts as changed. RTF (3) is skipped without harm.
         let mut old = vec![4, 0, 0, 0, 1, 2, 0, 0, 0, b'a', 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, b'x'];
-        assert_eq!(decode_clipboard(&old), Some(Clip { text: Some("a".into()), changed: true }));
+        assert_eq!(decode_clipboard(&old), Some(Clip { text: Some("a".into()), png: None, changed: true }));
         old.push(0);
         assert_eq!(decode_clipboard(&old).unwrap().changed, false);
     }
@@ -515,13 +553,13 @@ mod tests {
         assert!(dnd.ready());
         let reply = &reaction.packets[0];
         // cmd, type CP, src host, session 0, status 0, params 4 0 caps 0 0 0, sizes 0.
-        assert_eq!(words(reply), [2, 2, 1, 0, 0, 4, 0, 0x1015, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(words(reply), [2, 2, 1, 0, 0, 4, 0, 0x1115, 0, 0, 0, 0, 0, 0]);
         assert_eq!(reply.len(), HEADER_SIZE);
 
         // Request for the guest clipboard.
         let t = Instant::now();
         let request = dnd.poll(t).unwrap();
-        assert_eq!(words(&request), [2000, 2, 1, 1, 0, 4, 0, 0x1015, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(words(&request), [2000, 2, 1, 1, 0, 4, 0, 0x1115, 0, 0, 0, 0, 0, 0]);
         // Not again before the answer or the timeout.
         assert!(dnd.poll(t + Duration::from_secs(2)).is_none());
         let answer = guest_packet(cmd::SEND_CLIPBOARD, 1, [4, 0, 0, 0, 0, 0], &encode_clipboard("from guest"));
@@ -549,6 +587,50 @@ mod tests {
         let binary = &packets[0][HEADER_SIZE..];
         assert_eq!((w[11] as usize, w[12], w[13] as usize), (binary.len(), 0, binary.len()));
         assert_eq!(decode_clipboard(binary).unwrap().text.as_deref(), Some("héllo"));
+    }
+
+    #[test]
+    fn images_go_both_ways() {
+        let png: Vec<u8> = (0..150_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        // Layout: PNG is format 6, the item sits after five empty ones.
+        let clip = encode_image_clipboard(&png);
+        assert_eq!(&clip[..4], &[11, 0, 0, 0]);
+        assert_eq!(&clip[4..4 + 5 * 5], &[0u8; 25][..]);
+        assert_eq!(clip[29], 1);
+        assert_eq!(decode_clipboard(&clip), Some(Clip { text: None, png: Some(png.clone()), changed: true }));
+
+        // Host to guest, in pieces like a big text; a late guest request gets it again.
+        let mut dnd = DndCp::default();
+        assert!(dnd.push_image(&png).is_empty());
+        dnd.handle_packet(&guest_packet(cmd::PING, 0, [4, 0, 0x115, 0, 0, 0], &[]));
+        let packets = dnd.push_image(&png);
+        assert_eq!(packets.len(), 1);
+        assert!(dnd.sending());
+        let total = words(&packets[0])[11] as usize;
+        let mut binary = packets[0][HEADER_SIZE..].to_vec();
+        let next = guest_packet(cmd::REQUEST_NEXT, 1, [2002, total as u32, 0, 0, 0, 0], &[]);
+        while binary.len() < total {
+            binary.extend_from_slice(&dnd.handle_packet(&next).packets[0][HEADER_SIZE..]);
+        }
+        assert_eq!(decode_clipboard(&binary).unwrap().png.as_deref(), Some(&png[..]));
+        let again = dnd.handle_packet(&guest_packet(cmd::REQUEST_CLIPBOARD, 2, [4, 0, 0x115, 0, 0, 0], &[]));
+        assert_eq!(again.packets.len(), 1);
+
+        // Too big for the 4 MiB message limit: refused, not truncated.
+        assert!(dnd.push_image(&vec![0; MAX_ITEM]).is_empty());
+        assert!(!DndCp::image_fits(0));
+
+        // Guest to host.
+        let mut message = Outgoing::new(cmd::SEND_CLIPBOARD, 9, [4, 0, 0, 0, 0, 0], clip);
+        let got = loop {
+            let (packet, done) = message.next_packet();
+            let reaction = dnd.handle_packet(&packet);
+            if done {
+                break reaction;
+            }
+        };
+        assert_eq!(got.png.as_deref(), Some(&png[..]));
+        assert_eq!(got.text, None);
     }
 
     #[test]

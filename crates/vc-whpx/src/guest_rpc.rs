@@ -144,6 +144,12 @@ struct Clipboard {
     serial: u64,
     /// Chunks of a long `vc.clipboard.set` received so far.
     partial: String,
+    /// The latest image (a PNG file) on the clipboard, and whether the latest
+    /// change from the guest was the image (else the text).
+    image: Vec<u8>,
+    image_latest: bool,
+    /// Pieces of an image from the agent received so far (`vc.clipboard.img`).
+    partial_image: Vec<u8>,
 }
 
 impl GuestRpc {
@@ -371,6 +377,36 @@ impl GuestRpc {
                 }
                 "1 ".into()
             }
+            // An image from the agent: `vc.clipboard.img <index> <count> <base64 of a PNG piece>`;
+            // the piece with index 0 starts a new image.
+            "vc.clipboard.img" => {
+                let mut f = request.splitn(4, ' ').skip(1);
+                let (index, count) = (f.next().and_then(|v| v.parse::<usize>().ok()), f.next().and_then(|v| v.parse::<usize>().ok()));
+                let piece = f.next().and_then(vc_core::base64::decode);
+                match (index, count, piece) {
+                    (Some(index), Some(count), Some(piece)) if index < count => {
+                        if index == 0 {
+                            self.clipboard.partial_image.clear();
+                        }
+                        if self.clipboard.partial_image.len() + piece.len() <= MAX_IMAGE {
+                            self.clipboard.partial_image.extend_from_slice(&piece);
+                        } else {
+                            // Too big: what follows cannot form a PNG any more.
+                            self.clipboard.partial_image.clear();
+                        }
+                        if index + 1 == count {
+                            let png = std::mem::take(&mut self.clipboard.partial_image);
+                            if !png.starts_with(PNG_SIGNATURE) {
+                                eprintln!("guest-rpc: clipboard image from the agent dropped (not a PNG or over {} MiB)", MAX_IMAGE >> 20);
+                            } else {
+                                self.guest_image_changed(png);
+                            }
+                        }
+                        "1 ".into()
+                    }
+                    _ => "0 bad image piece".into(),
+                }
+            }
             "vc.clipboard.part" | "vc.clipboard.set" => {
                 let last = request.starts_with("vc.clipboard.set");
                 let body = request.split_once(' ').map_or("", |(_, b)| b);
@@ -412,6 +448,16 @@ impl GuestRpc {
     fn guest_clipboard_changed(&mut self, text: String) {
         if text != self.clipboard.text {
             self.clipboard.text = text;
+            self.clipboard.image_latest = false;
+            self.clipboard.serial += 1;
+        }
+    }
+
+    /// An image (PNG file) arrived from the guest; same rule as for text.
+    fn guest_image_changed(&mut self, png: Vec<u8>) {
+        if png != self.clipboard.image {
+            self.clipboard.image = png;
+            self.clipboard.image_latest = true;
             self.clipboard.serial += 1;
         }
     }
@@ -419,6 +465,43 @@ impl GuestRpc {
     /// The latest clipboard text and a counter that grows when the guest changed it.
     pub fn clipboard_get(&self) -> (u64, &str) {
         (self.clipboard.serial, &self.clipboard.text)
+    }
+
+    /// The image (PNG file) of the guest clipboard and whether it, rather than
+    /// the text, is what the guest copied last. Empty before any image.
+    pub fn clipboard_image(&self) -> (bool, &[u8]) {
+        (self.clipboard.image_latest, &self.clipboard.image)
+    }
+
+    /// Puts an image (a PNG file) on the guest clipboard. True if a guest takes
+    /// clipboard data (also when this image is too big for it, then it is only
+    /// logged: asking again would not help).
+    pub fn clipboard_set_image(&mut self, png: &[u8]) -> bool {
+        if png.is_empty() || png.len() > MAX_IMAGE {
+            eprintln!("guest-rpc: clipboard image of {} bytes not sent (limit {} MiB)", png.len(), MAX_IMAGE >> 20);
+            return self.clipboard_supported();
+        }
+        self.clipboard.image = png.to_vec();
+        self.clipboard.text.clear();
+        if let Some(app) = self.clipboard.app.clone() {
+            let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(app.as_str())) else {
+                return false;
+            };
+            // Only the newest clipboard matters.
+            ch.queue.retain(|c| !c.starts_with(b"vc.clipboard.push ") && !c.starts_with(b"vc.clipboard.imgpush "));
+            ch.queue.extend(image_commands("vc.clipboard.imgpush", png));
+            return true;
+        }
+        if !self.dndcp.ready() {
+            return false;
+        }
+        if !DndCp::image_fits(png.len()) {
+            eprintln!("guest-rpc: image of {} bytes is too big for open-vm-tools (4 MiB), not sent", png.len());
+            return true;
+        }
+        let packets = self.dndcp.push_image(png);
+        self.send_transport(packets);
+        true
     }
 
     /// Whether a guest takes host clipboard text (our agent or open-vm-tools).
@@ -429,12 +512,13 @@ impl GuestRpc {
     /// Puts `text` on the guest clipboard (sent to an agent that announced support).
     pub fn clipboard_set(&mut self, text: &str) -> bool {
         self.clipboard.text = text.to_string();
+        self.clipboard.image.clear();
         if let Some(app) = self.clipboard.app.clone() {
             let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(app.as_str())) else {
                 return false;
             };
             // Only the newest text matters.
-            ch.queue.retain(|c| !c.starts_with(b"vc.clipboard.push "));
+            ch.queue.retain(|c| !c.starts_with(b"vc.clipboard.push ") && !c.starts_with(b"vc.clipboard.imgpush "));
             ch.queue.push(format!("vc.clipboard.push {text}").into_bytes());
             return true;
         }
@@ -456,7 +540,10 @@ impl GuestRpc {
     /// Acts on what a copy and paste packet led to.
     fn dnd_reaction(&mut self, reaction: dndcp::Reaction) {
         self.send_transport(reaction.packets);
-        if let Some(text) = reaction.text {
+        // Text wins when the guest offers both (a copied table has both).
+        if let Some(png) = reaction.png.filter(|_| reaction.text.is_none()) {
+            self.guest_image_changed(png);
+        } else if let Some(text) = reaction.text {
             self.guest_clipboard_changed(text);
         }
     }
@@ -546,6 +633,22 @@ impl GuestRpc {
             eprintln!("guest-rpc: asking “{app}” for {w}×{h}");
         }
     }
+}
+
+/// The largest clipboard image (PNG file) shared with a guest.
+pub const MAX_IMAGE: usize = 16 << 20;
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// Bytes of a PNG per message (the base64 text must fit into one RPC message).
+const IMAGE_PIECE: usize = 36 * 1024;
+
+/// The commands `<verb> <index> <count> <base64 piece>` that carry `png` to
+/// a guest agent, in order.
+fn image_commands(verb: &str, png: &[u8]) -> Vec<Vec<u8>> {
+    let count = png.chunks(IMAGE_PIECE).count();
+    png.chunks(IMAGE_PIECE)
+        .enumerate()
+        .map(|(i, piece)| format!("{verb} {i} {count} {}", vc_core::base64::encode(piece)).into_bytes())
+        .collect()
 }
 
 /// A TCLO command that carries a copy and paste packet.
@@ -717,6 +820,62 @@ mod tests {
             assert!(rpc.take_setup_done());
             assert!(!rpc.take_setup_done());
         }
+    }
+
+    #[test]
+    fn image_clipboard_with_the_agent() {
+        let mut rpc = GuestRpc::new(false);
+        {
+            let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
+            tclo.send("");
+            assert_eq!(tclo.receive(), "reset");
+            tclo.send("OK ATR toolbox");
+            assert_eq!(tclo.receive(), "Capabilities_Register");
+        }
+        // A PNG that needs three pieces.
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend((0..2 * IMAGE_PIECE + 100).map(|i| (i * 13 + 5) as u8));
+        {
+            let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+            rpci.send("vc.clipboard.capability toolbox 1");
+            assert_eq!(rpci.receive(), "1 ");
+            for (i, piece) in png.chunks(IMAGE_PIECE).enumerate() {
+                rpci.send(&format!("vc.clipboard.img {i} 3 {}", vc_core::base64::encode(piece)));
+                assert_eq!(rpci.receive(), "1 ");
+            }
+            // Garbage is refused and a non-PNG is dropped.
+            rpci.send("vc.clipboard.img 0 1 !!");
+            assert_eq!(rpci.receive(), "0 bad image piece");
+            rpci.send("vc.clipboard.img 0 1 AAAA");
+            assert_eq!(rpci.receive(), "1 ");
+        }
+        assert_eq!(rpc.clipboard_get().0, 1);
+        assert_eq!(rpc.clipboard_image(), (true, &png[..]));
+        // The same image again is no change; text afterwards is.
+        rpc.guest_image_changed(png.clone());
+        assert_eq!(rpc.clipboard_get().0, 1);
+        rpc.guest_clipboard_changed("text".into());
+        assert_eq!((rpc.clipboard_get().0, rpc.clipboard_image().0), (2, false));
+
+        // Host to guest: in pieces, in order; a newer text replaces what is queued.
+        assert!(rpc.clipboard_set_image(&png));
+        assert!(rpc.clipboard_set_image(&png));
+        let id = *rpc.channels.iter().find(|(_, c)| c.tclo).unwrap().0 as u32;
+        let cookie = rpc.channels[&(id as u16)].cookie;
+        let mut tclo = Guest { rpc: &mut rpc, id, cookie };
+        tclo.send("OK ");
+        let mut got = Vec::new();
+        for i in 0..3 {
+            let cmd = tclo.receive();
+            let rest = cmd.strip_prefix(&format!("vc.clipboard.imgpush {i} 3 ")).expect("next piece");
+            got.extend(vc_core::base64::decode(rest).unwrap());
+            tclo.send("OK ");
+        }
+        assert_eq!(got, png);
+        assert_eq!(tclo.receive(), "");
+        // Oversized images are not queued.
+        assert!(tclo.rpc.clipboard_set_image(&vec![0; MAX_IMAGE + 1]));
+        assert_eq!(tclo.receive(), "");
     }
 
     #[test]

@@ -637,13 +637,29 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             Ok(json!({ "supported": vm.request_resolution(w as u32, h as u32) }))
         }
         "vc-clipboard-get" => {
-            let (serial, text, supported) = need_vm()?.clipboard_get();
-            Ok(json!({ "serial": serial, "text": text, "supported": supported }))
+            // `format` picks the payload: "text" (default, the old behaviour) or
+            // "image" (adds `png`, base64). `latest` tells what the guest copied last.
+            let vm = need_vm()?;
+            let (serial, text, supported) = vm.clipboard_get();
+            let (image_latest, png) = vm.clipboard_image_get();
+            let mut r = json!({ "serial": serial, "text": text, "supported": supported, "latest": if image_latest { "image" } else { "text" } });
+            if args.get("format").and_then(Value::as_str) == Some("image") {
+                r["png"] = json!(vc_core::base64::encode(&png));
+            }
+            Ok(r)
         }
-        "vc-clipboard-set" => {
-            let text = args.get("text").and_then(Value::as_str).context("text missing")?;
-            Ok(json!({ "supported": need_vm()?.clipboard_set(text) }))
-        }
+        "vc-clipboard-set" => match args.get("format").and_then(Value::as_str).unwrap_or("text") {
+            "text" => {
+                let text = args.get("text").and_then(Value::as_str).context("text missing")?;
+                Ok(json!({ "supported": need_vm()?.clipboard_set(text) }))
+            }
+            "image" => {
+                let data = args.get("png").and_then(Value::as_str).context("png missing")?;
+                let png = vc_core::base64::decode(data).context("png is not base64")?;
+                Ok(json!({ "supported": need_vm()?.clipboard_set_image(&png) }))
+            }
+            other => bail!("unknown clipboard format “{other}”"),
+        },
         "vc-drop-files" => {
             let paths: Vec<PathBuf> = args
                 .get("paths")
