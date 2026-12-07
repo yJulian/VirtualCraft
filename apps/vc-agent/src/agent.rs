@@ -379,12 +379,32 @@ fn handle(command: &str) -> String {
     }
 }
 
+/// The unattended setup's last step leaves a marker file; once the host
+/// acknowledged `vc.setup.done` (it then ejects the setup disc) it is removed.
+fn report_setup_done() {
+    let Some(dir) = std::env::var_os("ProgramData") else { return };
+    let marker = std::path::Path::new(&dir).join("VirtualCraft").join("setup-done");
+    loop {
+        if marker.exists() {
+            if let Some(rpci) = Channel::open(RPCI) {
+                if rpci.request("vc.setup.done").is_some() {
+                    let _ = std::fs::remove_file(&marker);
+                    log("setup done reported");
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
 pub fn run() {
     if !vmware_platform() {
         log("not running on a VirtualCraft/VMware-compatible platform");
         return;
     }
     clipboard::start();
+    std::thread::spawn(report_setup_done);
     loop {
         let Some(tclo) = Channel::open(TCLO) else {
             std::thread::sleep(Duration::from_secs(5));

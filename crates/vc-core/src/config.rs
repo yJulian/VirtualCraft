@@ -259,6 +259,25 @@ pub struct VmConfig {
     /// USB devices of the host that are passed through (see [UsbFilter]).
     #[serde(default, rename = "usb", skip_serializing_if = "Vec::is_empty")]
     pub usb: Vec<UsbFilter>,
+    /// Easy-install setup disc handling.
+    #[serde(default, skip_serializing_if = "UnattendSettings::is_default")]
+    pub unattend: UnattendSettings,
+}
+
+/// What happens to the Easy-install setup disc once the guest reports that
+/// the installation is done.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnattendSettings {
+    /// Keep the setup disc attached (default: eject it and delete the file,
+    /// because it holds the password).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_media: bool,
+}
+
+impl UnattendSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A host directory exposed to the guest as a virtio-fs file system.
@@ -289,6 +308,7 @@ impl VmConfig {
             disks: Vec::new(),
             shares: Vec::new(),
             usb: Vec::new(),
+            unattend: UnattendSettings::default(),
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;

@@ -311,6 +311,8 @@ pub fn run(args: VmmArgs) -> Result<()> {
     });
     let mut reboots: Vec<Instant> = Vec::new();
     loop {
+        // The config may have changed meanwhile (e.g. the setup disc is gone).
+        let bundle = VmBundle::open(&args.bundle).unwrap_or(bundle.clone());
         let spec = build_spec(&bundle, sink.clone())?;
         let mut vm = Vm::new(&spec)?;
         if let Some(path) = resume.take() {
@@ -327,6 +329,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
         *current.lock().unwrap() = Some(vm.clone());
         vm.start()?;
         spawn_usb_auto_attach(&vm, bundle.root.clone());
+        spawn_setup_watcher(&vm, bundle.root.clone());
         let reason = vm.wait();
         *current.lock().unwrap() = None;
         eprintln!("VM stopped: {reason:?}");
@@ -344,6 +347,37 @@ pub fn run(args: VmmArgs) -> Result<()> {
         }
     }
     let _ = log.lock().unwrap().flush();
+    Ok(())
+}
+
+/// Waits for the guest's "installation done" signal and then removes the
+/// Easy-install disc (it holds the password), also when no GUI is open.
+fn spawn_setup_watcher(vm: &Arc<Vm>, bundle: PathBuf) {
+    let weak = Arc::downgrade(vm);
+    std::thread::spawn(move || {
+        while let Some(vm) = weak.upgrade() {
+            if vm.take_setup_done() {
+                if let Err(e) = remove_setup_disc(&vm, &bundle) {
+                    eprintln!("Setup disc: {e:#}");
+                }
+            }
+            drop(vm);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// Ejects the setup disc, removes it from vm.toml and deletes the file.
+fn remove_setup_disc(vm: &Vm, root: &Path) -> Result<()> {
+    let mut bundle = VmBundle::open(root)?;
+    let Some(removal) = vc_core::unattend::take_setup_disc(&mut bundle.config) else { return Ok(()) };
+    vm.change_media(removal.drive, None)?;
+    bundle.save()?;
+    let file = bundle.resolve(&removal.file);
+    match std::fs::remove_file(&file) {
+        Ok(()) => eprintln!("Installation done: setup disc ejected and deleted"),
+        Err(e) => eprintln!("Installation done: setup disc ejected, but {} could not be deleted: {e}", file.display()),
+    }
     Ok(())
 }
 

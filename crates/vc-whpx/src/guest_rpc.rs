@@ -15,6 +15,8 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use vc_core::unattend;
+
 use crate::dndcp::{self, DndCp};
 
 /// The TCLO application of `vmware-user`, which runs `dndcp`.
@@ -84,6 +86,8 @@ pub struct GuestRpc {
     clipboard: Clipboard,
     /// Copy and paste with open-vm-tools (`vmware-user`, application `toolbox-dnd`).
     dndcp: DndCp,
+    /// The guest reported the end of the unattended installation.
+    setup_done: bool,
 }
 
 /// Text clipboard shared with the guest (see the `vc.clipboard.*` messages).
@@ -268,6 +272,19 @@ impl GuestRpc {
         let mut words = request.split_whitespace();
         match words.next().unwrap_or("") {
             "info-get" => "0 No value found".into(),
+            // The guest reports the end of the unattended installation: our
+            // agent (Windows) with `vc.setup.done`, open-vm-tools (Linux) with
+            // `vmware-rpctool "info-set guestinfo.vc.setup done"`.
+            unattend::SETUP_DONE_REQUEST => {
+                self.setup_done = true;
+                "1 ".into()
+            }
+            "info-set" => {
+                if words.next() == Some(unattend::SETUP_DONE_INFO_KEY) && words.next() == Some("done") {
+                    self.setup_done = true;
+                }
+                "1 ".into()
+            }
             "tools.capability.resolution_server" => {
                 if let (Some(app), Some(on)) = (words.next(), words.next()) {
                     if on == "1" {
@@ -311,6 +328,11 @@ impl GuestRpc {
             }
             _ => "1 ".into(),
         }
+    }
+
+    /// Whether the guest reported the end of the installation (reported once).
+    pub fn take_setup_done(&mut self) -> bool {
+        std::mem::take(&mut self.setup_done)
     }
 
     /// Asks the guest to switch to `width`×`height` (sent as soon as a tools
@@ -541,6 +563,28 @@ mod tests {
         assert_eq!(tclo.receive(), "vc.clipboard.push newer");
         tclo.send("OK ");
         assert_eq!(tclo.receive(), "");
+    }
+
+    #[test]
+    fn setup_done_signals() {
+        for request in ["vc.setup.done", "info-set guestinfo.vc.setup done"] {
+            let mut rpc = GuestRpc::new(false);
+            {
+                let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+                rpci.send("info-set guestinfo.other done");
+                assert_eq!(rpci.receive(), "1 ");
+                rpci.send("info-set guestinfo.vc.setup running");
+                assert_eq!(rpci.receive(), "1 ");
+            }
+            assert!(!rpc.take_setup_done());
+            {
+                let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+                rpci.send(request);
+                assert_eq!(rpci.receive(), "1 ");
+            }
+            assert!(rpc.take_setup_done());
+            assert!(!rpc.take_setup_done());
+        }
     }
 
     #[test]

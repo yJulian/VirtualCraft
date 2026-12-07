@@ -1053,6 +1053,12 @@ impl Vm {
         (serial, text.to_string(), rpc.clipboard_supported())
     }
 
+    /// Whether the guest reported the end of the unattended installation
+    /// since the last call.
+    pub fn take_setup_done(&self) -> bool {
+        self.shared.guest_rpc.lock().unwrap().take_setup_done()
+    }
+
     /// Puts text on the guest clipboard; false if no guest agent takes it.
     pub fn clipboard_set(&self, text: &str) -> bool {
         self.shared.guest_rpc.lock().unwrap().clipboard_set(text)

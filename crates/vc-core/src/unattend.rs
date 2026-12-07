@@ -320,6 +320,11 @@ pub fn windows_autounattend(w: &WindowsSetup) -> String {
           <Description>VirtualCraft guest agent</Description>
           <CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-PSDrive -PSProvider FileSystem | Where-Object {{ Test-Path (Join-Path $_.Root 'vc-install.cmd') }} | Select-Object -First 1 | ForEach-Object {{ cmd /c (Join-Path $_.Root 'vc-install.cmd') }}"</CommandLine>
         </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>2</Order>
+          <Description>VirtualCraft setup done</Description>
+          <CommandLine>{done_cmd}</CommandLine>
+        </SynchronousCommand>
       </FirstLogonCommands>
     </component>
   </settings>
@@ -329,7 +334,48 @@ pub fn windows_autounattend(w: &WindowsSetup) -> String {
         intl_oobe = intl(),
         computer = esc(&w.computer_name),
         full = esc(full),
+        done_cmd = esc(WINDOWS_DONE_COMMAND),
     )
+}
+
+/// Last first-logon step: leaves the marker that vc-agent reports to the host
+/// as `vc.setup.done` (the host then ejects the setup disc).
+const WINDOWS_DONE_COMMAND: &str = "powershell -NoProfile -ExecutionPolicy Bypass -Command \"New-Item -ItemType Directory -Force $env:ProgramData\\VirtualCraft | Out-Null; Set-Content $env:ProgramData\\VirtualCraft\\setup-done done\"";
+
+/// The RPCI request of vc-agent (Windows) once the marker exists.
+pub const SETUP_DONE_REQUEST: &str = "vc.setup.done";
+/// The same signal from Linux: `vmware-rpctool "info-set guestinfo.vc.setup done"`.
+pub const SETUP_DONE_INFO_KEY: &str = "guestinfo.vc.setup";
+
+/// Where the Easy-install disc lives inside a VM bundle.
+pub const SETUP_DISC: &str = "unattend/unattend.iso";
+
+/// What the host does once the guest reports the end of the installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupDiscRemoval {
+    /// Index among the VM's CD/DVD drives (for the media change).
+    pub drive: usize,
+    /// The disc file as written in the config.
+    pub file: std::path::PathBuf,
+}
+
+fn is_setup_disc(d: &crate::Disk) -> bool {
+    d.cdrom && d.file.to_string_lossy().replace('\\', "/").ends_with(SETUP_DISC)
+}
+
+/// Removes the setup disc from `cfg` (unless `unattend.keep_media`). Returns
+/// which drive to eject and which file to delete, or `None` if there is
+/// nothing to do. Drive numbering mirrors the VMM: an installation ISO that
+/// boots first is drive 0, then the CD/DVDs in disk order.
+pub fn take_setup_disc(cfg: &mut crate::VmConfig) -> Option<SetupDiscRemoval> {
+    if cfg.unattend.keep_media {
+        return None;
+    }
+    let pos = cfg.disks.iter().position(is_setup_disc)?;
+    let iso_first = cfg.boot.iso.is_some() && cfg.boot.kernel.is_none() && cfg.boot.order == crate::BootOrder::CdromFirst;
+    let drive = cfg.disks[..pos].iter().filter(|d| d.cdrom).count() + usize::from(iso_first);
+    let disk = cfg.disks.remove(pos);
+    Some(SetupDiscRemoval { drive, file: disk.file })
 }
 
 /// Script on the setup disc: installs the guest additions from another disc
@@ -538,8 +584,31 @@ pub fn ubuntu_user_data(u: &UbuntuSetup, password_hash: &str) -> String {
     }
     s += &format!("  packages:\n    - {}\n", if u.desktop { "open-vm-tools-desktop" } else { "open-vm-tools" });
     s += "  shutdown: reboot\n";
+    // A first-boot unit in the installed system reports the end of the
+    // installation to the host through open-vm-tools' RPC tool.
+    let lines: Vec<String> = UBUNTU_UNIT_LINES.iter().map(|l| format!("'{l}'")).collect();
+    let write_unit = format!("printf '%s\\n' {} > /target/etc/systemd/system/vc-setup-done.service", lines.join(" "));
+    let enable_unit = "curtin in-target --target=/target -- systemctl enable vc-setup-done.service";
+    s += &format!("  late-commands:\n    - {}\n    - {}\n", yaml(&write_unit), yaml(enable_unit));
     s
 }
+
+/// Unit file of the first-boot notification (no quotes or `%` inside; the
+/// `\x20` keeps the RPC request one argument).
+const UBUNTU_UNIT_LINES: [&str; 12] = [
+    "[Unit]",
+    "Description=Tell VirtualCraft that the installation is done",
+    "After=open-vm-tools.service",
+    "[Service]",
+    "Type=oneshot",
+    "ExecStart=/usr/bin/vmware-rpctool info-set\\x20guestinfo.vc.setup\\x20done",
+    "ExecStartPost=/usr/bin/systemctl disable vc-setup-done.service",
+    "Restart=on-failure",
+    "RestartSec=10",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    "",
+];
 
 /// The files of the NoCloud data disc (volume label `CIDATA`).
 pub fn ubuntu_files(u: &UbuntuSetup) -> Vec<(String, Vec<u8>)> {
@@ -621,6 +690,84 @@ mod tests {
             assert!(x.contains("BypassNRO"));
             assert!(x.contains("<InputLocale>0407:00000407</InputLocale>"));
         }
+    }
+
+    #[test]
+    fn windows_reports_setup_done() {
+        let x = windows_autounattend(&windows(true, false));
+        assert!(x.contains("<Order>2</Order>"));
+        assert!(x.contains("ProgramData\\VirtualCraft\\setup-done"));
+        // The marker step comes after the agent installation.
+        assert!(x.find("vc-install.cmd").unwrap() < x.find("setup-done").unwrap());
+    }
+
+    #[test]
+    fn ubuntu_reports_setup_done() {
+        let u = UbuntuSetup {
+            user: "u".into(),
+            password: "p".into(),
+            full_name: None,
+            hostname: "h".into(),
+            locale: "en_US.UTF-8".into(),
+            keyboard_layout: "us".into(),
+            time_zone: None,
+            desktop: false,
+            ssh: true,
+        };
+        let y = ubuntu_user_data(&u, "hash");
+        assert!(y.contains("  late-commands:\n"));
+        assert!(y.contains("vmware-rpctool info-set\\\\x20guestinfo.vc.setup\\\\x20done"));
+        assert!(y.contains("systemctl enable vc-setup-done.service"));
+        assert!(y.lines().all(|l| !l.contains('\t')));
+        assert!("guestinfo.vc.setup".starts_with(SETUP_DONE_INFO_KEY));
+    }
+
+    fn cfg_with_disc(iso_first: bool, other_cd: bool) -> crate::VmConfig {
+        let mut cfg = crate::VmConfig::new("t", crate::OsType::Windows);
+        let disk = |f: &str, cdrom| crate::Disk {
+            file: f.into(),
+            format: crate::DiskFormat::Raw,
+            interface: crate::DiskInterface::Sata,
+            readonly: cdrom,
+            cdrom,
+        };
+        cfg.disks.push(disk("disks/disk0.qcow2", false));
+        if other_cd {
+            cfg.disks.push(disk("tools.iso", true));
+        }
+        cfg.disks.push(disk("unattend/unattend.iso", true));
+        if iso_first {
+            cfg.boot.iso = Some("install.iso".into());
+            cfg.boot.order = crate::BootOrder::CdromFirst;
+        }
+        cfg
+    }
+
+    #[test]
+    fn setup_disc_is_removed_from_the_config() {
+        let mut cfg = cfg_with_disc(true, false);
+        let r = take_setup_disc(&mut cfg).unwrap();
+        assert_eq!(r, SetupDiscRemoval { drive: 1, file: "unattend/unattend.iso".into() });
+        assert_eq!(cfg.disks.len(), 1);
+        assert!(take_setup_disc(&mut cfg).is_none());
+        let mut cfg = cfg_with_disc(true, true);
+        assert_eq!(take_setup_disc(&mut cfg).unwrap().drive, 2);
+        let mut cfg = cfg_with_disc(false, false);
+        assert_eq!(take_setup_disc(&mut cfg).unwrap().drive, 0);
+    }
+
+    #[test]
+    fn keep_media_keeps_the_disc() {
+        let mut cfg = cfg_with_disc(true, false);
+        cfg.unattend.keep_media = true;
+        assert!(take_setup_disc(&mut cfg).is_none());
+        assert_eq!(cfg.disks.len(), 2);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("keep_media = true"));
+        let back: crate::VmConfig = toml::from_str(&text).unwrap();
+        assert!(back.unattend.keep_media);
+        cfg.unattend.keep_media = false;
+        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("unattend]"));
     }
 
     #[test]

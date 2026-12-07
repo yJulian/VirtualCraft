@@ -457,12 +457,12 @@ impl CreateDialog {
             if windows {
                 note(
                     ui,
-                    "Disk 0 is erased and partitioned automatically, a local administrator account is created and logon is automatic once. Windows Pro is installed with the generic installation key (not activated). The guest agent is installed if the guest additions disc is attached. The setup disc is a second DVD drive: detach it under Settings > Disks when the installation is done.",
+                    "Disk 0 is erased and partitioned automatically, a local administrator account is created and logon is automatic once. Windows Pro is installed with the generic installation key (not activated). The guest agent is installed if the guest additions disc is attached. The setup disc (it holds the password) is a second DVD drive; it is ejected and deleted automatically when the guest agent reports that the installation is done. Without the agent, detach it under Settings > Disks yourself.",
                 );
             } else {
                 note(
                     ui,
-                    "Uses cloud-init autoinstall from a second DVD drive labelled CIDATA (whole disk, direct layout). The Ubuntu installer asks once 'Continue with autoinstall?' - answer yes. Detach the setup disc under Settings > Disks afterwards.",
+                    "Uses cloud-init autoinstall from a second DVD drive labelled CIDATA (whole disk, direct layout). The Ubuntu installer asks once 'Continue with autoinstall?' - answer yes. The setup disc (it holds the password) is ejected and deleted automatically when the installed system first starts and reports that it is done.",
                 );
             }
         }
@@ -1626,7 +1626,8 @@ fn copy_into(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
 /// Generates the setup disc (`autounattend.xml` or cloud-init data) at `path`.
 ///
 /// The disc holds the password (Windows needs it in the XML), so it lives only
-/// in the VM bundle; the wizard tells the user to detach it after the install.
+/// in the VM bundle; the guest reports the end of the installation and the VMM then ejects and
+/// deletes it (see `unattend::take_setup_disc`).
 fn write_setup_disc(u: &UnattendRequest, req: &CreateRequest, path: &Path) -> Result<()> {
     let host = HostDefaults::detect();
     let (label, files) = match u.target {
