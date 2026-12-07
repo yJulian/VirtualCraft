@@ -297,6 +297,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
     let current: CurrentVm = Arc::new(Mutex::new(None));
     let quit = Arc::new(AtomicBool::new(false));
 
+    crate::hostshutdown::spawn(current.clone(), quit.clone(), bundle.root.clone());
     crate::autosnap::spawn(current.clone(), bundle.root.clone());
     let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("bind serial port")?;
     spawn_serial_server(serial_listener, clients, current.clone());
@@ -667,6 +668,12 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let vm = need_vm()?;
             let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
             live_snapshot(&vm, bundle, name, false)
+        }
+        // What a Windows shutdown would do (see hostshutdown.rs); for testing.
+        "vc-host-shutdown" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("save").parse().map_err(anyhow::Error::msg)?;
+            crate::hostshutdown::run_action(action)?;
+            Ok(json!({}))
         }
         "query-virtualcraft" => {
             let vm = need_vm()?;

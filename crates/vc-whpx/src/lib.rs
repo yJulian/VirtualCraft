@@ -11,6 +11,7 @@
 pub mod backend;
 pub mod firmware;
 mod autosnap;
+mod hostshutdown;
 #[cfg(windows)]
 pub mod keymap;
 #[cfg(windows)]
