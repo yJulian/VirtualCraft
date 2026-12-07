@@ -1057,6 +1057,37 @@ impl Vm {
     pub fn clipboard_set(&self, text: &str) -> bool {
         self.shared.guest_rpc.lock().unwrap().clipboard_set(text)
     }
+
+    /// Drops host files into the guest (agent in Windows guests, the clipboard
+    /// of open-vm-tools in Linux guests). Returns what was started; the
+    /// progress is in [`Vm::drop_status`].
+    pub fn drop_files(&self, paths: &[PathBuf]) -> Result<crate::guest_rpc::DropStatus> {
+        use crate::guest_rpc::DropMethod;
+        let method = self
+            .shared
+            .guest_rpc
+            .lock()
+            .unwrap()
+            .drop_method()
+            .context("The guest cannot take files: it needs the VirtualCraft agent (Windows) or open-vm-tools with a desktop session (Linux)")?;
+        let plan = crate::filedrop::collect(paths)?;
+        match method {
+            DropMethod::Agent => {
+                plan.check_size(crate::filedrop::MAX_BYTES_AGENT, "")?;
+                self.shared.guest_rpc.lock().unwrap().drop_to_agent(plan.clone()).map_err(anyhow::Error::msg)?;
+            }
+            DropMethod::VmTools => {
+                let contents = crate::filedrop::file_contents(&plan)?;
+                self.shared.guest_rpc.lock().unwrap().drop_to_vmtools(&contents, plan.files, plan.bytes).map_err(anyhow::Error::msg)?;
+            }
+        }
+        Ok(self.drop_status())
+    }
+
+    /// Progress of the latest file drop.
+    pub fn drop_status(&self) -> crate::guest_rpc::DropStatus {
+        self.shared.guest_rpc.lock().unwrap().drop_status()
+    }
 }
 
 // The NAT thread only holds weak references to the NIC: the NIC owns the

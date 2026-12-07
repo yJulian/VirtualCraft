@@ -504,6 +504,58 @@ impl ClipboardLink {
     }
 }
 
+/// Dropping host files into a running guest (native backend: `vc-drop-files`
+/// and `vc-drop-status` over QMP).
+pub struct DropLink {
+    qmp: Qmp,
+}
+
+/// How a file drop stands (`state`: idle, running, done or failed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DropStatus {
+    pub state: String,
+    pub sent: u64,
+    pub total: u64,
+    pub files: u64,
+    /// The reason of a failure, or a note on a finished drop.
+    pub message: String,
+}
+
+impl DropStatus {
+    fn parse(r: &serde_json::Value) -> Self {
+        DropStatus {
+            state: r["state"].as_str().unwrap_or("idle").to_string(),
+            sent: r["sent"].as_u64().unwrap_or(0),
+            total: r["total"].as_u64().unwrap_or(0),
+            files: r["files"].as_u64().unwrap_or(0),
+            message: r["message"].as_str().unwrap_or_default().to_string(),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.state == "running"
+    }
+}
+
+impl DropLink {
+    pub fn open(vm: &VmBundle) -> Result<Self> {
+        let mut qmp = control(vm)?;
+        qmp.set_timeout(Duration::from_secs(60))?;
+        Ok(DropLink { qmp })
+    }
+
+    /// Starts dropping `paths` (files and folders). Errors say why the guest
+    /// cannot take them.
+    pub fn drop_files(&mut self, paths: &[PathBuf]) -> Result<DropStatus> {
+        let args = json!({ "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>() });
+        Ok(DropStatus::parse(&self.qmp.execute("vc-drop-files", Some(args))?))
+    }
+
+    pub fn status(&mut self) -> Result<DropStatus> {
+        Ok(DropStatus::parse(&self.qmp.execute("vc-drop-status", None)?))
+    }
+}
+
 /// Polls the picture with `screendump`.
 struct QmpDisplay {
     qmp: Qmp,

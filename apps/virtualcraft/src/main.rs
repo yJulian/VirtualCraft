@@ -9,6 +9,7 @@ mod clone_dialog;
 mod console;
 mod create;
 mod display;
+mod filedrop;
 #[cfg(windows)]
 mod gpu_view;
 #[cfg(not(windows))]
@@ -385,6 +386,13 @@ impl App {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        // Files dropped on the display of a running VM go into the guest.
+        if !dropped.is_empty() {
+            if let Some(d) = self.display.as_mut().filter(|d| d.takes_drop(ctx)) {
+                d.drop_files(ctx, dropped);
+                return;
+            }
+        }
         for p in dropped {
             if self.create.as_mut().is_some_and(|d| d.drop_file(&p)) {
                 continue;
@@ -1370,6 +1378,10 @@ impl App {
                         }
                     }
                     ui.separator();
+                }
+                if let Some(text) = self.display.as_ref().and_then(|d| d.drop_progress()) {
+                    ui.spinner();
+                    ui.label(text);
                 }
             });
         });
