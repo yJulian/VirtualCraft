@@ -1,8 +1,9 @@
-//! Intel High Definition Audio controller (ICH6, 8086:2668) with a simple
-//! output codec modelled on QEMU's `hda-output`: Audio Function Group, one
-//! stereo DAC (44.1/48 kHz, 16-bit) and a line-out pin complex with
-//! presence detect and a mute/volume amplifier. Linux `snd_hda_intel`
-//! (generic parser) and the Windows inbox HD Audio driver bind to it.
+//! Intel High Definition Audio controller (ICH6, 8086:2668) with a duplex
+//! codec modelled on QEMU's `hda-duplex`: Audio Function Group, one stereo
+//! DAC (44.1/48 kHz, 16-bit) behind a line-out pin complex, and one stereo
+//! ADC fed by a microphone pin complex, each with presence detect and a
+//! mute/volume amplifier. Linux `snd_hda_intel` (generic parser) and the
+//! Windows inbox HD Audio driver bind to it.
 //!
 //! Implemented from the Intel HDA specification 1.0a: global registers,
 //! CORB/RIRB DMA rings (and the immediate command interface), stream
@@ -12,9 +13,11 @@
 //! Playback is guest-driven: a host timer advances every running output
 //! stream by the elapsed real time, reads that many bytes through the BDL
 //! and hands PCM to a [`PcmSink`] (WASAPI, see `audio_out.rs`). Input
-//! streams exist for driver compatibility but never receive data (the
-//! codec has no input converter). Live snapshots store the registers; the
-//! host stream simply restarts.
+//! streams run the same way in the other direction: the ADC's stream tag
+//! selects the stream that receives frames from a [`PcmSource`] (WASAPI
+//! capture, see `audio_in.rs`; silence without one), written through the BDL
+//! into guest memory. Live snapshots store the registers; the host streams
+//! simply restart.
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -95,6 +98,13 @@ pub trait PcmSink: Send {
     fn play(&mut self, frames: &[i16], rate: u32);
 }
 
+/// Provides the guest's PCM input (microphone).
+pub trait PcmSource: Send {
+    /// Fills `out` with interleaved 16-bit stereo frames at `rate` Hz;
+    /// whatever the host cannot deliver in time stays silence.
+    fn capture(&mut self, out: &mut [i16], rate: u32);
+}
+
 // ---------------------------------------------------------------------
 // Codec
 // ---------------------------------------------------------------------
@@ -103,14 +113,19 @@ const NID_ROOT: u8 = 0;
 const NID_AFG: u8 = 1;
 const NID_DAC: u8 = 2;
 const NID_PIN: u8 = 3;
+const NID_ADC: u8 = 4;
+const NID_MIC: u8 = 5;
 
-/// Output amplifier capabilities: mute capable, 0 dB at step 0x4A, 0x4A steps.
+/// Amplifier capabilities: mute capable, 0 dB at step 0x4A, 0x4A steps.
 const AMP_CAPS: u32 = 0x8000_4A4A;
 const AMP_ZERO_DB: u8 = 0x4A;
 /// Line out, rear jack, 1/8" green, association 1.
 const PIN_CONFIG_DEFAULT: u32 = 0x0101_4010;
+/// Mic in, rear jack, 1/8" pink, association 2.
+const MIC_CONFIG_DEFAULT: u32 = 0x01A1_9020;
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct Codec {
     /// DAC stream (bits 7:4) and channel (3:0).
     stream: u8,
@@ -122,6 +137,16 @@ struct Codec {
     power: [u8; 3],
     config: u32,
     subsystem: u32,
+    // Input side (absent in snapshots from before audio input).
+    /// ADC stream (bits 7:4) and channel (3:0).
+    adc_stream: u8,
+    adc_format: u16,
+    /// Left and right input amp of the ADC.
+    adc_amp: [u8; 2],
+    mic_ctl: u8,
+    mic_config: u32,
+    /// Power states of the ADC and the mic pin.
+    power_in: [u8; 2],
 }
 
 impl Default for Codec {
@@ -135,7 +160,23 @@ impl Default for Codec {
             power: [0; 3],
             config: PIN_CONFIG_DEFAULT,
             subsystem: 0x1AF4_1100,
+            adc_stream: 0,
+            adc_format: 0x0011,
+            adc_amp: [AMP_ZERO_DB; 2],
+            mic_ctl: 0,
+            mic_config: MIC_CONFIG_DEFAULT,
+            power_in: [0; 2],
         }
+    }
+}
+
+/// Linear gain of an amplifier register byte (bit 7 mute, 6:0 step of 0.25 dB).
+fn amp_gain(a: u8) -> f32 {
+    if a & 0x80 != 0 {
+        0.0
+    } else {
+        let db = (a & 0x7F) as f32 - AMP_ZERO_DB as f32;
+        10f32.powf(db * 0.25 / 20.0)
     }
 }
 
@@ -145,18 +186,24 @@ impl Codec {
             (_, 0x00) => CODEC_VENDOR,
             (_, 0x02) => 0x0010_0100,
             (NID_ROOT, 0x04) => 0x0001_0001, // one function group at node 1
-            (NID_AFG, 0x04) => 0x0002_0002,  // widgets 2 and 3
+            (NID_AFG, 0x04) => 0x0002_0004,  // widgets 2 to 5
             (NID_AFG, 0x05) => 0x01,         // audio function group
             (NID_AFG, 0x08) => 0,
-            (NID_AFG | NID_DAC, 0x0A) => 0x0002_0060, // 16 bit; 44.1 and 48 kHz
-            (NID_AFG | NID_DAC, 0x0B) => 0x1,         // PCM
+            (NID_AFG | NID_DAC | NID_ADC, 0x0A) => 0x0002_0060, // 16 bit; 44.1 and 48 kHz
+            (NID_AFG | NID_DAC | NID_ADC, 0x0B) => 0x1,         // PCM
             // audio output: stereo, out amp, amp override, format override
             (NID_DAC, 0x09) => 0x0000_001D,
+            // audio input: stereo, in amp, amp override, format override, connection list
+            (NID_ADC, 0x09) => 0x0010_011B,
             // pin complex: stereo, connection list
             (NID_PIN, 0x09) => 0x0040_0101,
+            // mic pin complex: stereo
+            (NID_MIC, 0x09) => 0x0040_0001,
             (NID_PIN, 0x0C) => 0x14, // presence detect, output capable
+            (NID_MIC, 0x0C) => 0x24, // presence detect, input capable
             (NID_AFG | NID_DAC, 0x12) => AMP_CAPS,
-            (NID_PIN, 0x0E) => 1,
+            (NID_AFG | NID_ADC, 0x0D) => AMP_CAPS,
+            (NID_PIN | NID_ADC, 0x0E) => 1,
             (NID_AFG, 0x0F) => 0x0F,
             _ => 0,
         }
@@ -172,7 +219,7 @@ impl Codec {
             return 0; // no such codec
         }
         let nid = ((cmd >> 20) & 0xFF) as u8;
-        if nid > NID_PIN {
+        if nid > NID_MIC {
             return 0;
         }
         let id4 = ((cmd >> 16) & 0xF) as u8;
@@ -180,32 +227,47 @@ impl Codec {
         match id4 {
             0x2 => {
                 // set converter format
-                if nid == NID_DAC {
-                    self.format = payload16;
+                match nid {
+                    NID_DAC => self.format = payload16,
+                    NID_ADC => self.adc_format = payload16,
+                    _ => {}
                 }
                 return 0;
             }
-            0xA => return if nid == NID_DAC { self.format as u32 } else { 0 },
+            0xA => {
+                return match nid {
+                    NID_DAC => self.format as u32,
+                    NID_ADC => self.adc_format as u32,
+                    _ => 0,
+                }
+            }
             0x3 => {
-                if nid == NID_DAC {
-                    let gain = (payload16 & 0xFF) as u8;
-                    if payload16 & 0x8000 != 0 {
-                        if payload16 & 0x2000 != 0 {
-                            self.amp[0] = gain;
-                        }
-                        if payload16 & 0x1000 != 0 {
-                            self.amp[1] = gain;
-                        }
+                // set amp gain/mute: bit 15 output amp, bit 14 input amp,
+                // bits 13/12 left/right
+                let gain = (payload16 & 0xFF) as u8;
+                let (amp, flag) = match nid {
+                    NID_DAC => (&mut self.amp, 0x8000),
+                    NID_ADC => (&mut self.adc_amp, 0x4000),
+                    _ => return 0,
+                };
+                if payload16 & flag != 0 {
+                    if payload16 & 0x2000 != 0 {
+                        amp[0] = gain;
+                    }
+                    if payload16 & 0x1000 != 0 {
+                        amp[1] = gain;
                     }
                 }
                 return 0;
             }
             0xB => {
-                if nid == NID_DAC && payload16 & 0x8000 != 0 {
-                    let side = if payload16 & 0x2000 != 0 { 0 } else { 1 };
-                    return self.amp[side] as u32;
-                }
-                return 0;
+                // get amp gain/mute: bit 15 output (else input), bit 13 left
+                let side = if payload16 & 0x2000 != 0 { 0 } else { 1 };
+                return match nid {
+                    NID_DAC if payload16 & 0x8000 != 0 => self.amp[side] as u32,
+                    NID_ADC if payload16 & 0x8000 == 0 => self.adc_amp[side] as u32,
+                    _ => 0,
+                };
             }
             _ => {}
         }
@@ -214,26 +276,48 @@ impl Codec {
         match verb {
             0xF00 => Self::parameter(nid, p),
             0xF01 => 0, // connection select (single input)
-            0xF02 => (nid == NID_PIN && p == 0) as u32 * NID_DAC as u32,
+            0xF02 => match (nid, p) {
+                (NID_PIN, 0) => NID_DAC as u32,
+                (NID_ADC, 0) => NID_MIC as u32,
+                _ => 0,
+            },
             0xF05 => {
-                let s = self.power[Self::power_index(nid)] as u32;
+                let s = match nid {
+                    NID_ADC | NID_MIC => self.power_in[nid as usize - 4],
+                    _ => self.power[Self::power_index(nid)],
+                } as u32;
                 s | s << 4
             }
             0x705 => {
-                self.power[Self::power_index(nid)] = p & 3;
-                0
-            }
-            0xF06 => (nid == NID_DAC) as u32 * self.stream as u32,
-            0x706 => {
-                if nid == NID_DAC {
-                    self.stream = p;
+                match nid {
+                    NID_ADC | NID_MIC => self.power_in[nid as usize - 4] = p & 3,
+                    _ => self.power[Self::power_index(nid)] = p & 3,
                 }
                 0
             }
-            0xF07 => (nid == NID_PIN) as u32 * self.pin_ctl as u32,
+            0xF06 => match nid {
+                NID_DAC => self.stream as u32,
+                NID_ADC => self.adc_stream as u32,
+                _ => 0,
+            },
+            0x706 => {
+                match nid {
+                    NID_DAC => self.stream = p,
+                    NID_ADC => self.adc_stream = p,
+                    _ => {}
+                }
+                0
+            }
+            0xF07 => match nid {
+                NID_PIN => self.pin_ctl as u32,
+                NID_MIC => self.mic_ctl as u32,
+                _ => 0,
+            },
             0x707 => {
-                if nid == NID_PIN {
-                    self.pin_ctl = p;
+                match nid {
+                    NID_PIN => self.pin_ctl = p,
+                    NID_MIC => self.mic_ctl = p,
+                    _ => {}
                 }
                 0
             }
@@ -246,17 +330,23 @@ impl Codec {
             }
             0xF09 => {
                 // pin sense: something is plugged in
-                if nid == NID_PIN {
+                if nid == NID_PIN || nid == NID_MIC {
                     0x8000_0000
                 } else {
                     0
                 }
             }
-            0xF1C => (nid == NID_PIN) as u32 * self.config,
+            0xF1C => match nid {
+                NID_PIN => self.config,
+                NID_MIC => self.mic_config,
+                _ => 0,
+            },
             0x71C..=0x71F => {
-                if nid == NID_PIN {
-                    let shift = (verb - 0x71C) * 8;
-                    self.config = self.config & !(0xFF << shift) | (p as u32) << shift;
+                let shift = (verb - 0x71C) * 8;
+                match nid {
+                    NID_PIN => self.config = self.config & !(0xFF << shift) | (p as u32) << shift,
+                    NID_MIC => self.mic_config = self.mic_config & !(0xFF << shift) | (p as u32) << shift,
+                    _ => {}
                 }
                 0
             }
@@ -277,15 +367,12 @@ impl Codec {
 
     /// Linear gain of the DAC amplifier for left and right.
     fn gains(&self) -> [f32; 2] {
-        let g = |a: u8| {
-            if a & 0x80 != 0 {
-                0.0
-            } else {
-                let db = (a & 0x7F) as f32 - AMP_ZERO_DB as f32;
-                10f32.powf(db * 0.25 / 20.0)
-            }
-        };
-        [g(self.amp[0]), g(self.amp[1])]
+        [amp_gain(self.amp[0]), amp_gain(self.amp[1])]
+    }
+
+    /// Linear gain of the ADC input amplifier for left and right.
+    fn input_gains(&self) -> [f32; 2] {
+        [amp_gain(self.adc_amp[0]), amp_gain(self.adc_amp[1])]
     }
 }
 
@@ -367,6 +454,26 @@ fn convert_pcm(data: &[u8], fmt: u16, gains: [f32; 2]) -> Vec<i16> {
     out
 }
 
+/// Converts interleaved 16-bit stereo capture frames to the guest's stream
+/// format (first channel gets left, second right, further channels silent;
+/// 8-bit unsigned, 16-bit, or 32-bit containers with the sample left-aligned)
+/// and applies the input amplifier gains.
+fn encode_capture(stereo: &[i16], fmt: u16, gains: [f32; 2]) -> Vec<u8> {
+    let (channels, bytes) = format_layout(fmt);
+    let mut out = Vec::with_capacity(stereo.len() / 2 * channels * bytes);
+    for f in stereo.chunks_exact(2) {
+        for c in 0..channels {
+            let v = if c < 2 { (f[c] as f32 * gains[c]).round().clamp(-32768.0, 32767.0) as i16 } else { 0 };
+            match bytes {
+                1 => out.push(((v >> 8) as i8 as u8) ^ 0x80),
+                2 => out.extend_from_slice(&v.to_le_bytes()),
+                _ => out.extend_from_slice(&((v as i32) << 16).to_le_bytes()),
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------
 // Controller
 // ---------------------------------------------------------------------
@@ -376,6 +483,7 @@ pub struct Hda {
     mem: Arc<GuestMemory>,
     irq: Box<dyn Fn(bool) + Send>,
     sink: Option<Box<dyn PcmSink>>,
+    source: Option<Box<dyn PcmSource>>,
     regs: Vec<u8>,
     codec: Codec,
     run: Vec<StreamRun>,
@@ -390,8 +498,13 @@ fn sd(i: usize, reg: usize) -> usize {
 }
 
 impl Hda {
-    pub fn new(mem: Arc<GuestMemory>, irq: Box<dyn Fn(bool) + Send>, sink: Option<Box<dyn PcmSink>>) -> Arc<Mutex<Hda>> {
-        let hda = Arc::new(Mutex::new(Hda::new_unarmed(mem, irq, sink)));
+    pub fn new(
+        mem: Arc<GuestMemory>,
+        irq: Box<dyn Fn(bool) + Send>,
+        sink: Option<Box<dyn PcmSink>>,
+        source: Option<Box<dyn PcmSource>>,
+    ) -> Arc<Mutex<Hda>> {
+        let hda = Arc::new(Mutex::new(Hda::new_unarmed(mem, irq, sink, source)));
         let weak: Weak<Mutex<Hda>> = Arc::downgrade(&hda);
         let timer = Timer::new("hda-streams", move || {
             if let Some(h) = weak.upgrade() {
@@ -402,7 +515,12 @@ impl Hda {
         hda
     }
 
-    fn new_unarmed(mem: Arc<GuestMemory>, irq: Box<dyn Fn(bool) + Send>, sink: Option<Box<dyn PcmSink>>) -> Hda {
+    fn new_unarmed(
+        mem: Arc<GuestMemory>,
+        irq: Box<dyn Fn(bool) + Send>,
+        sink: Option<Box<dyn PcmSink>>,
+        source: Option<Box<dyn PcmSource>>,
+    ) -> Hda {
         let mut cfg = PciConfig::new(0x8086, 0x2668, 0x04_03_00, 0x01);
         cfg.set_subsystem(0x1AF4, 0x1100);
         cfg.set_interrupt_pin(1);
@@ -413,6 +531,7 @@ impl Hda {
             mem,
             irq,
             sink,
+            source,
             regs: vec![0; REG_SIZE],
             codec: Codec::default(),
             run: (0..STREAMS).map(|_| StreamRun::default()).collect(),
@@ -751,7 +870,21 @@ impl Hda {
         self.update_irq();
     }
 
-    /// Consumes `dt` worth of audio from stream `i` through its BDL.
+    /// `frames` frames of microphone audio in the format of input stream `i`;
+    /// silence unless the ADC listens to the stream.
+    fn capture_bytes(&mut self, i: usize, fmt: u16, frames: usize) -> Vec<u8> {
+        let mut stereo = vec![0i16; frames * 2];
+        let tag = self.regs[sd(i, SD_CTL) + 2] >> 4;
+        if tag != 0 && tag == self.codec.adc_stream >> 4 {
+            if let Some(source) = &mut self.source {
+                source.capture(&mut stereo, format_rate(fmt));
+            }
+        }
+        encode_capture(&stereo, fmt, self.codec.input_gains())
+    }
+
+    /// Moves `dt` worth of audio through the BDL of stream `i`: output
+    /// streams are read and played, input streams are filled.
     fn advance_stream(&mut self, i: usize, dt: Duration) {
         let fmt = self.reg16(sd(i, SD_FMT));
         let rate = format_rate(fmt);
@@ -766,6 +899,10 @@ impl Hda {
         let cbl = self.reg32(sd(i, SD_CBL));
         let mut lpib = self.reg32(sd(i, SD_LPIB));
         let mut pcm: Vec<u8> = std::mem::take(&mut self.run[i].carry);
+        // Input streams: the bytes the guest receives, written through the BDL.
+        let input = i < IN_STREAMS;
+        let capture = if input { self.capture_bytes(i, fmt, todo / frame) } else { Vec::new() };
+        let mut done = 0;
 
         while todo > 0 {
             let Some(e) = read_bdl(&self.mem, bdl & !0x7F, self.run[i].bdl_idx).filter(|e| e.len > 0) else {
@@ -775,10 +912,16 @@ impl Hda {
             };
             let off = self.run[i].off;
             let n = ((e.len - off) as usize).min(todo);
-            let start = pcm.len();
-            pcm.resize(start + n, 0);
-            if self.mem.read(e.addr + off as u64, &mut pcm[start..]).is_err() {
-                pcm[start..].fill(0);
+            if input {
+                // a failed write (bad guest address) is dropped like on real DMA
+                let _ = self.mem.write(e.addr + off as u64, &capture[done..done + n]);
+                done += n;
+            } else {
+                let start = pcm.len();
+                pcm.resize(start + n, 0);
+                if self.mem.read(e.addr + off as u64, &mut pcm[start..]).is_err() {
+                    pcm[start..].fill(0);
+                }
             }
             todo -= n;
             lpib = lpib.wrapping_add(n as u32);
@@ -882,6 +1025,19 @@ mod tests {
         }
     }
 
+    /// Microphone that delivers a rising counter on both channels.
+    struct Ramp(i16);
+
+    impl PcmSource for Ramp {
+        fn capture(&mut self, out: &mut [i16], _rate: u32) {
+            for f in out.chunks_exact_mut(2) {
+                f[0] = self.0;
+                f[1] = -self.0;
+                self.0 += 1;
+            }
+        }
+    }
+
     const RAM: u64 = 0x10_0000;
 
     fn setup() -> (Hda, Arc<GuestMemory>, Capture, Arc<AtomicBool>) {
@@ -889,7 +1045,12 @@ mod tests {
         let cap = Capture::default();
         let line = Arc::new(AtomicBool::new(false));
         let l = line.clone();
-        let hda = Hda::new_unarmed(mem.clone(), Box::new(move |v| l.store(v, Ordering::SeqCst)), Some(Box::new(cap.clone())));
+        let hda = Hda::new_unarmed(
+            mem.clone(),
+            Box::new(move |v| l.store(v, Ordering::SeqCst)),
+            Some(Box::new(cap.clone())),
+            Some(Box::new(Ramp(100))),
+        );
         (hda, mem, cap, line)
     }
 
@@ -935,7 +1096,7 @@ mod tests {
         let mut c = Codec::default();
         assert_eq!(c.verb(verb(0, 0xF00, 0)), CODEC_VENDOR);
         assert_eq!(c.verb(verb(0, 0xF00, 4)), 0x0001_0001);
-        assert_eq!(c.verb(verb(1, 0xF00, 4)), 0x0002_0002);
+        assert_eq!(c.verb(verb(1, 0xF00, 4)), 0x0002_0004);
         assert_eq!(c.verb(verb(1, 0xF00, 5)), 1);
         assert_eq!(c.verb(verb(2, 0xF00, 9)) >> 20, 0); // audio output
         assert_eq!(c.verb(verb(3, 0xF00, 9)) >> 20, 4); // pin complex
@@ -989,7 +1150,7 @@ mod tests {
         assert_eq!(h.reg16(CORBRP), 2);
         assert_eq!(h.reg16(RIRBWP), 2);
         assert_eq!(mem.read_u64(rirb + 8).unwrap() as u32, CODEC_VENDOR);
-        assert_eq!(mem.read_u64(rirb + 16).unwrap() as u32, 0x0002_0002);
+        assert_eq!(mem.read_u64(rirb + 16).unwrap() as u32, 0x0002_0004);
         assert_eq!(h.regs[RIRBSTS] & 1, 1);
         assert!(line.load(Ordering::SeqCst));
         assert_eq!(r32(&mut h, INTSTS) >> 30, 3);
@@ -1060,6 +1221,146 @@ mod tests {
         assert_eq!(g.0.len(), 22 * 48 * 2);
         assert_eq!(&g.0[..2], &[1000, -1000]);
         assert_eq!(&g.0[480 * 2..480 * 2 + 2], &[1001, -1000]);
+    }
+
+    #[test]
+    fn duplex_widget_tree() {
+        let mut c = Codec::default();
+        assert_eq!(c.verb(verb(2, 0xF00, 9)) >> 20, 0); // DAC
+        assert_eq!(c.verb(verb(4, 0xF00, 9)) >> 20, 1); // ADC: audio input
+        assert_eq!(c.verb(verb(5, 0xF00, 9)) >> 20, 4); // mic pin complex
+        assert_eq!(c.verb(verb(4, 0xF00, 0x0E)), 1); // one connection
+        assert_eq!(c.verb(verb(4, 0xF02, 0)), 5); // ADC <- mic pin
+        assert_eq!(c.verb(verb(5, 0xF00, 0x0C)) & 0x24, 0x24); // input capable, presence detect
+        assert_eq!(c.verb(verb(5, 0xF09, 0)) >> 31, 1);
+        // config default: jack, device class "mic in" (0xA)
+        let cfg = c.verb(verb(5, 0xF1C, 0));
+        assert_eq!(cfg, MIC_CONFIG_DEFAULT);
+        assert_eq!((cfg >> 20) & 0xF, 0xA);
+        assert_eq!(cfg >> 30, 0);
+        assert_eq!(c.verb(verb(6, 0xF00, 0)), 0); // no such node
+        // pin control (input enable), stream tag, format, power
+        c.verb(verb(5, 0x707, 0x24));
+        assert_eq!(c.verb(verb(5, 0xF07, 0)), 0x24);
+        c.verb(verb(4, 0x706, 0x20));
+        assert_eq!(c.verb(verb(4, 0xF06, 0)), 0x20);
+        assert_eq!(c.verb(verb(2, 0xF06, 0)), 0); // DAC untouched
+        c.verb(4 << 20 | 0x2 << 16 | 0x4011);
+        assert_eq!(c.verb(4 << 20 | 0xA << 16), 0x4011);
+        c.verb(verb(4, 0x705, 2));
+        assert_eq!(c.verb(verb(4, 0xF05, 0)), 0x22);
+        assert_eq!(c.verb(verb(1, 0xF05, 0)), 0);
+        // input amp: left muted, right at step 0x20
+        c.verb(4 << 20 | 0x3 << 16 | 0x6000 | 0x80);
+        c.verb(4 << 20 | 0x3 << 16 | 0x5000 | 0x20);
+        assert_eq!(c.verb(4 << 20 | 0xB << 16 | 0x2000), 0x80);
+        assert_eq!(c.verb(4 << 20 | 0xB << 16), 0x20);
+        assert_eq!(c.input_gains()[0], 0.0);
+        assert!(c.input_gains()[1] < 0.5);
+        // the output amp is separate
+        assert_eq!(c.gains(), [1.0, 1.0]);
+        // function reset restores the defaults
+        c.verb(verb(1, 0x7FF, 0));
+        assert_eq!(c.verb(verb(4, 0xF06, 0)), 0);
+    }
+
+    #[test]
+    fn old_codec_state_loads() {
+        // snapshot written before audio input: no input fields
+        let old = serde_json::json!({
+            "stream": 16, "format": 17, "amp": [74, 74], "pin_ctl": 0x40, "eapd": 2,
+            "power": [0, 0, 0], "config": PIN_CONFIG_DEFAULT, "subsystem": 0,
+        });
+        let c: Codec = serde_json::from_value(old).unwrap();
+        assert_eq!(c.stream, 16);
+        assert_eq!(c.mic_config, MIC_CONFIG_DEFAULT);
+        assert_eq!(c.adc_amp, [AMP_ZERO_DB; 2]);
+    }
+
+    #[test]
+    fn capture_encoding() {
+        let s = [16384i16, -16384, 100, 200];
+        assert_eq!(encode_capture(&s, 0x0011, [1.0, 1.0]), [0, 0x40, 0, 0xC0, 100, 0, 200, 0]);
+        // mono takes the left channel; the gain applies
+        assert_eq!(encode_capture(&s, 0x0010, [0.5, 1.0]), [0, 0x20, 50, 0]);
+        // 8-bit unsigned
+        assert_eq!(encode_capture(&[0, 0], 0x0000, [1.0; 2]), [0x80]);
+        // 32-bit container, left-aligned
+        assert_eq!(encode_capture(&[1, 2], 0x0031, [1.0; 2]), [0, 0, 1, 0, 0, 0, 2, 0]);
+    }
+
+    fn setup_input(h: &mut Hda, mem: &GuestMemory, fmt: u16) -> usize {
+        // ADC listens to stream tag 2
+        h.codec.verb(verb(4, 0x706, 0x20));
+        let (bdl, buf0, buf1) = (0x3000u64, 0x4000u64, 0x5000u64);
+        for (n, buf) in [buf0, buf1].into_iter().enumerate() {
+            let e = bdl + n as u64 * 16;
+            mem.write_u64(e, buf).unwrap();
+            mem.write_u32(e + 8, 1920).unwrap();
+            mem.write_u32(e + 12, if n == 1 { 1 } else { 0 }).unwrap();
+        }
+        let s = 0; // first input stream
+        w32(h, DPLBASE, 0x6000 | 1);
+        w32(h, sd(s, SD_BDPL), bdl as u32);
+        w32(h, sd(s, SD_CBL), 3840);
+        h.mmio_write(sd(s, SD_LVI) as u64, &[1]);
+        h.mmio_write(sd(s, SD_FMT) as u64, &fmt.to_le_bytes());
+        h.mmio_write(sd(s, SD_CTL) as u64, &[CTL_RUN | CTL_IOCE, 0, 0x20]);
+        w32(h, INTCTL, 0x8000_0000 | 1 << s);
+        s
+    }
+
+    #[test]
+    fn input_dma_fills_the_bdl() {
+        let (mut h, mem, _, line) = setup();
+        leave_reset(&mut h);
+        let s = setup_input(&mut h, &mem, 0x0011);
+        assert!(h.run[s].running);
+        let t0 = h.run[s].last.unwrap();
+        // 5 ms = 240 frames: half of buffer 0, counter 100.. in left, negated in right
+        h.advance(t0 + Duration::from_millis(5));
+        assert_eq!(h.reg32(sd(s, SD_LPIB)), 960);
+        assert_eq!(h.mem.read_u32(0x6000 + s as u64 * 8).unwrap(), 960);
+        assert_eq!(mem.read_u32(0x4000).unwrap(), (100u16 as u32) | ((-100i16 as u16 as u32) << 16));
+        assert_eq!(mem.read_u32(0x4000 + 239 * 4).unwrap() & 0xFFFF, 339);
+        assert!(!line.load(Ordering::SeqCst));
+        // 10 more ms cross into buffer 1, whose end raises IOC only after 20 ms total
+        h.advance(t0 + Duration::from_millis(15));
+        assert_eq!(h.reg32(sd(s, SD_LPIB)), 2880);
+        assert_eq!(mem.read_u32(0x5000).unwrap() & 0xFFFF, 100 + 480);
+        assert!(!line.load(Ordering::SeqCst));
+        h.advance(t0 + Duration::from_millis(22));
+        assert!(line.load(Ordering::SeqCst));
+        assert_eq!(h.regs[sd(s, SD_STS)] & STS_BCIS, STS_BCIS);
+        assert_eq!(r32(&mut h, INTSTS) & (1 << s), 1 << s);
+        assert_eq!(h.run[s].bdl_idx, 0); // wrapped
+        assert_eq!(h.reg32(sd(s, SD_LPIB)), 3840 + 384 - 3840);
+        h.mmio_write(sd(s, SD_STS) as u64, &[STS_BCIS]);
+        assert!(!line.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn input_stream_without_adc_binding_records_silence() {
+        let (mut h, mem, ..) = setup();
+        leave_reset(&mut h);
+        let s = setup_input(&mut h, &mem, 0x0011);
+        h.codec.verb(verb(4, 0x706, 0x30)); // ADC moved to another tag
+        mem.write_u32(0x4000, 0xDEAD_BEEF).unwrap();
+        let t0 = h.run[s].last.unwrap();
+        h.advance(t0 + Duration::from_millis(5));
+        assert_eq!(h.reg32(sd(s, SD_LPIB)), 960); // position still advances
+        assert_eq!(mem.read_u32(0x4000).unwrap(), 0);
+    }
+
+    #[test]
+    fn input_mono_16bit_44k1() {
+        let (mut h, mem, ..) = setup();
+        leave_reset(&mut h);
+        let s = setup_input(&mut h, &mem, 0x4010);
+        let t0 = h.run[s].last.unwrap();
+        h.advance(t0 + Duration::from_millis(10)); // 441 frames of 2 bytes
+        assert_eq!(h.reg32(sd(s, SD_LPIB)), 882);
+        assert_eq!(mem.read_u32(0x4000).unwrap(), 100 | 101 << 16);
     }
 
     #[test]

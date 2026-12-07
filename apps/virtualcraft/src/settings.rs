@@ -186,6 +186,12 @@ impl SettingsEditor {
                     ui.label("Sound");
                     ui.checkbox(&mut c.hardware.audio, "Intel HD Audio, output (native backend)");
                     ui.end_row();
+                    ui.label("Microphone");
+                    ui.add_enabled(
+                        c.hardware.audio,
+                        egui::Checkbox::new(&mut c.hardware.audio_input, "Pass the host microphone to the guest (off by default for privacy)"),
+                    );
+                    ui.end_row();
                     ui.label("Display");
                     combo!(ui, "set-display", c.display.mode, DisplayMode);
                     ui.end_row();

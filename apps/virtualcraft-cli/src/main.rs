@@ -270,6 +270,9 @@ struct SetArgs {
     /// TPM 2.0 on or off
     #[arg(long)]
     tpm: Option<bool>,
+    /// Pass the host microphone to the guest (needs the HD Audio device): on or off
+    #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
+    audio_input: Option<bool>,
     #[arg(long)]
     headless: bool,
     #[arg(long)]
@@ -652,6 +655,9 @@ fn run(cli: Cli) -> Result<()> {
                 println!("GPU:         {}", c.hardware.gpu.label());
             }
             println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
+            if c.hardware.audio {
+                println!("Sound:       HD Audio{}", if c.hardware.audio_input { " (microphone on)" } else { "" });
+            }
             if let Some(k) = &c.boot.kernel {
                 println!("Kernel:      {}", k.display());
             }
@@ -726,6 +732,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(t) = a.tpm {
                 c.hardware.tpm = t;
+            }
+            if let Some(on) = a.audio_input {
+                c.hardware.audio_input = on;
             }
             if a.headless {
                 c.display.mode = DisplayMode::Headless;

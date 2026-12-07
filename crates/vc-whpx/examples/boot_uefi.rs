@@ -206,6 +206,7 @@ fn main() -> anyhow::Result<()> {
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
             audio: env("VC_AUDIO").is_some(),
+            audio_input: env("VC_AUDIO_INPUT").is_some(),
             usb_xhci: false,
             windows_guest: false,
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file

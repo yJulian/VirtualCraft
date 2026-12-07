@@ -135,6 +135,8 @@ pub struct VmSpec {
     pub usb_tablet: bool,
     /// Intel HD Audio with host output through WASAPI.
     pub audio: bool,
+    /// Host microphone as the HDA codec's input (needs `audio`).
+    pub audio_input: bool,
     /// xHCI controller for USB passthrough devices.
     pub usb_xhci: bool,
     /// The guest is Windows (resolution requests need no Linux desktop workarounds).
@@ -436,7 +438,8 @@ impl Vm {
         if spec.audio {
             let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_AUDIO, 0));
             let sink = Box::new(crate::audio_out::AudioOut::new());
-            let hda = Hda::new(mem.clone(), Box::new(move |level| irq.set_level(level)), Some(sink));
+            let source = spec.audio_input.then(|| Box::new(crate::audio_in::AudioIn::new()) as Box<dyn crate::hda::PcmSource>);
+            let hda = Hda::new(mem.clone(), Box::new(move |level| irq.set_level(level)), Some(sink), source);
             slots.push(PciSlot { devfn: SLOT_AUDIO << 3, dev: hda });
         }
         let xhci = spec.usb_xhci.then(|| {

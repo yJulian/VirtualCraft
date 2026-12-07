@@ -238,6 +238,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         shutdown_ctrl_alt_del: cfg.os != OsType::Windows,
         usb_tablet: cfg.display.mode == DisplayMode::Graphical,
         audio: cfg.hardware.audio,
+        audio_input: cfg.hardware.audio_input,
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         windows_guest: cfg.os == OsType::Windows,
         uuid: *cfg.id.as_bytes(),

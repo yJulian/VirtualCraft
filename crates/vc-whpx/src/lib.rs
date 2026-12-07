@@ -37,6 +37,8 @@ mod aml;
 #[cfg(windows)]
 mod ata;
 #[cfg(windows)]
+mod audio_in;
+#[cfg(windows)]
 mod audio_out;
 #[cfg(windows)]
 mod e1000;

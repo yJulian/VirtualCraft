@@ -358,6 +358,10 @@ pub struct Hardware {
     /// Intel HD Audio with a line-out codec (native VMM; output only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio: bool,
+    /// Pass the host's default microphone to the guest (needs `audio`; off by
+    /// default for privacy).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_input: bool,
     /// xHCI (USB 3) controller for passthrough devices; implied by [[usb]].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usb_xhci: bool,
@@ -382,6 +386,7 @@ impl Default for Hardware {
             gpu: GpuMode::None,
             tpm: false,
             audio: false,
+            audio_input: false,
             usb_xhci: false,
         }
     }
