@@ -512,6 +512,18 @@ pub(crate) fn live_snapshot(vm: &Vm, bundle: &Path, name: &str, auto: bool) -> R
     Ok(json!({ "id": snapshot.id.to_string() }))
 }
 
+/// `vc-drop-files` / `vc-drop-status`: how the latest file drop stands.
+fn drop_status_json(s: &crate::guest_rpc::DropStatus) -> Value {
+    use crate::guest_rpc::DropState;
+    let state = match s.state {
+        DropState::Idle => "idle",
+        DropState::Running => "running",
+        DropState::Done => "done",
+        DropState::Failed => "failed",
+    };
+    json!({ "state": state, "sent": s.sent, "total": s.total, "files": s.files, "message": s.message })
+}
+
 fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Result<Value> {
     let vm = current.lock().unwrap().clone();
     let need_vm = || vm.clone().context("VM is restarting");
@@ -598,6 +610,17 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let text = args.get("text").and_then(Value::as_str).context("text missing")?;
             Ok(json!({ "supported": need_vm()?.clipboard_set(text) }))
         }
+        "vc-drop-files" => {
+            let paths: Vec<PathBuf> = args
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect())
+                .filter(|p: &Vec<PathBuf>| !p.is_empty())
+                .context("paths missing")?;
+            let status = need_vm()?.drop_files(&paths)?;
+            Ok(drop_status_json(&status))
+        }
+        "vc-drop-status" => Ok(drop_status_json(&need_vm()?.drop_status())),
         "input-send-event" => {
             let vm = need_vm()?;
             let events = args.get("events").and_then(Value::as_array).cloned().unwrap_or_default();

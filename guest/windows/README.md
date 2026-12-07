@@ -9,7 +9,9 @@ For Windows 10/11 and Server 2016+ (x64) guests on the native backend with the V
 * `../../apps/vc-agent` – **vc-agent**, a small user-session agent. It speaks the VMware GuestRPC protocol over
   the backdoor port (like open-vm-tools on Linux), so the host needs nothing new: on "DisplayTopology_Set" it
   adds the size as custom mode in vcdisp and switches to it. The display therefore follows the VirtualCraft
-  window ("Resize guest with window").
+  window ("Resize guest with window"). It also shares the text clipboard and takes files that are dropped
+  on the VM window in VirtualCraft: they arrive in the folder "VirtualCraft Drops" on the Desktop and
+  Explorer shows them.
 * `install.cmd` – installs both (run as administrator in the guest, then restart).
 
 ## Building

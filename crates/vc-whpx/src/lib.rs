@@ -100,6 +100,7 @@ pub mod pci;
 pub mod screen;
 #[cfg(windows)]
 mod dndcp;
+mod filedrop;
 mod guest_rpc;
 #[cfg(windows)]
 pub mod svga;
