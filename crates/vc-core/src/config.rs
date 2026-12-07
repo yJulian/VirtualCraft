@@ -422,6 +422,44 @@ impl AutoSnapshot {
     }
 }
 
+fn merge_values(base: &serde_json::Value, edited: &serde_json::Value, current: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    if edited == base {
+        return Some(current.clone());
+    }
+    match (base, edited, current) {
+        (Value::Object(b), Value::Object(e), Value::Object(c)) => {
+            let mut out = c.clone();
+            for key in b.keys().chain(e.keys()) {
+                let null = Value::Null;
+                let merged = match (b.get(key), e.get(key), c.get(key)) {
+                    (b, Some(e), c) => merge_values(b.unwrap_or(&null), e, c.unwrap_or(&null)),
+                    // Reset to its default by the edit (field skipped then).
+                    (Some(_), None, _) => None,
+                    (None, None, c) => c.cloned(),
+                };
+                match merged {
+                    Some(Value::Null) | None => out.remove(key),
+                    Some(v) => out.insert(key.clone(), v),
+                };
+            }
+            Some(Value::Object(out))
+        }
+        _ => Some(edited.clone()),
+    }
+}
+
+/// Applies the changes the user made in an editor (`base` to `edited`) onto
+/// the configuration as it is on disk now (`current`): fields the editor did
+/// not touch keep their current value, so changes made meanwhile elsewhere
+/// (dragging the VM into a group, `virtualcraft-cli set`) are not lost.
+/// Where both changed the same field, the editor wins.
+pub fn merge_edits(base: &VmConfig, edited: &VmConfig, current: &VmConfig) -> anyhow::Result<VmConfig> {
+    let v = |c: &VmConfig| serde_json::to_value(c);
+    let merged = merge_values(&v(base)?, &v(edited)?, &v(current)?).unwrap_or_default();
+    Ok(serde_json::from_value(merged)?)
+}
+
 /// Splits a comma separated tag list: trimmed, empty and duplicate (case
 /// insensitive) entries dropped, order kept.
 pub fn parse_tags(text: &str) -> Vec<String> {
@@ -745,6 +783,39 @@ mod tests {
         cfg.vnc.listen.clear();
         assert_eq!(cfg.vnc.problem(), None, "loopback may go without");
         assert_eq!(Vnc::generate_password().len(), 8);
+    }
+
+    #[test]
+    fn merge_edits_keeps_changes_made_meanwhile() {
+        let base = VmConfig::new("VM", OsType::Linux);
+        // The dialog edits memory and the name ...
+        let mut edited = base.clone();
+        edited.hardware.memory_mib = 6144;
+        edited.name = "Renamed".into();
+        // ... while the VM was dragged into a group and tagged elsewhere.
+        let mut current = base.clone();
+        current.group = Some("Work".into());
+        current.tags = parse_tags("a, b");
+        current.hardware.cpus = 7;
+        let merged = merge_edits(&base, &edited, &current).unwrap();
+        assert_eq!(merged.group.as_deref(), Some("Work"));
+        assert_eq!(merged.tags, ["a", "b"]);
+        assert_eq!(merged.hardware.cpus, 7, "untouched sibling field keeps the current value");
+        assert_eq!(merged.hardware.memory_mib, 6144);
+        assert_eq!(merged.name, "Renamed");
+
+        // An edited field wins over a concurrent change; resetting works.
+        let mut edited = current.clone();
+        edited.group = None;
+        edited.tags = vec!["x".into()];
+        let mut now = current.clone();
+        now.group = Some("Other".into());
+        let merged = merge_edits(&current, &edited, &now).unwrap();
+        assert_eq!(merged.group, None);
+        assert_eq!(merged.tags, ["x"]);
+
+        // Nothing edited: the current config is kept as is.
+        assert_eq!(merge_edits(&base, &base, &current).unwrap(), current);
     }
 
     #[test]
