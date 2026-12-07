@@ -65,6 +65,10 @@ pub struct Snapshot {
     /// frozen layers (see [`crate::clone`]); it cannot be deleted meanwhile.
     #[serde(default, rename = "dependent", skip_serializing_if = "Vec::is_empty")]
     pub dependents: Vec<Dependent>,
+    /// Taken by an automatic policy ([`crate::autosnap`]); only these are
+    /// ever pruned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
 
 /// A linked clone that builds on a snapshot.
@@ -104,6 +108,31 @@ pub fn add_dependent(vm: &VmBundle, id: Uuid, clone: Dependent) -> Result<()> {
     s.dependents.retain(|d| d.vm != clone.vm);
     s.dependents.push(clone);
     save(vm, &tree)
+}
+
+/// Marks a snapshot as automatic (prunable by the retention policy).
+pub fn mark_auto(vm: &VmBundle, id: Uuid) -> Result<()> {
+    let mut tree = load(vm)?;
+    tree.snapshots.iter_mut().find(|s| s.id == id).context("snapshot not found")?.auto = true;
+    save(vm, &tree)
+}
+
+/// Makes the next start resume from the machine state of live snapshot `id`
+/// (like restoring it, but the disks stay as they are: only valid when the
+/// VM was paused for the snapshot and has not run since).
+pub fn set_resume(vm: &VmBundle, id: Uuid) -> Result<()> {
+    let mut tree = load(vm)?;
+    if !tree.get(id).context("snapshot not found")?.is_live() {
+        bail!("snapshot has no machine state");
+    }
+    tree.resume = Some(id);
+    save(vm, &tree)
+}
+
+/// Whether the VM's disks can be snapshotted at all (writable VHDX disks
+/// inside the bundle).
+pub fn supported(vm: &VmBundle) -> bool {
+    snapshot_disks(vm).is_ok()
 }
 
 /// The running VM's side of a live snapshot (implemented by the native VMM;
@@ -365,6 +394,7 @@ fn freeze(
         tpm,
         state: state.map(|p| vm.relativize(p)),
         dependents: Vec::new(),
+        auto: false,
     };
     tree.snapshots.push(snapshot.clone());
     tree.current = Some(id);

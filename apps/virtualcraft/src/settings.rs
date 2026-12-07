@@ -7,7 +7,7 @@ use eframe::egui::{self, RichText};
 use vc_core::disktools::{self, DiskOp};
 use vc_core::{
     Accelerator, BackendKind, BootOrder, ClipboardMode, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
-    NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
+    HostShutdown, NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
 };
 
 pub enum SettingsAction {
@@ -28,6 +28,10 @@ pub struct SettingsEditor {
     blockers_checked: Instant,
     /// Inline resize dialog: disk index, its current size, the wanted size in GiB.
     resize: Option<(usize, u64, u64)>,
+    /// Existing VM groups to pick from (set by the caller).
+    pub groups: Vec<String>,
+    /// The tags field as typed (the list is parsed from it).
+    tags_text: String,
 }
 
 const GIB: u64 = 1 << 30;
@@ -93,6 +97,8 @@ impl SettingsEditor {
             tool_blockers: Vec::new(),
             blockers_checked: Instant::now(),
             resize: None,
+            groups: Vec::new(),
+            tags_text: vc_core::config::join_tags(&vm.config.tags),
         };
         e.check_tools();
         e
@@ -157,6 +163,31 @@ impl SettingsEditor {
                     ui.end_row();
                     ui.label("Backend");
                     combo!(ui, "set-backend", c.backend.kind, BackendKind);
+                    ui.end_row();
+                    ui.label("Group");
+                    ui.horizontal(|ui| {
+                        let mut text = c.group.clone().unwrap_or_default();
+                        let known = &self.groups;
+                        egui::ComboBox::from_id_salt("set-group")
+                            .selected_text(if text.is_empty() { "No group" } else { text.as_str() })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut text, String::new(), "No group");
+                                for g in known {
+                                    ui.selectable_value(&mut text, g.clone(), g);
+                                }
+                            });
+                        ui.add(egui::TextEdit::singleline(&mut text).hint_text("or a new group").desired_width(140.0));
+                        c.group = (!text.trim().is_empty()).then(|| text.trim().to_string());
+                    });
+                    ui.end_row();
+                    ui.label("Tags").on_hover_text("Comma separated; search with tag:name");
+                    // Re-read the field when the config changed elsewhere (discard, reload).
+                    if vc_core::config::parse_tags(&self.tags_text) != c.tags {
+                        self.tags_text = vc_core::config::join_tags(&c.tags);
+                    }
+                    if ui.add(egui::TextEdit::singleline(&mut self.tags_text).hint_text("linux, work").desired_width(320.0)).changed() {
+                        c.tags = vc_core::config::parse_tags(&self.tags_text);
+                    }
                     ui.end_row();
                 });
 
@@ -427,6 +458,55 @@ impl SettingsEditor {
                     }
                 }
                 ui.weak("Linux guest: sudo mount -t virtiofs <tag> /mnt/<tag>. Windows guests need the virtio-win \"viofs\" driver and WinFsp.");
+
+                ui.add_space(8.0);
+                ui.heading("Start and stop");
+                egui::Grid::new("set-startstop").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    let s = &mut c.startup;
+                    ui.label("Windows sign-in");
+                    ui.checkbox(&mut s.autostart, "Start when I sign in to Windows")
+                        .on_hover_text("Runs virtualcraft-cli autostart at sign-in: no window, the VMs start one after the other");
+                    ui.end_row();
+                    if s.autostart {
+                        ui.label("Delay");
+                        ui.add(egui::DragValue::new(&mut s.delay_secs).range(0..=3600).suffix(" s"))
+                            .on_hover_text("Wait this long before this VM is started (after the one before it)");
+                        ui.end_row();
+                        ui.label("Order");
+                        ui.add(egui::DragValue::new(&mut s.order).range(-99..=99))
+                            .on_hover_text("Lower numbers start first, then by name");
+                        ui.end_row();
+                    }
+                    ui.label("When Windows shuts down");
+                    combo!(ui, "set-hostshutdown", s.on_host_shutdown, HostShutdown);
+                    ui.end_row();
+                });
+                if c.startup.on_host_shutdown != HostShutdown::Nothing {
+                    ui.weak("Native backend only. Saving the state keeps the VM's memory; it resumes at its next start. A guest shutdown that takes too long is cut off.");
+                }
+
+                ui.add_space(8.0);
+                ui.heading("Automatic snapshots");
+                egui::Grid::new("set-autosnap").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    let a = &mut c.auto_snapshot;
+                    ui.label("Before start");
+                    ui.checkbox(&mut a.before_start, "Take a snapshot before each start");
+                    ui.end_row();
+                    ui.label("While running");
+                    ui.horizontal(|ui| {
+                        ui.label("every");
+                        ui.add(egui::DragValue::new(&mut a.interval_hours).range(0..=720).custom_formatter(|v, _| if v == 0.0 { "off".into() } else { format!("{v}") }));
+                        ui.label("hours (native backend)");
+                    });
+                    ui.end_row();
+                    ui.label("Keep");
+                    ui.add(egui::DragValue::new(&mut a.keep).range(0..=100).suffix(" automatic snapshots"))
+                        .on_hover_text("Older automatic snapshots are deleted at the next start; your own snapshots and snapshots that linked clones build on are never deleted");
+                    ui.end_row();
+                });
+                if c.auto_snapshot.is_enabled() {
+                    ui.weak("Needs VHDX disks inside the VM bundle. Automatic snapshots are marked \"automatic\" in the Snapshots tab.");
+                }
             });
             ui.add_space(10.0);
         });

@@ -259,6 +259,119 @@ pub struct VmConfig {
     /// USB devices of the host that are passed through (see [UsbFilter]).
     #[serde(default, rename = "usb", skip_serializing_if = "Vec::is_empty")]
     pub usb: Vec<UsbFilter>,
+    /// Group (folder) in the VM list; `None` = ungrouped. Travels with
+    /// `.vcraft` packages, the order of the groups lives in the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Free-form labels for searching and filtering (`tag:linux`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Start with Windows and what to do when Windows shuts down.
+    #[serde(default, skip_serializing_if = "Startup::is_default")]
+    pub startup: Startup,
+    /// Automatic snapshots (before each start, periodically while running).
+    #[serde(default, skip_serializing_if = "AutoSnapshot::is_default")]
+    pub auto_snapshot: AutoSnapshot,
+}
+
+labeled_enum! {
+    /// What the VM process does when the host shuts down or signs out.
+    pub enum HostShutdown {
+        Nothing => ("nothing", "Do nothing (the VM stops with Windows)"),
+        Save => ("save", "Save the state (resume at the next start)"),
+        Shutdown => ("shutdown", "Shut down the guest"),
+    }
+    default = Nothing
+}
+
+/// Autostart with the user's Windows session and behaviour at host shutdown.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Startup {
+    /// Start the VM when the user signs in to Windows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autostart: bool,
+    /// Seconds to wait before this VM is started (after the one before it).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub delay_secs: u32,
+    /// Autostart order: lower numbers first, then by name.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub order: i32,
+    #[serde(default, skip_serializing_if = "is_default_host_shutdown")]
+    pub on_host_shutdown: HostShutdown,
+}
+
+impl Startup {
+    pub fn is_default(&self) -> bool {
+        *self == Startup::default()
+    }
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_default_host_shutdown(v: &HostShutdown) -> bool {
+    *v == HostShutdown::default()
+}
+
+fn default_keep() -> u32 {
+    5
+}
+
+fn is_default_keep(v: &u32) -> bool {
+    *v == default_keep()
+}
+
+/// Policy for automatic snapshots (see [`crate::autosnap`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoSnapshot {
+    /// Snapshot a stopped VM right before it is started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_start: bool,
+    /// While running: snapshot every N hours (0 = never).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub interval_hours: u32,
+    /// How many automatic snapshots to keep (oldest ones are pruned).
+    #[serde(default = "default_keep", skip_serializing_if = "is_default_keep")]
+    pub keep: u32,
+}
+
+impl Default for AutoSnapshot {
+    fn default() -> Self {
+        AutoSnapshot { before_start: false, interval_hours: 0, keep: default_keep() }
+    }
+}
+
+impl AutoSnapshot {
+    pub fn is_default(&self) -> bool {
+        *self == AutoSnapshot::default()
+    }
+
+    /// Any automatic snapshot is configured.
+    pub fn is_enabled(&self) -> bool {
+        self.before_start || self.interval_hours > 0
+    }
+}
+
+/// Splits a comma separated tag list: trimmed, empty and duplicate (case
+/// insensitive) entries dropped, order kept.
+pub fn parse_tags(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Inverse of [`parse_tags`].
+pub fn join_tags(tags: &[String]) -> String {
+    tags.join(", ")
 }
 
 /// A host directory exposed to the guest as a virtio-fs file system.
@@ -289,6 +402,10 @@ impl VmConfig {
             disks: Vec::new(),
             shares: Vec::new(),
             usb: Vec::new(),
+            group: None,
+            tags: Vec::new(),
+            startup: Startup::default(),
+            auto_snapshot: AutoSnapshot::default(),
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;
@@ -313,6 +430,23 @@ impl VmConfig {
 
     pub fn is_headless(&self) -> bool {
         self.display.mode == DisplayMode::Headless
+    }
+
+    /// Whether the VM matches a search query: whitespace separated words that
+    /// must all match. `tag:x` / `group:x` look at tags / group only, plain
+    /// words at name, tags and group; everything case-insensitive substring.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let tag_hit = |w: &str| self.tags.iter().any(|t| t.to_lowercase().contains(w));
+        let group_hit = |w: &str| self.group.as_ref().is_some_and(|g| g.to_lowercase().contains(w));
+        query.to_lowercase().split_whitespace().all(|w| {
+            if let Some(t) = w.strip_prefix("tag:") {
+                tag_hit(t)
+            } else if let Some(g) = w.strip_prefix("group:") {
+                group_hit(g)
+            } else {
+                self.name.to_lowercase().contains(w) || tag_hit(w) || group_hit(w)
+            }
+        })
     }
 }
 
@@ -501,6 +635,45 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: VmConfig = toml::from_str(&text).unwrap();
         assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn management_fields_roundtrip_and_stay_out_of_defaults() {
+        let plain = toml::to_string_pretty(&VmConfig::new("Plain", OsType::Linux)).unwrap();
+        for key in ["group", "tags", "startup", "auto_snapshot"] {
+            assert!(!plain.contains(key), "{key} must be skipped when default:\n{plain}");
+        }
+        let mut cfg = VmConfig::new("Managed", OsType::Linux);
+        cfg.group = Some("Work".into());
+        cfg.tags = parse_tags("linux, Dev,linux , ,test");
+        assert_eq!(cfg.tags, ["linux", "Dev", "test"]);
+        cfg.startup = Startup { autostart: true, delay_secs: 30, order: -1, on_host_shutdown: HostShutdown::Save };
+        cfg.auto_snapshot = AutoSnapshot { before_start: true, interval_hours: 6, keep: 3 };
+        let back: VmConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg, back);
+        // Partial tables fall back to defaults.
+        let back: VmConfig = toml::from_str(&format!(
+            "{}\n[auto_snapshot]\nbefore_start = true\n",
+            toml::to_string_pretty(&VmConfig::new("P", OsType::Linux)).unwrap()
+        ))
+        .unwrap();
+        assert_eq!(back.auto_snapshot, AutoSnapshot { before_start: true, interval_hours: 0, keep: 5 });
+    }
+
+    #[test]
+    fn search_matches_name_tags_and_group() {
+        let mut cfg = VmConfig::new("Build Server", OsType::Linux);
+        cfg.tags = vec!["Linux".into(), "ci".into()];
+        cfg.group = Some("Work".into());
+        assert!(cfg.matches_query(""));
+        assert!(cfg.matches_query("build"));
+        assert!(cfg.matches_query("tag:linux"));
+        assert!(cfg.matches_query("tag:linux ci"));
+        assert!(cfg.matches_query("linux")); // plain text also looks at tags
+        assert!(cfg.matches_query("group:work"));
+        assert!(!cfg.matches_query("tag:build"), "tag: looks at tags only");
+        assert!(!cfg.matches_query("tag:win"));
+        assert!(!cfg.matches_query("build windows"));
     }
 
     #[test]

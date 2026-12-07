@@ -7,6 +7,8 @@
 //! [`runtime`].
 
 pub mod assoc;
+pub mod autosnap;
+pub mod autostart;
 pub mod backend;
 pub mod bundle;
 pub mod catalog;
