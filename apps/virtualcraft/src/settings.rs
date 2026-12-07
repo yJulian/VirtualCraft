@@ -47,6 +47,68 @@ fn show_in_folder(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", native.display())).spawn();
 }
 
+/// VNC server of the native VMM: enable, listen address, port, password.
+fn vnc_settings(ui: &mut egui::Ui, vnc: &mut vc_core::Vnc) {
+    let was_enabled = vnc.enabled;
+    ui.checkbox(&mut vnc.enabled, "VNC server (native backend, any VNC viewer)")
+        .on_hover_text("Use the VM without VirtualCraft, e.g. from another machine. The keyboard layout of the guest applies to typed keys.");
+    if vnc.enabled && !was_enabled && vnc.password.is_empty() {
+        vnc.password = vc_core::Vnc::generate_password();
+    }
+    if !vnc.enabled {
+        return;
+    }
+    egui::Grid::new("set-vnc").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+        ui.label("Listen on");
+        let all = vnc.listen_addr() == "0.0.0.0";
+        let text = if all { "All interfaces (0.0.0.0)".to_string() } else if vnc.is_loopback() { "This computer only".to_string() } else { vnc.listen_addr().to_string() };
+        egui::ComboBox::from_id_salt("set-vnc-listen").selected_text(text).show_ui(ui, |ui| {
+            if ui.selectable_label(vnc.is_loopback(), "This computer only (127.0.0.1)").clicked() {
+                vnc.listen.clear();
+            }
+            if ui.selectable_label(all, "All interfaces (0.0.0.0)").clicked() {
+                vnc.listen = "0.0.0.0".into();
+            }
+        });
+        ui.end_row();
+        ui.label("Port");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut vnc.port).range(0..=65535).custom_formatter(|v, _| {
+                if v == 0.0 { "automatic".to_string() } else { format!("{v}") }
+            }));
+            ui.label(RichText::new("automatic = first free port from 5900").weak());
+        });
+        ui.end_row();
+        ui.label("Password");
+        let show_id = ui.id().with("vnc-show-password");
+        let mut show = ui.data(|d| d.get_temp::<bool>(show_id)).unwrap_or(false);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut vnc.password).password(!show).desired_width(140.0));
+            ui.checkbox(&mut show, "Show");
+            if ui.button("Generate").clicked() {
+                vnc.password = vc_core::Vnc::generate_password();
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(show_id, show));
+        ui.end_row();
+    });
+    if vnc.password.chars().count() > 8 {
+        ui.label(RichText::new("VNC only uses the first 8 characters of the password.").weak());
+    }
+    if !vnc.is_loopback() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            if vnc.password.is_empty() {
+                "A password is required when listening on the network."
+            } else {
+                "Reachable from the network. VNC traffic is not encrypted: use it only in trusted networks or through a tunnel."
+            },
+        );
+    } else if vnc.password.is_empty() {
+        ui.label(RichText::new("No password: every program on this computer can connect.").weak());
+    }
+}
+
 fn opt_path_edit(ui: &mut egui::Ui, value: &mut Option<PathBuf>, enabled: bool) {
     let mut text = value.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     ui.horizontal(|ui| {
@@ -231,6 +293,9 @@ impl SettingsEditor {
                 if let Some(i) = remove {
                     c.usb.remove(i);
                 }
+                ui.add_space(8.0);
+                ui.heading("Remote access");
+                vnc_settings(ui, &mut c.vnc);
                 ui.add_space(8.0);
                 ui.heading("Boot");
                 egui::Grid::new("set-boot").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {

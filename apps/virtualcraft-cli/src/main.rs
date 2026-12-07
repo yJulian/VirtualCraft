@@ -276,6 +276,18 @@ struct SetArgs {
     graphical: bool,
     #[arg(long)]
     network: Option<NetworkMode>,
+    /// VNC server of the native backend on or off (a password is generated when enabling)
+    #[arg(long)]
+    vnc: Option<bool>,
+    /// VNC listen address: 127.0.0.1 (default) or e.g. 0.0.0.0 (needs a password)
+    #[arg(long)]
+    vnc_listen: Option<String>,
+    /// VNC port (0 = first free port from 5900)
+    #[arg(long)]
+    vnc_port: Option<u16>,
+    /// VNC password (VNC only uses the first 8 characters; empty = none, loopback only)
+    #[arg(long)]
+    vnc_password: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -652,6 +664,11 @@ fn run(cli: Cli) -> Result<()> {
                 println!("GPU:         {}", c.hardware.gpu.label());
             }
             println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
+            if c.vnc.enabled {
+                let port = if c.vnc.port == 0 { "auto".to_string() } else { c.vnc.port.to_string() };
+                let pw = if c.vnc.password.is_empty() { "no password".to_string() } else { format!("password {}", c.vnc.password) };
+                println!("VNC server:  {}:{port}, {pw}", c.vnc.listen_addr());
+            }
             if let Some(k) = &c.boot.kernel {
                 println!("Kernel:      {}", k.display());
             }
@@ -736,6 +753,25 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(n) = a.network {
                 c.network.mode = n;
             }
+            if let Some(on) = a.vnc {
+                c.vnc.enabled = on;
+            }
+            if let Some(l) = a.vnc_listen {
+                c.vnc.listen = if l == "127.0.0.1" { String::new() } else { l };
+            }
+            if let Some(p) = a.vnc_port {
+                c.vnc.port = p;
+            }
+            if let Some(p) = &a.vnc_password {
+                c.vnc.password = p.clone();
+            }
+            if c.vnc.enabled && c.vnc.password.is_empty() && a.vnc_password.is_none() {
+                c.vnc.password = vc_core::Vnc::generate_password();
+                println!("VNC password: {}", c.vnc.password);
+            }
+            if let Some(problem) = c.vnc.problem() {
+                bail!("{problem}");
+            }
             b.save()?;
             println!("Saved.");
         }
@@ -744,6 +780,9 @@ fn run(cli: Cli) -> Result<()> {
             let b = lib.find(&vm)?;
             let kind = backends.start(&b, &StartOptions { window })?;
             println!("“{}” started ({}).", b.config.name, kind.label());
+            if let Some(v) = runtime::summary(&b).and_then(|s| s.vnc) {
+                println!("VNC: {v}");
+            }
             if console {
                 console::attach(&b)?;
             }

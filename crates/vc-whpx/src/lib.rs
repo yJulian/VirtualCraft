@@ -10,6 +10,9 @@
 
 pub mod backend;
 pub mod firmware;
+pub mod vnc;
+#[cfg(windows)]
+mod vnc_host;
 #[cfg(windows)]
 pub mod keymap;
 #[cfg(windows)]

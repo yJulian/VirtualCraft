@@ -25,9 +25,11 @@ pub struct VmmArgs {
     pub qmp_port: u16,
     pub session_port: u16,
     pub serial_port: u16,
+    /// Port of the built-in VNC server ([vnc] enabled in the VM config).
+    pub vnc_port: Option<u16>,
 }
 
-type CurrentVm = Arc<Mutex<Option<Arc<Vm>>>>;
+pub(crate) type CurrentVm = Arc<Mutex<Option<Arc<Vm>>>>;
 
 /// Last absolute pointer position (normalized and in guest pixels for the
 /// PS/2 fallback) and button state.
@@ -302,6 +304,10 @@ pub fn run(args: VmmArgs) -> Result<()> {
     for port in [args.session_port, args.qmp_port] {
         let listener = TcpListener::bind(("127.0.0.1", port)).context("bind monitor port")?;
         spawn_monitor_server(listener, current.clone(), quit.clone(), bundle.root.clone());
+    }
+
+    if let Some(port) = args.vnc_port {
+        crate::vnc_host::start(current.clone(), &bundle, port)?;
     }
 
     // A restored live snapshot: continue where it was taken.
