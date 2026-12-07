@@ -239,6 +239,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         usb_tablet: cfg.display.mode == DisplayMode::Graphical,
         audio: cfg.hardware.audio,
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
+        balloon: cfg.hardware.balloon.then_some(cfg.hardware.free_page_reporting),
         windows_guest: cfg.os == OsType::Windows,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
@@ -531,7 +532,27 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             File::create(filename)?.write_all(&data)?;
             Ok(json!({}))
         }
-        "vc-stats" => Ok(need_vm()?.shared.stats.to_json()),
+        "vc-stats" => {
+            let vm = need_vm()?;
+            let mut stats = vm.shared.stats.to_json();
+            if let Some(b) = vm.balloon() {
+                b.refresh_stats();
+                stats["balloon"] = b.shared().to_json();
+            }
+            Ok(stats)
+        }
+        // QEMU's balloon commands: `value` is the memory size the guest should shrink to.
+        "balloon" => {
+            let vm = need_vm()?;
+            let bytes = args.get("value").and_then(Value::as_u64).context("value (bytes) missing")?;
+            vm.balloon().context("the VM has no balloon device (enable it in the VM settings)")?.set_target(bytes);
+            Ok(json!({}))
+        }
+        "query-balloon" => {
+            let vm = need_vm()?;
+            let b = vm.balloon().context("the VM has no balloon device (enable it in the VM settings)")?;
+            Ok(json!({ "actual": b.shared().actual_bytes() }))
+        }
         "vc-display" => {
             if !need_vm()?.has_display() {
                 bail!("No display – the VM runs in console mode");

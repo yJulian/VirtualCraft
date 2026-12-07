@@ -206,7 +206,17 @@ impl Vm {
     pub fn restore_state(&self, path: &Path) -> Result<()> {
         let s = &self.shared;
         let mut r = StateReader::open(path)?;
-        if r.json("machine")? != self.machine() {
+        // A balloon added after the snapshot was taken is harmless: the guest
+        // never saw it. The other way round is a hardware change.
+        let mut now = self.machine();
+        let balloon = format!("pci:{:x}", crate::vm::SLOT_BALLOON << 3);
+        let saved = r.json("machine")?;
+        if let Some(devices) = now["devices"].as_array_mut() {
+            if saved["devices"].as_array().is_some_and(|d| !d.iter().any(|n| n == &balloon)) {
+                devices.retain(|n| n != &balloon);
+            }
+        }
+        if saved != now {
             bail!("the saved state belongs to a different hardware configuration");
         }
         for (gpa, size, _) in s.mem.regions() {
@@ -236,6 +246,9 @@ impl Vm {
         if let Some(pci) = s.bus.pci() {
             for slot in pci.slots() {
                 let name = format!("pci:{:x}", slot.devfn);
+                if !r.has(&name) {
+                    continue; // balloon added since the snapshot
+                }
                 let mut d = slot.dev.lock().unwrap();
                 if r.has(&format!("{name}:data")) {
                     d.restore_blob(&r.bytes(&format!("{name}:data"))?).with_context(|| name.clone())?;
