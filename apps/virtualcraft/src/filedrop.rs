@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use vc_core::runtime::DropLink;
-use vc_core::units::format_size;
 use vc_core::VmBundle;
 
 /// What the drop thread reports.
@@ -36,21 +35,10 @@ fn run(vm: &VmBundle, paths: &[PathBuf], report: &impl Fn(Report)) -> anyhow::Re
     report(Report::Progress(Some("Dropping files into the VM …".into())));
     let mut link = DropLink::open(vm)?;
     let mut status = link.drop_files(paths)?;
-    let what = |files: u64| format!("{files} file{}", if files == 1 { "" } else { "s" });
     while status.running() {
-        let text = if status.total > 0 && status.sent < status.total {
-            format!("Copying {} into the VM: {} of {}", what(status.files), format_size(status.sent), format_size(status.total))
-        } else {
-            format!("Dropping {} into the VM …", what(status.files))
-        };
-        report(Report::Progress(Some(text)));
+        report(Report::Progress(Some(status.progress_text())));
         std::thread::sleep(Duration::from_millis(250));
         status = link.status()?;
     }
-    match status.state.as_str() {
-        "done" if status.message.is_empty() => Ok(format!("{} ({}) dropped into the VM", what(status.files), format_size(status.total))),
-        "done" => Ok(format!("{} dropped into the VM. {}", what(status.files), status.message)),
-        "failed" => anyhow::bail!("{}", if status.message.is_empty() { "unknown error" } else { &status.message }),
-        _ => anyhow::bail!("the drop did not start"),
-    }
+    status.outcome().map_err(|e| anyhow::anyhow!(e))
 }

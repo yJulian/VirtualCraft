@@ -620,6 +620,15 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let status = need_vm()?.drop_files(&paths)?;
             Ok(drop_status_json(&status))
         }
+        // `{"muted": bool}` (optional) sets the runtime mute; the reply is the state.
+        "vc-audio-input" => {
+            let vm = need_vm()?;
+            let Some(mic) = vm.mic() else { return Ok(json!({ "available": false })) };
+            if let Some(m) = args.get("muted") {
+                mic.set_muted(m.as_bool().context("muted must be a boolean")?);
+            }
+            Ok(mic.to_json())
+        }
         "vc-drop-status" => Ok(drop_status_json(&need_vm()?.drop_status())),
         "input-send-event" => {
             let vm = need_vm()?;

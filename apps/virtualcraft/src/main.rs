@@ -18,6 +18,7 @@ mod gpu_view;
 mod host_info;
 mod jobs;
 mod keymap;
+mod mic;
 mod settings;
 mod usage;
 mod usb_menu;

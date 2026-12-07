@@ -24,6 +24,13 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum MicAction {
+    On,
+    Off,
+    Status,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Shows hypervisor/backend information of the host
@@ -82,6 +89,21 @@ enum Command {
     Balloon {
         vm: String,
         size: Option<String>,
+    },
+    /// Shows or sets the host microphone of a running VM: on = the guest gets
+    /// the microphone, off = silence and the host device is closed (not saved)
+    Mic {
+        vm: String,
+        /// on, off or status
+        #[arg(value_enum, default_value = "status")]
+        action: MicAction,
+    },
+    /// Copies files and folders of this PC into a running guest (same as
+    /// dropping them on the display; needs the guest agent / open-vm-tools)
+    Drop {
+        vm: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
     },
     /// Connects to the serial console (exit: Ctrl+] or F12)
     Console { vm: String },
@@ -1106,6 +1128,47 @@ fn run(cli: Cli) -> Result<()> {
             match info.guest_used() {
                 Some(used) => println!("Guest uses:  {} of {}", format_size(used), format_size(info.mem_total.unwrap_or_default())),
                 None => println!("Guest uses:  unknown (no statistics from the guest driver yet)"),
+            }
+        }
+        Command::Mic { vm, action } => {
+            let b = lib.find(&vm)?;
+            let muted = match action {
+                MicAction::On => Some(false),
+                MicAction::Off => Some(true),
+                MicAction::Status => None,
+            };
+            let s = runtime::mic_state(&b, muted)?;
+            if !s.available {
+                bail!("“{}” has no microphone input (enable it in the VM settings and restart)", b.config.name);
+            }
+            println!("Microphone:  {}", if s.muted { "off (muted: the guest gets silence, the host device is closed)" } else { "on" });
+            println!("Guest:       {}", if s.recording { "is recording" } else { "is not recording" });
+            println!("Host device: {}", if s.host_in_use() { "in use" } else { "closed" });
+        }
+        Command::Drop { vm, paths } => {
+            let b = lib.find(&vm)?;
+            for p in &paths {
+                if !p.exists() {
+                    bail!("{} does not exist", p.display());
+                }
+            }
+            let mut link = runtime::DropLink::open(&b)?;
+            let mut status = link.drop_files(&paths).map_err(|e| anyhow::anyhow!("Dropping into the VM failed: {e:#}"))?;
+            let mut last = 0usize;
+            while status.running() {
+                let text = status.progress_text();
+                eprint!("\r{text}{}", " ".repeat(last.saturating_sub(text.chars().count())));
+                last = text.chars().count();
+                std::io::stderr().flush().ok();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                status = link.status()?;
+            }
+            if last > 0 {
+                eprint!("\r{}\r", " ".repeat(last));
+            }
+            match status.outcome() {
+                Ok(note) => println!("{note}"),
+                Err(e) => bail!("Dropping into the VM failed: {e}"),
             }
         }
         Command::Console { vm } => console::attach(&lib.find(&vm)?)?,
