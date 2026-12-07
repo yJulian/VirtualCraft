@@ -984,6 +984,7 @@ fn read_messages(s: &mut TcpStream, shared: &Shared, ctx: &Ctx) -> Result<()> {
     let mut shift_held = false;
     let mut buttons = 0u8;
     let mut caps_sent = false;
+    let mut last_pos = (0.0, 0.0);
     let result = (|| loop {
         let kind = match read_u8(s) {
             Ok(k) => k,
@@ -1074,6 +1075,7 @@ fn read_messages(s: &mut TcpStream, shared: &Shared, ctx: &Ctx) -> Result<()> {
                 let wheel_now = mask >> 3 & 3;
                 let wheel = (wheel_now & 1 & !was_wheel) as i32 - (wheel_now >> 1 & 1 & !(was_wheel >> 1)) as i32;
                 buttons = now | (wheel_now << 4);
+                last_pos = (x, y);
                 ctx.host.pointer(x, y, now, wheel);
             }
             6 => {
@@ -1118,7 +1120,11 @@ fn read_messages(s: &mut TcpStream, shared: &Shared, ctx: &Ctx) -> Result<()> {
     for q in pressed {
         ctx.host.key(q, false);
     }
-    ctx.host.pointer(0.0, 0.0, 0, 0);
+    // Let go of held buttons where the pointer is; moving it to a corner would
+    // trigger the guest's hot corners.
+    if buttons & 7 != 0 {
+        ctx.host.pointer(last_pos.0, last_pos.1, 0, 0);
+    }
     result
 }
 
@@ -2224,4 +2230,5 @@ mod tests {
         assert_eq!(read_u8(&mut c).unwrap(), 0);
         let len = u32::from_be_bytes(read_n(&mut c, 4).unwrap().try_into().unwrap()) as usize;
         assert_eq!(read_n(&mut c, len).unwrap(), b"Too many connections");
-    }}
+    }
+}
