@@ -32,6 +32,8 @@ pub struct SettingsEditor {
     pub groups: Vec<String>,
     /// The tags field as typed (the list is parsed from it).
     tags_text: String,
+    /// Automatic snapshots beyond "Keep" that wait for the next start.
+    auto_pending: usize,
 }
 
 const GIB: u64 = 1 << 30;
@@ -161,6 +163,7 @@ impl SettingsEditor {
             resize: None,
             groups: Vec::new(),
             tags_text: vc_core::config::join_tags(&vm.config.tags),
+            auto_pending: 0,
         };
         e.check_tools();
         e
@@ -171,12 +174,19 @@ impl SettingsEditor {
             .map(|i| disktools::blocker(&self.bundle, i).unwrap_or_else(|e| Some(format!("{e:#}"))))
             .collect();
         self.blockers_checked = Instant::now();
+        self.auto_pending = if self.bundle.config.auto_snapshot.is_enabled() { vc_core::autosnap::pending_prune(&self.bundle) } else { 0 };
     }
 
     /// Picks up external changes (e.g. from the CLI) when nothing was edited.
     pub fn sync(&mut self, vm: &VmBundle) {
-        if self.cfg == self.original && vm.config != self.original {
-            self.cfg = vm.config.clone();
+        if vm.config != self.original {
+            if self.cfg == self.original {
+                self.cfg = vm.config.clone();
+            } else if let Ok(merged) = vc_core::config::merge_edits(&self.original, &self.cfg, &vm.config) {
+                // Keep the draft, but show what changed meanwhile (group by
+                // drag and drop, `virtualcraft-cli set`) in the untouched fields.
+                self.cfg = merged;
+            }
             self.original = vm.config.clone();
         }
         if vm.config != self.bundle.config || self.blockers_checked.elapsed() > Duration::from_secs(3) {
@@ -595,10 +605,26 @@ impl SettingsEditor {
                 if c.auto_snapshot.is_enabled() {
                     ui.weak("Needs VHDX disks inside the VM bundle. Automatic snapshots are marked \"automatic\" in the Snapshots tab.");
                 }
+                if self.auto_pending > 0 {
+                    let n = self.auto_pending;
+                    ui.label(
+                        RichText::new(format!(
+                            "{n} automatic snapshot{} waiting to be pruned at the next start (more than \"Keep\"{}).",
+                            if n == 1 { "" } else { "s" },
+                            if running { "; a running VM cannot delete snapshots" } else { "" }
+                        ))
+                        .color(egui::Color32::from_rgb(230, 180, 60)),
+                    );
+                }
             });
             ui.add_space(10.0);
         });
         action
+    }
+
+    /// The configuration the draft started from (for merging on save).
+    pub fn original(&self) -> &VmConfig {
+        &self.original
     }
 
     pub fn saved(&mut self, cfg: VmConfig) {

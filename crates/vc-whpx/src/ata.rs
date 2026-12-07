@@ -819,7 +819,7 @@ mod tests {
         let mut d = AtaDrive::new(DriveKind::Cdrom, Box::new(Mem(vec![0; 10 * 2048])), "CD".into());
         let slot = d.media_slot();
         let pkt = AtaCommand { command: 0xA0, features: 1, ..Default::default() };
-        let mut run = |d: &mut AtaDrive, cdb: [u8; 12]| d.execute(&pkt, &cdb, &mut |_| Vec::new());
+        let run = |d: &mut AtaDrive, cdb: [u8; 12]| d.execute(&pkt, &cdb, &mut |_| Vec::new());
         let sense = |d: &mut AtaDrive| {
             let c = d.execute(&pkt, &[0x03, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0], &mut |_| Vec::new());
             (c.data[2], c.data[12])

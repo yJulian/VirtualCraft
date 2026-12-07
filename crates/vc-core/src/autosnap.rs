@@ -59,6 +59,15 @@ pub fn select_prunable(tree: &SnapshotTree, keep: u32) -> Vec<Uuid> {
         .collect()
 }
 
+/// Number of automatic snapshots beyond `keep` that wait for the next start
+/// to be pruned. A running VM cannot prune: [`snapshot::delete`] merges the
+/// snapshot's disk layer into the layers built on it, and every snapshot of
+/// a running VM is an ancestor of the differencing chain the VM process has
+/// open, so that merge would rewrite files in use.
+pub fn pending_prune(vm: &VmBundle) -> usize {
+    snapshot::load(vm).map(|t| select_prunable(&t, vm.config.auto_snapshot.keep).len()).unwrap_or(0)
+}
+
 /// Whether the periodic snapshot is due: `last` is the newest automatic
 /// snapshot (or when the VM started, if there is none yet).
 pub fn periodic_due(last: DateTime<Utc>, interval_hours: u32, now: DateTime<Utc>) -> bool {
@@ -97,16 +106,21 @@ pub fn prune(vm: &VmBundle) -> Result<Vec<String>> {
 /// blocks the start: problems come back as a warning text.
 pub fn before_start(vm: &VmBundle) -> Option<String> {
     let policy = &vm.config.auto_snapshot;
-    if !policy.before_start || runtime::state(vm).is_active() || !snapshot::supported(vm) {
+    if !policy.is_enabled() || runtime::state(vm).is_active() || !snapshot::supported(vm) {
         return None;
     }
     // A pending resume state belongs to the disks as they are.
-    if snapshot::load(vm).map(|t| t.resume.is_some()).unwrap_or(false) {
-        return None;
-    }
-    let result = snapshot::create(vm, &snapshot_name(Reason::BeforeStart, Utc::now()))
-        .and_then(|s| snapshot::mark_auto(vm, s.id))
-        .and_then(|()| prune(vm).map(drop));
+    let resuming = snapshot::load(vm).map(|t| t.resume.is_some()).unwrap_or(false);
+    let take = policy.before_start && !resuming;
+    // Also with only the periodic policy: a VM that runs for a long time
+    // cannot prune (see `pending_prune`), so this is where it catches up.
+    let result = (|| {
+        if take {
+            let s = snapshot::create(vm, &snapshot_name(Reason::BeforeStart, Utc::now()))?;
+            snapshot::mark_auto(vm, s.id)?;
+        }
+        prune(vm).map(drop)
+    })();
     result.err().map(|e| format!("Automatic snapshot of “{}” failed: {e:#}", vm.config.name))
 }
 
@@ -221,6 +235,22 @@ mod tests {
         off.config.auto_snapshot.before_start = false;
         assert_eq!(before_start(&off), None);
         assert_eq!(snapshot::load(&vm).unwrap().snapshots.len(), 3);
+
+        // Periodic only (long-running VM piled up snapshots): the next start
+        // takes no snapshot but prunes down to keep.
+        assert_eq!(pending_prune(&vm), 0);
+        for _ in 0..3 {
+            let s = snapshot::create(&vm, "Auto: periodic").unwrap();
+            snapshot::mark_auto(&vm, s.id).unwrap();
+        }
+        let mut periodic = vm.clone();
+        periodic.config.auto_snapshot = crate::config::AutoSnapshot { before_start: false, interval_hours: 6, keep: 2 };
+        assert_eq!(pending_prune(&periodic), 3);
+        assert_eq!(before_start(&periodic), None);
+        let tree = snapshot::load(&vm).unwrap();
+        assert_eq!(tree.snapshots.iter().filter(|s| s.auto).count(), 2);
+        assert_eq!(tree.snapshots.len(), 3, "manual one kept, nothing new taken");
+        assert_eq!(pending_prune(&periodic), 0);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 }

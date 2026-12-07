@@ -1336,6 +1336,12 @@ impl App {
     fn settings_action(&mut self, ctx: &egui::Context, vm: &VmBundle, action: SettingsAction) {
         match action {
             SettingsAction::Save(cfg) => {
+                // Only what the dialog changed goes onto the config as it is on
+                // disk now (group dragged in the list, `set` from the CLI, ...).
+                let cfg = match (self.settings.get(&vm.root), VmBundle::open(&vm.root)) {
+                    (Some(s), Ok(disk)) => vc_core::config::merge_edits(s.original(), &cfg, &disk.config).unwrap_or(cfg),
+                    _ => cfg,
+                };
                 let mut b = vm.clone();
                 b.config = cfg.clone();
                 match b.save() {

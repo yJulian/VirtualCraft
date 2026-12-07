@@ -101,6 +101,9 @@ Name: "{autodesktop}\VirtualCraft"; Filename: "{app}\virtualcraft.exe"; Tasks: d
 
 [Run]
 Filename: "{app}\virtualcraft-cli.exe"; Parameters: "associate"; Flags: runhidden; Tasks: associate
+; An update (possibly into another folder) keeps the sign-in entry valid: it is
+; rewritten if it exists or any VM wants it (no-op otherwise).
+Filename: "{app}\virtualcraft-cli.exe"; Parameters: "autostart --sync"; Flags: runhidden
 Filename: "{app}\virtualcraft.exe"; Description: "{cm:LaunchProgram,VirtualCraft}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -109,6 +112,8 @@ Filename: "{app}\virtualcraft-cli.exe"; Parameters: "associate --remove"; Flags:
 [Code]
 const
   EnvKey = 'Environment';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunValue = 'VirtualCraft';
 
 { VirtualCraft processes started from Dir, one line per kind; empty if none.
   Processes whose path cannot be read (e.g. the elevated Hyper-V proxy) count
@@ -242,10 +247,26 @@ begin
     SetInPath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));
 end;
 
+{ --- Start at Windows sign-in (written by the program, see autostart.rs) --- }
+
+{ Removes the sign-in entry, but only if it runs a program of this
+  installation (e.g. not that of a portable copy elsewhere). }
+procedure RemoveAutostartEntry;
+var
+  Command: String;
+begin
+  if RegQueryStringValue(HKCU, RunKey, RunValue, Command) and
+     (Pos(Lowercase(AddBackslash(ExpandConstant('{app}'))), Lowercase(Command)) > 0) then
+    if not RegDeleteValue(HKCU, RunKey, RunValue) then
+      Log('Could not remove the sign-in entry');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then begin
     SetInPath(ExpandConstant('{app}'), False);
+    RemoveAutostartEntry;
+  end;
 end;
 
 { --- Windows Hypervisor Platform --- }
