@@ -94,10 +94,14 @@ impl Usage {
             // can be more than the VM was given.
             // With a balloon driver in the guest, its own view of the memory in use.
             let guest_used = balloon.as_ref().and_then(|b| b.guest_used());
-            let memory = match guest_used {
+            let mut memory = match guest_used {
                 Some(used) => format!("{} in use (guest) · {} process · {} assigned", format_size(used), format_size(last.memory_bytes), format_size(memory_total)),
                 None => format!("{} process · {} assigned", format_size(last.memory_bytes), format_size(memory_total)),
             };
+            // Ballooned: what the guest was asked to shrink to, and what it has now.
+            if let Some(b) = balloon.as_ref().filter(|b| b.target_bytes < memory_total || b.actual_bytes < memory_total) {
+                memory += &format!(" · balloon target {}, actual {}", format_size(b.target_bytes), format_size(b.actual_bytes));
+            }
             let disk = format!("R {}  W {}", rate(last.disk_read_bps), rate(last.disk_write_bps));
             let net = if net_available { format!("in {}  out {}", rate(last.net_rx_bps), rate(last.net_tx_bps)) } else { "not available".into() };
             let cpu_text = format!("{:.0} %", last.cpu_percent);

@@ -310,6 +310,19 @@ impl SettingsEditor {
                             c.hardware.balloon,
                             egui::Checkbox::new(&mut c.hardware.free_page_reporting, "Free page reporting (the guest reports free memory by itself)"),
                         );
+                        ui.add_enabled(
+                            c.hardware.balloon,
+                            egui::Checkbox::new(&mut c.hardware.balloon_auto, "Automatic: shrink the guest while Windows is short of memory, grow it when the guest needs it"),
+                        );
+                        ui.add_enabled_ui(c.hardware.balloon && c.hardware.balloon_auto, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Minimum memory");
+                                let mut mib = if c.hardware.balloon_min_mib == 0 { (c.hardware.memory_mib / 4).max(1024).min(c.hardware.memory_mib) } else { c.hardware.balloon_min_mib as u64 };
+                                if ui.add(egui::DragValue::new(&mut mib).range(256..=c.hardware.memory_mib.max(256)).speed(64).suffix(" MiB")).changed() {
+                                    c.hardware.balloon_min_mib = mib as u32;
+                                }
+                            });
+                        });
                     });
                     ui.end_row();
                     ui.label("Display");

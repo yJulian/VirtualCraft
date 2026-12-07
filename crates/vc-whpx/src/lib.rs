@@ -41,6 +41,8 @@ mod ahci;
 #[cfg(windows)]
 mod aml;
 #[cfg(windows)]
+mod balloon_auto;
+#[cfg(windows)]
 mod ata;
 #[cfg(windows)]
 mod audio_in;
