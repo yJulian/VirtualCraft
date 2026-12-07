@@ -10,6 +10,7 @@
 
 pub mod backend;
 pub mod firmware;
+mod autosnap;
 #[cfg(windows)]
 pub mod keymap;
 #[cfg(windows)]
