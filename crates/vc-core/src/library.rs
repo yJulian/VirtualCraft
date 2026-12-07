@@ -29,6 +29,34 @@ pub struct AppConfig {
     /// library directory, which keeps portable installations relocatable).
     #[serde(default)]
     pub vms: Vec<PathBuf>,
+    /// Display order of the VM groups (a VM's group itself is in its
+    /// `vm.toml`); groups in use but missing here follow alphabetically,
+    /// empty groups stay as long as they are listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// Groups that are folded in the VM list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_groups: Vec<String>,
+}
+
+/// Order of the groups in the VM list: the stored order, then groups only
+/// used by VMs (e.g. from imported packages) alphabetically.
+pub fn ordered_groups<'a>(stored: &[String], in_use: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in stored {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(g)) {
+            out.push(g.clone());
+        }
+    }
+    let mut extra: Vec<String> = Vec::new();
+    for g in in_use {
+        if !out.iter().chain(&extra).any(|o| o.eq_ignore_ascii_case(g)) {
+            extra.push(g.to_string());
+        }
+    }
+    extra.sort_by_key(|g| g.to_lowercase());
+    out.extend(extra);
+    out
 }
 
 pub struct LibraryEntry {
@@ -210,5 +238,154 @@ impl Library {
 
     pub fn contains_id(&self, id: uuid::Uuid) -> bool {
         self.bundles().iter().any(|b| b.config.id == id)
+    }
+
+    /// All groups in display order (see [`ordered_groups`]).
+    pub fn groups(&self) -> Vec<String> {
+        let bundles = self.bundles();
+        ordered_groups(&self.config.groups, bundles.iter().filter_map(|b| b.config.group.as_deref()))
+    }
+
+    pub fn is_group_collapsed(&self, group: &str) -> bool {
+        self.config.collapsed_groups.iter().any(|g| g.eq_ignore_ascii_case(group))
+    }
+
+    pub fn set_group_collapsed(&mut self, group: &str, collapsed: bool) -> Result<()> {
+        self.config.collapsed_groups.retain(|g| !g.eq_ignore_ascii_case(group));
+        if collapsed {
+            self.config.collapsed_groups.push(group.to_string());
+        }
+        self.save()
+    }
+
+    /// Makes sure a group is in the stored order (new groups go last).
+    pub fn add_group(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("The group needs a name");
+        }
+        if !self.config.groups.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+            self.config.groups.push(name.to_string());
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Puts a VM into a group (`None`: out of any group); the group is
+    /// created if needed. Spelling follows an existing group of that name.
+    pub fn set_vm_group(&mut self, vm: &VmBundle, group: Option<&str>) -> Result<()> {
+        let mut vm = VmBundle::open(&vm.root)?;
+        let group = group.map(str::trim).filter(|g| !g.is_empty());
+        let known = self.groups();
+        vm.config.group = group.map(|g| known.iter().find(|s| s.eq_ignore_ascii_case(g)).cloned().unwrap_or_else(|| g.to_string()));
+        if let Some(g) = &vm.config.group {
+            self.add_group(g)?;
+        }
+        vm.save()
+    }
+
+    /// Renames a group everywhere: stored order, folded state and the VMs.
+    pub fn rename_group(&mut self, old: &str, new: &str) -> Result<()> {
+        let new = new.trim();
+        if new.is_empty() {
+            bail!("The group needs a name");
+        }
+        let taken = self.groups().iter().any(|g| g.eq_ignore_ascii_case(new) && !g.eq_ignore_ascii_case(old));
+        if taken {
+            bail!("There is already a group “{new}”");
+        }
+        for b in self.bundles() {
+            if b.config.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(old)) {
+                let mut b = b;
+                b.config.group = Some(new.to_string());
+                b.save()?;
+            }
+        }
+        let mut found = false;
+        for g in &mut self.config.groups {
+            if g.eq_ignore_ascii_case(old) {
+                *g = new.to_string();
+                found = true;
+            }
+        }
+        if !found {
+            self.config.groups.push(new.to_string());
+        }
+        for g in &mut self.config.collapsed_groups {
+            if g.eq_ignore_ascii_case(old) {
+                *g = new.to_string();
+            }
+        }
+        self.save()
+    }
+
+    /// Deletes a group; its VMs are kept and become ungrouped.
+    pub fn delete_group(&mut self, name: &str) -> Result<()> {
+        for b in self.bundles() {
+            if b.config.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(name)) {
+                let mut b = b;
+                b.config.group = None;
+                b.save()?;
+            }
+        }
+        self.config.groups.retain(|g| !g.eq_ignore_ascii_case(name));
+        self.config.collapsed_groups.retain(|g| !g.eq_ignore_ascii_case(name));
+        self.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{OsType, VmConfig};
+
+    fn temp_library() -> (PathBuf, Library) {
+        let dir = std::env::temp_dir().join(format!("vc-lib-test-{}", uuid::Uuid::new_v4()));
+        let lib = Library::open_at(dir.clone(), false).unwrap();
+        (dir, lib)
+    }
+
+    fn add_vm(lib: &mut Library, dir: &Path, name: &str, group: Option<&str>) -> VmBundle {
+        let mut cfg = VmConfig::new(name, OsType::Linux);
+        cfg.group = group.map(str::to_string);
+        let b = VmBundle::create(&dir.join("VMs"), cfg).unwrap();
+        lib.add(&b.root).unwrap();
+        b
+    }
+
+    #[test]
+    fn group_order_and_lifecycle() {
+        let (dir, mut lib) = temp_library();
+        let a = add_vm(&mut lib, &dir, "A", Some("Zed"));
+        let b = add_vm(&mut lib, &dir, "B", None);
+        // Groups only used by VMs come after the stored ones, alphabetically.
+        lib.add_group("Work").unwrap();
+        lib.add_group("work").unwrap();
+        assert_eq!(lib.groups(), ["Work", "Zed"]);
+
+        lib.set_vm_group(&b, Some("zed")).unwrap();
+        assert_eq!(lib.find("B").unwrap().config.group.as_deref(), Some("Zed"), "spelling of the existing group is kept");
+        lib.set_vm_group(&b, Some("Lab")).unwrap();
+        assert_eq!(lib.groups(), ["Work", "Zed", "Lab"]);
+
+        lib.set_group_collapsed("Work", true).unwrap();
+        assert!(lib.is_group_collapsed("work"));
+        lib.rename_group("Work", "Office").unwrap();
+        assert!(lib.is_group_collapsed("Office"));
+        assert!(lib.rename_group("Office", "lab").is_err());
+        assert_eq!(lib.groups(), ["Office", "Zed", "Lab"]);
+
+        // Deleting a group never deletes VMs.
+        lib.delete_group("Zed").unwrap();
+        assert_eq!(lib.groups(), ["Office", "Lab"]);
+        assert_eq!(lib.bundles().len(), 2);
+        assert_eq!(lib.find("A").unwrap().config.group, None);
+        assert!(a.root.exists());
+
+        // Survives a reload.
+        let again = Library::open_at(dir.clone(), false).unwrap();
+        assert_eq!(again.config.groups, ["Office", "Lab"]);
+        assert_eq!(again.config.collapsed_groups, ["Office"]);
+        let _ = fs::remove_dir_all(dir);
     }
 }

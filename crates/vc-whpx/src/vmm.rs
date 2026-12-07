@@ -312,6 +312,8 @@ pub fn run(args: VmmArgs) -> Result<()> {
     let current: CurrentVm = Arc::new(Mutex::new(None));
     let quit = Arc::new(AtomicBool::new(false));
 
+    crate::hostshutdown::spawn(current.clone(), quit.clone(), bundle.root.clone());
+    crate::autosnap::spawn(current.clone(), bundle.root.clone());
     let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("bind serial port")?;
     spawn_serial_server(serial_listener, clients, current.clone());
     for port in [args.session_port, args.qmp_port] {
@@ -476,7 +478,7 @@ fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBo
 }
 
 /// The running VM's side of a live snapshot.
-struct LiveVm<'a>(&'a Vm);
+pub(crate) struct LiveVm<'a>(pub(crate) &'a Vm);
 
 impl vc_core::snapshot::LiveVm for LiveVm<'_> {
     fn save_state(&mut self, path: &Path) -> Result<()> {
@@ -493,7 +495,7 @@ impl vc_core::snapshot::LiveVm for LiveVm<'_> {
 }
 
 /// Live snapshot: pause, save machine state and freeze the disks, continue.
-fn live_snapshot(vm: &Vm, bundle: &Path, name: &str) -> Result<Value> {
+pub(crate) fn live_snapshot(vm: &Vm, bundle: &Path, name: &str, auto: bool) -> Result<Value> {
     let bundle = VmBundle::open(bundle)?;
     let t = Instant::now();
     let was_running = vm.pause_sync()?;
@@ -502,6 +504,9 @@ fn live_snapshot(vm: &Vm, bundle: &Path, name: &str) -> Result<Value> {
         vm.resume();
     }
     let snapshot = result?;
+    if auto {
+        vc_core::snapshot::mark_auto(&bundle, snapshot.id)?;
+    }
     eprintln!("Live snapshot “{}” taken in {:.1} s", snapshot.name, t.elapsed().as_secs_f64());
     Ok(json!({ "id": snapshot.id.to_string() }))
 }
@@ -681,7 +686,13 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
         "vc-snapshot" => {
             let vm = need_vm()?;
             let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
-            live_snapshot(&vm, bundle, name)
+            live_snapshot(&vm, bundle, name, false)
+        }
+        // What a Windows shutdown would do (see hostshutdown.rs); for testing.
+        "vc-host-shutdown" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("save").parse().map_err(anyhow::Error::msg)?;
+            crate::hostshutdown::run_action(action)?;
+            Ok(json!({}))
         }
         "query-virtualcraft" => {
             let vm = need_vm()?;

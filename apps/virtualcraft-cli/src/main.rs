@@ -13,7 +13,7 @@ use vc_core::package::{self, PackOptions};
 use vc_core::snapshot;
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
-    runtime, Accelerator, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, Library, VideoAdapter,
+    runtime, Accelerator, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, HostShutdown, Library, VideoAdapter,
     NetworkMode, OsType, StartOptions, VmBundle, VmConfig, VmState,
 };
 
@@ -32,6 +32,25 @@ enum Command {
     List {
         #[arg(long)]
         json: bool,
+        /// Only VMs of this group
+        #[arg(long)]
+        group: Option<String>,
+        /// Only VMs with this tag
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Manages the groups of the VM list
+    #[command(subcommand)]
+    Group(GroupCommand),
+    /// Starts the VMs marked "Start when I sign in to Windows" (what the
+    /// sign-in entry runs; headless, without the GUI)
+    Autostart {
+        /// Only show what would be started, in order
+        #[arg(long)]
+        dry_run: bool,
+        /// Only bring the Windows sign-in entry in line with the VMs' settings
+        #[arg(long)]
+        sync: bool,
     },
     /// Creates a new VM
     Create(CreateArgs),
@@ -294,6 +313,72 @@ struct SetArgs {
     /// VNC password (VNC only uses the first 8 characters; empty = none, loopback only)
     #[arg(long)]
     vnc_password: Option<String>,
+    /// Group in the VM list (empty: no group); also works while the VM runs
+    #[arg(long)]
+    group: Option<String>,
+    /// Comma separated tags, replacing the current ones (empty: none)
+    #[arg(long)]
+    tag: Option<String>,
+    /// Start the VM when the user signs in to Windows
+    #[arg(long)]
+    autostart: Option<bool>,
+    /// Seconds to wait before this VM is started at sign-in
+    #[arg(long)]
+    autostart_delay: Option<u32>,
+    /// Start order at sign-in (lower first)
+    #[arg(long, allow_hyphen_values = true)]
+    autostart_order: Option<i32>,
+    /// What the VM process does when Windows shuts down: nothing, save or shutdown
+    #[arg(long)]
+    on_host_shutdown: Option<HostShutdown>,
+    /// Automatic snapshot before each start on or off
+    #[arg(long)]
+    auto_snapshot: Option<bool>,
+    /// Automatic snapshot every N hours while running (0: off)
+    #[arg(long)]
+    auto_snapshot_hours: Option<u32>,
+    /// How many automatic snapshots to keep
+    #[arg(long)]
+    auto_snapshot_keep: Option<u32>,
+}
+
+impl SetArgs {
+    /// Only labels and policies, nothing that needs a powered-off VM.
+    fn only_management(&self) -> bool {
+        self.name.is_none()
+            && self.cpus.is_none()
+            && self.memory.is_none()
+            && self.iso.is_none()
+            && !self.no_iso
+            && self.kernel.is_none()
+            && self.initrd.is_none()
+            && self.cmdline.is_none()
+            && self.backend.is_none()
+            && self.gpu.is_none()
+            && self.video.is_none()
+            && self.accel3d.is_none()
+            && self.accelerator.is_none()
+            && self.tpm.is_none()
+            && self.audio_input.is_none()
+            && self.secure_boot.is_none()
+            && self.vnc.is_none()
+            && self.vnc_listen.is_none()
+            && self.vnc_port.is_none()
+            && self.vnc_password.is_none()
+            && !self.headless
+            && !self.graphical
+            && self.network.is_none()
+    }
+}
+
+#[derive(Subcommand)]
+enum GroupCommand {
+    /// Lists the groups with their VMs
+    List,
+    /// Renames a group
+    Rename { old: String, new: String },
+    /// Deletes a group (its VMs are kept, ungrouped)
+    Delete { name: String },
 }
 
 #[derive(Subcommand)]
@@ -457,6 +542,9 @@ enum SnapshotCommand {
     Restore { vm: String, snapshot: String },
     /// Deletes a snapshot (its data is merged into the states built on it)
     Delete { vm: String, snapshot: String },
+    /// Deletes the automatic snapshots beyond the VM's "keep" setting (done at
+    /// each start anyway; the VM must be stopped)
+    Prune { vm: String },
 }
 
 /// "on"/"off" (also true/false, yes/no, 1/0) for switches.
@@ -472,6 +560,16 @@ fn main() {
     if let Err(e) = run(Cli::parse()) {
         eprintln!("Error: {e:#}");
         std::process::exit(1);
+    }
+}
+
+/// `Group [tag, tag]` for the list and `info`.
+fn group_and_tags(c: &VmConfig) -> String {
+    let group = c.group.clone().unwrap_or_default();
+    match (group.is_empty(), c.tags.is_empty()) {
+        (_, true) => group,
+        (true, false) => format!("[{}]", c.tags.join(", ")),
+        (false, false) => format!("{group} [{}]", c.tags.join(", ")),
     }
 }
 
@@ -546,8 +644,20 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Command::List { json } => {
-            let entries = lib.entries();
+        Command::List { json, group, tag } => {
+            let filtered = group.is_some() || tag.is_some();
+            let entries: Vec<_> = lib
+                .entries()
+                .into_iter()
+                .filter(|e| match &e.bundle {
+                    Ok(b) => {
+                        let c = &b.config;
+                        group.as_deref().map_or(true, |g| c.group.as_deref().unwrap_or("").eq_ignore_ascii_case(g.trim()))
+                            && tag.as_deref().map_or(true, |t| c.tags.iter().any(|x| x.eq_ignore_ascii_case(t.trim())))
+                    }
+                    Err(_) => !filtered,
+                })
+                .collect();
             if json {
                 let list: Vec<_> = entries
                     .iter()
@@ -556,28 +666,98 @@ fn run(cli: Cli) -> Result<()> {
                             "name": b.config.name, "id": b.config.id, "path": b.root,
                             "state": runtime::state(b).label(), "os": b.config.os.id(),
                             "cpus": b.config.hardware.cpus, "memory_mib": b.config.hardware.memory_mib,
+                            "group": b.config.group, "tags": b.config.tags,
                         }),
                         Err(err) => serde_json::json!({ "path": e.path, "error": err }),
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else if entries.is_empty() {
-                println!("No VMs. New VM: virtualcraft-cli create <name> …");
+                if filtered {
+                    println!("No VM matches.");
+                } else {
+                    println!("No VMs. New VM: virtualcraft-cli create <name> …");
+                }
             } else {
-                println!("{:<24} {:<14} {:<9} {:>4} {:>8}  {}", "NAME", "STATUS", "OS", "CPU", "RAM", "ID");
+                println!("{:<24} {:<14} {:<9} {:>4} {:>8}  {:<8}  {}", "NAME", "STATUS", "OS", "CPU", "RAM", "ID", "GROUP / TAGS");
                 for e in entries {
                     match e.bundle {
                         Ok(b) => println!(
-                            "{:<24} {:<14} {:<9} {:>4} {:>8}  {}",
+                            "{:<24} {:<14} {:<9} {:>4} {:>8}  {:<8}  {}",
                             b.config.name,
                             runtime::state(&b).label(),
                             b.config.os.id(),
                             b.config.hardware.cpus,
                             format_size(b.config.hardware.memory_mib << 20),
-                            &b.config.id.to_string()[..8]
+                            &b.config.id.to_string()[..8],
+                            group_and_tags(&b.config)
                         ),
                         Err(err) => println!("{:<24} MISSING        {}", e.path.display(), err),
                     }
+                }
+            }
+        }
+
+        Command::Group(cmd) => match cmd {
+            GroupCommand::List => {
+                let bundles = lib.bundles();
+                let groups = lib.groups();
+                for g in &groups {
+                    println!("{g}");
+                    for b in bundles.iter().filter(|b| b.config.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g))) {
+                        println!("    {}", b.config.name);
+                    }
+                }
+                let loose: Vec<_> = bundles.iter().filter(|b| b.config.group.is_none()).collect();
+                if !loose.is_empty() {
+                    println!("(no group)");
+                    for b in loose {
+                        println!("    {}", b.config.name);
+                    }
+                }
+            }
+            GroupCommand::Rename { old, new } => {
+                lib.rename_group(&old, &new)?;
+                println!("Group “{old}” is now “{}”.", new.trim());
+            }
+            GroupCommand::Delete { name } => {
+                lib.delete_group(&name)?;
+                println!("Group “{name}” deleted; its VMs are kept.");
+            }
+        },
+
+        Command::Autostart { dry_run, sync } => {
+            if sync {
+                let on = vc_core::autostart::sync(&lib)?;
+                println!("{}", if on { "Sign-in entry is set." } else { "No VM starts at sign-in; the sign-in entry is removed." });
+                return Ok(());
+            }
+            let plan = vc_core::autostart::plan(lib.bundles());
+            if plan.is_empty() {
+                println!("No VM is set to start when you sign in (virtualcraft-cli set <vm> --autostart true).");
+            }
+            for b in plan {
+                let s = &b.config.startup;
+                if dry_run {
+                    println!("{:>4}  {}  (after {} s)", s.order, b.config.name, s.delay_secs);
+                    continue;
+                }
+                if s.delay_secs > 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(u64::from(s.delay_secs)));
+                }
+                if runtime::state(&b).is_active() {
+                    println!("“{}” is already running.", b.config.name);
+                    continue;
+                }
+                // One VM failing must not keep the others from starting.
+                match backends.start_noted(&b, &StartOptions::default()) {
+                    Ok((kind, warning)) => {
+                        println!("“{}” started ({}).", b.config.name, kind.label());
+                        if let Some(w) = warning {
+                            eprintln!("{w}");
+                        }
+                    }
+                    Err(e) => eprintln!("“{}” could not be started: {e:#}", b.config.name),
                 }
             }
         }
@@ -701,6 +881,21 @@ fn run(cli: Cli) -> Result<()> {
                 println!("ISO:         {}", iso.display());
             }
             println!("Network:     {}", c.network.mode.label());
+            if c.group.is_some() || !c.tags.is_empty() {
+                println!("Group/tags:  {}", group_and_tags(c));
+            }
+            if c.startup.autostart {
+                println!("Autostart:   at sign-in, order {}, after {} s", c.startup.order, c.startup.delay_secs);
+            }
+            if c.startup.on_host_shutdown != HostShutdown::Nothing {
+                println!("Host stops:  {}", c.startup.on_host_shutdown.label());
+            }
+            if c.auto_snapshot.is_enabled() {
+                let a = &c.auto_snapshot;
+                let every = if a.interval_hours > 0 { format!(", every {} h while running", a.interval_hours) } else { String::new() };
+                let start = if a.before_start { "before each start" } else { "no snapshot at start" };
+                println!("Auto snap:   {start}{every}, keep {}", a.keep);
+            }
             for (i, d) in c.disks.iter().enumerate() {
                 let size = std::fs::metadata(b.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or("missing".into());
                 let kind = if d.cdrom { "CD/DVD" } else { d.interface.id() };
@@ -719,8 +914,40 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::Set(a) => {
             let mut b = lib.find(&a.vm)?;
-            ensure_stopped(&b)?;
+            if !a.only_management() {
+                ensure_stopped(&b)?;
+            }
             let c = &mut b.config;
+            if let Some(g) = &a.group {
+                let g = g.trim();
+                let known = lib.groups();
+                // Keeps the spelling of an existing group; a new one is added to the list.
+                c.group = (!g.is_empty()).then(|| known.iter().find(|k| k.eq_ignore_ascii_case(g)).cloned().unwrap_or_else(|| g.to_string()));
+            }
+            if let Some(t) = &a.tag {
+                c.tags = vc_core::parse_tags(t);
+            }
+            if let Some(v) = a.autostart {
+                c.startup.autostart = v;
+            }
+            if let Some(v) = a.autostart_delay {
+                c.startup.delay_secs = v;
+            }
+            if let Some(v) = a.autostart_order {
+                c.startup.order = v;
+            }
+            if let Some(v) = a.on_host_shutdown {
+                c.startup.on_host_shutdown = v;
+            }
+            if let Some(v) = a.auto_snapshot {
+                c.auto_snapshot.before_start = v;
+            }
+            if let Some(v) = a.auto_snapshot_hours {
+                c.auto_snapshot.interval_hours = v;
+            }
+            if let Some(v) = a.auto_snapshot_keep {
+                c.auto_snapshot.keep = v;
+            }
             if let Some(n) = a.name {
                 c.name = n;
             }
@@ -804,12 +1031,23 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("{problem}");
             }
             b.save()?;
+            if let Some(g) = &b.config.group {
+                lib.add_group(g)?;
+            }
             println!("Saved.");
+            if a.autostart.is_some() {
+                if let Err(e) = vc_core::autostart::sync(&lib) {
+                    eprintln!("Warning: the Windows sign-in entry could not be updated: {e:#}");
+                }
+            }
         }
 
         Command::Start { vm, window, console } => {
             let b = lib.find(&vm)?;
-            let kind = backends.start(&b, &StartOptions { window })?;
+            let (kind, warning) = backends.start_noted(&b, &StartOptions { window })?;
+            if let Some(w) = warning {
+                eprintln!("{w}");
+            }
             println!("“{}” started ({}).", b.config.name, kind.label());
             if let Some(v) = runtime::summary(&b).and_then(|s| s.vnc) {
                 println!("VNC: {v}");
@@ -924,7 +1162,12 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 for (depth, s) in tree.ordered() {
                     let here = if tree.current == Some(s.id) { "  ← current state" } else { "" };
-                    let live = if s.is_live() { "  (with memory)" } else { "" };
+                    let live = match (s.is_live(), s.auto) {
+                        (true, true) => "  (with memory, automatic)",
+                        (true, false) => "  (with memory)",
+                        (false, true) => "  (automatic)",
+                        (false, false) => "",
+                    };
                     println!(
                         "{}{}  {}  {}{live}{here}",
                         "  ".repeat(depth),
@@ -955,6 +1198,11 @@ fn run(cli: Cli) -> Result<()> {
                 let s = snapshot::load(&b)?.find(&query)?.clone();
                 snapshot::delete(&b, s.id)?;
                 println!("Snapshot “{}” deleted.", s.name);
+            }
+            SnapshotCommand::Prune { vm } => {
+                let b = lib.find(&vm)?;
+                let gone = vc_core::autosnap::prune(&b)?;
+                println!("{} automatic snapshot{} deleted (keeping {}).", gone.len(), if gone.len() == 1 { "" } else { "s" }, b.config.auto_snapshot.keep);
             }
         },
 
@@ -1018,7 +1266,10 @@ fn run(cli: Cli) -> Result<()> {
                 b
             };
             if runtime::state(&bundle) == VmState::Stopped {
-                let kind = backends.start(&bundle, &StartOptions::default())?;
+                let (kind, warning) = backends.start_noted(&bundle, &StartOptions::default())?;
+                if let Some(w) = warning {
+                    eprintln!("{w}");
+                }
                 println!("“{}” started ({}).", bundle.config.name, kind.label());
             }
             if console {

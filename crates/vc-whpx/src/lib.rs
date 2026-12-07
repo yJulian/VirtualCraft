@@ -14,6 +14,8 @@ pub mod secureboot;
 pub mod vnc;
 #[cfg(windows)]
 mod vnc_host;
+mod autosnap;
+mod hostshutdown;
 #[cfg(windows)]
 pub mod keymap;
 #[cfg(windows)]

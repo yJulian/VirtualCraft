@@ -66,6 +66,12 @@ virtualcraft-cli snapshot list Alpine
 virtualcraft-cli snapshot restore Alpine "Clean install"
 virtualcraft-cli snapshot delete Alpine "Clean install"
 
+# Groups and tags, start with Windows, automatic snapshots (settings are also in the GUI)
+virtualcraft-cli set Alpine --group Work --tag "linux, dev"
+virtualcraft-cli list --group Work           # also: list --tag dev, group list|rename|delete
+virtualcraft-cli set Alpine --autostart true --autostart-delay 30 --on-host-shutdown save
+virtualcraft-cli set Alpine --auto-snapshot true --auto-snapshot-hours 6 --auto-snapshot-keep 5
+
 virtualcraft-cli --help                      # all commands: list, info, set, disk, screenshot, log, import, ...
 ```
 
