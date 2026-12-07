@@ -5,8 +5,8 @@
 //! the VMs with "Start when I sign in" in [`plan`] order. The entry exists
 //! exactly while at least one VM asks for it ([`sync`]). A portable
 //! installation (`virtualcraft.portable` next to the programs) is found by the
-//! CLI the same way as always; with `VIRTUALCRAFT_HOME` the variable is not
-//! carried over into the Run entry.
+//! CLI the same way as always; with `VIRTUALCRAFT_HOME` the entry carries the
+//! directory as `--home <dir>`.
 
 use std::path::{Path, PathBuf};
 
@@ -30,9 +30,23 @@ pub fn plan(mut bundles: Vec<VmBundle>) -> Vec<VmBundle> {
 }
 
 /// The command line for the Run entry. `conhost --headless` keeps the
-/// console program from flashing a window at sign-in.
-pub fn run_command(cli: &Path) -> String {
-    format!("conhost.exe --headless \"{}\" autostart", cli.display())
+/// console program from flashing a window at sign-in. With `home` (the
+/// library from `VIRTUALCRAFT_HOME`) the CLI is told to use that library.
+pub fn run_command(cli: &Path, home: Option<&Path>) -> String {
+    match home {
+        Some(h) => {
+            // A trailing backslash would escape the closing quote.
+            let h = h.display().to_string();
+            format!("conhost.exe --headless \"{}\" --home \"{}\" autostart", cli.display(), h.trim_end_matches('\\'))
+        }
+        None => format!("conhost.exe --headless \"{}\" autostart", cli.display()),
+    }
+}
+
+/// The library directory the entry has to carry: `VIRTUALCRAFT_HOME`, if set.
+/// (A portable installation is found through its marker next to the programs.)
+fn home_from_env() -> Option<PathBuf> {
+    std::env::var_os("VIRTUALCRAFT_HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
 /// `virtualcraft-cli` next to the running program.
@@ -98,7 +112,7 @@ pub fn sync(lib: &Library) -> Result<bool> {
 /// [`sync`] when it is already known whether any VM wants autostart.
 pub fn apply(wanted: bool) -> Result<bool> {
     if wanted {
-        let command = run_command(&cli_path()?);
+        let command = run_command(&cli_path()?, home_from_env().as_deref());
         if registered().as_deref() != Some(command.as_str()) {
             set_registered(Some(&command))?;
         }
@@ -129,7 +143,15 @@ mod tests {
 
     #[test]
     fn run_command_is_quoted() {
-        let c = run_command(Path::new(r"C:\Program Files\VC\virtualcraft-cli.exe"));
+        let cli = Path::new(r"C:\Program Files\VC\virtualcraft-cli.exe");
+        let c = run_command(cli, None);
         assert_eq!(c, r#"conhost.exe --headless "C:\Program Files\VC\virtualcraft-cli.exe" autostart"#);
+    }
+
+    #[test]
+    fn run_command_carries_the_library() {
+        let cli = Path::new(r"C:\VC\virtualcraft-cli.exe");
+        let c = run_command(cli, Some(Path::new(r"D:\My Library")));
+        assert_eq!(c, r#"conhost.exe --headless "C:\VC\virtualcraft-cli.exe" --home "D:\My Library" autostart"#);
     }
 }

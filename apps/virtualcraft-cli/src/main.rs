@@ -20,6 +20,9 @@ use vc_core::{
 #[derive(Parser)]
 #[command(name = "virtualcraft-cli", version, about = "VirtualCraft – VM management on the command line")]
 struct Cli {
+    /// Use the library in this directory (like the VIRTUALCRAFT_HOME variable)
+    #[arg(long, global = true, value_name = "DIR")]
+    home: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -627,6 +630,10 @@ fn absolute(p: &Path) -> Result<PathBuf> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Some(home) = &cli.home {
+        // Before anything reads the library location (and for child processes).
+        std::env::set_var("VIRTUALCRAFT_HOME", absolute(home)?);
+    }
     let mut lib = Library::open_default()?;
     let backends = Backends::new(&lib);
 
