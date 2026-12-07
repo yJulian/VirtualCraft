@@ -259,6 +259,71 @@ pub struct VmConfig {
     /// USB devices of the host that are passed through (see [UsbFilter]).
     #[serde(default, rename = "usb", skip_serializing_if = "Vec::is_empty")]
     pub usb: Vec<UsbFilter>,
+    /// Built-in VNC (RFB) server of the native VMM for remote access.
+    #[serde(default, skip_serializing_if = "Vnc::is_default")]
+    pub vnc: Vnc,
+}
+
+/// Remote access over VNC (native backend). The password is the VNC
+/// password; the protocol only uses its first 8 characters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Vnc {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address to listen on; empty means loopback only (`127.0.0.1`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen: String,
+    /// TCP port; 0 picks a free one starting at 5900.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub port: u16,
+    /// Without a password the server only starts on a loopback address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+fn is_zero(v: &u16) -> bool {
+    *v == 0
+}
+
+impl Vnc {
+    pub fn is_default(&self) -> bool {
+        *self == Vnc::default()
+    }
+
+    /// The configured listen address, loopback if empty.
+    pub fn listen_addr(&self) -> &str {
+        if self.listen.trim().is_empty() { "127.0.0.1" } else { self.listen.trim() }
+    }
+
+    /// True if only this machine can connect.
+    pub fn is_loopback(&self) -> bool {
+        self.listen_addr().parse::<std::net::IpAddr>().map(|a| a.is_loopback()).unwrap_or(false)
+    }
+
+    /// A fresh 8-character password (the most a VNC client sends).
+    pub fn generate_password() -> String {
+        const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        random_bytes().iter().take(8).map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()
+    }
+
+    /// Checks the settings; returns the reason a VNC server would not start.
+    pub fn problem(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        if self.listen_addr().parse::<std::net::IpAddr>().is_err() {
+            return Some(format!("VNC listen address '{}' is not an IP address", self.listen_addr()));
+        }
+        if !self.is_loopback() && self.password.is_empty() {
+            return Some("VNC on a non-loopback address needs a password".into());
+        }
+        None
+    }
+}
+
+/// 16 random bytes from the operating system (for passwords and challenges).
+pub fn random_bytes() -> [u8; 16] {
+    *Uuid::new_v4().as_bytes()
 }
 
 /// A host directory exposed to the guest as a virtio-fs file system.
@@ -289,6 +354,7 @@ impl VmConfig {
             disks: Vec::new(),
             shares: Vec::new(),
             usb: Vec::new(),
+            vnc: Vnc::default(),
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;
@@ -506,6 +572,21 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: VmConfig = toml::from_str(&text).unwrap();
         assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn vnc_section_is_skipped_by_default_and_validated() {
+        let mut cfg = VmConfig::new("Test", OsType::Linux);
+        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("vnc"));
+        cfg.vnc = Vnc { enabled: true, listen: "0.0.0.0".into(), port: 5905, password: "pw".into() };
+        let back: VmConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.vnc, cfg.vnc);
+        assert_eq!(cfg.vnc.problem(), None);
+        cfg.vnc.password.clear();
+        assert!(cfg.vnc.problem().is_some(), "no password on the network");
+        cfg.vnc.listen.clear();
+        assert_eq!(cfg.vnc.problem(), None, "loopback may go without");
+        assert_eq!(Vnc::generate_password().len(), 8);
     }
 
     #[test]

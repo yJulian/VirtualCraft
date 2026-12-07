@@ -76,6 +76,20 @@ impl Ports {
     }
 }
 
+/// Picks the port of a VM's own VNC server: the configured one (must be
+/// free) or the first free one from 5900 on, tested on the listen address.
+pub fn pick_vnc_port(vnc: &crate::config::Vnc) -> Result<u16> {
+    let addr = vnc.listen_addr().to_string();
+    let free = |p: u16| TcpListener::bind((addr.as_str(), p)).is_ok();
+    if vnc.port != 0 {
+        if !free(vnc.port) {
+            bail!("VNC port {} on {addr} is already in use", vnc.port);
+        }
+        return Ok(vnc.port);
+    }
+    (5900..6100).find(|p| free(*p)).context("no free VNC port")
+}
+
 pub fn serial_log_path(vm: &VmBundle) -> PathBuf {
     vm.runtime_dir().join(SERIAL_LOG)
 }
@@ -252,7 +266,11 @@ pub fn summary(vm: &VmBundle) -> Option<RuntimeSummary> {
         accelerator: info.accelerator,
         started: info.started,
         serial: format!("127.0.0.1:{}", info.serial_port),
-        vnc: info.vnc_port.map(|p| format!("127.0.0.1:{p}")),
+        vnc: info.vnc_port.map(|p| {
+            // Only the native VMM's own server can listen elsewhere.
+            let host = if info.backend == BackendKind::Native { vm.config.vnc.listen_addr() } else { "127.0.0.1" };
+            format!("{host}:{p}")
+        }),
     })
 }
 

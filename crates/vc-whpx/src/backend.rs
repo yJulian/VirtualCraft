@@ -126,8 +126,14 @@ impl Backend for NativeBackend {
             anyhow::bail!("{}", problems.join("\n"));
         }
         let program = self.vmm.clone().context("virtualcraft-vmm not found")?;
-        let ports = Ports::allocate(false)?;
-        let args = vec![
+        let mut ports = Ports::allocate(false)?;
+        if let Some(problem) = vm.config.vnc.problem() {
+            anyhow::bail!("{problem}");
+        }
+        if vm.config.vnc.enabled {
+            ports.vnc = Some(runtime::pick_vnc_port(&vm.config.vnc)?);
+        }
+        let mut args: Vec<std::ffi::OsString> = vec![
             "--bundle".into(),
             vm.root.clone().into_os_string(),
             "--qmp-port".into(),
@@ -137,6 +143,9 @@ impl Backend for NativeBackend {
             "--serial-port".into(),
             ports.serial.to_string().into(),
         ];
+        if let Some(vnc) = ports.vnc {
+            args.extend(["--vnc-port".into(), vnc.to_string().into()]);
+        }
         runtime::launch(
             vm,
             Launch {
