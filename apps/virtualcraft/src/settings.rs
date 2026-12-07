@@ -245,6 +245,12 @@ impl SettingsEditor {
                     ui.label("TPM");
                     ui.checkbox(&mut c.hardware.tpm, "TPM 2.0 (state kept in the VM bundle)");
                     ui.end_row();
+                    ui.label("Secure Boot");
+                    ui.add_enabled(
+                        c.hardware.firmware == Firmware::Uefi,
+                        egui::Checkbox::new(&mut c.hardware.secure_boot, "UEFI Secure Boot (native backend; changing it resets the UEFI boot entries)"),
+                    );
+                    ui.end_row();
                     ui.label("Sound");
                     ui.checkbox(&mut c.hardware.audio, "Intel HD Audio, output (native backend)");
                     ui.end_row();

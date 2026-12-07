@@ -18,7 +18,7 @@ use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
 use crate::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
-use crate::{firmware, keymap, native_disk_format, png, usb_host};
+use crate::{firmware, keymap, native_disk_format, png, secureboot, usb_host};
 
 pub struct VmmArgs {
     pub bundle: PathBuf,
@@ -151,13 +151,25 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         None => {
             let fw = firmware::locate().with_context(firmware::missing_hint)?;
             let vars_path = bundle.nvram_dir().join("efivars.fd");
-            if !vars_path.exists() {
+            let secure_boot = cfg.hardware.secure_boot;
+            // Create the variable store; it is recreated when Secure Boot was switched
+            // (boot entries of the guest are lost).
+            let existing = vars_path.exists().then(|| std::fs::read(&vars_path)).transpose().context("read UEFI variable store")?;
+            if let Some(vars) = secureboot::reconcile(existing.as_deref(), &fw.vars_template()?, secure_boot)? {
+                if existing.is_some() {
+                    eprintln!("Secure Boot setting changed: UEFI variable store recreated (boot entries reset)");
+                }
                 std::fs::create_dir_all(bundle.nvram_dir())?;
-                std::fs::write(&vars_path, fw.vars_template()?).context("create UEFI variable store")?;
+                std::fs::write(&vars_path, vars).context("create UEFI variable store")?;
             }
-            eprintln!("UEFI-Firmware: {}", fw.describe());
+            eprintln!("UEFI-Firmware: {}{}", fw.describe(), if secure_boot { " (Secure Boot)" } else { "" });
+            let code = if secure_boot {
+                fw.secure_boot_code()?.context("this UEFI firmware has no Secure Boot build (OVMF_CODE.secboot.fd)")?
+            } else {
+                fw.code().context("read UEFI firmware")?
+            };
             BootSpec::Uefi {
-                code: fw.code().context("read UEFI firmware")?,
+                code,
                 vars: std::fs::read(&vars_path).context("read UEFI variable store")?,
                 vars_path,
             }

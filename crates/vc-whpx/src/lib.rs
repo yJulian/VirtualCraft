@@ -10,6 +10,7 @@
 
 pub mod backend;
 pub mod firmware;
+pub mod secureboot;
 pub mod vnc;
 #[cfg(windows)]
 mod vnc_host;

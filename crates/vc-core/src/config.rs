@@ -361,6 +361,7 @@ impl VmConfig {
             cfg.hardware.firmware = Firmware::Uefi;
             // Windows 11 requires a TPM 2.0.
             cfg.hardware.tpm = true;
+            cfg.hardware.secure_boot = true;
             // Inbox driver in every Windows version, emulated by both backends.
             cfg.network.model = NicModel::E1000;
         }
@@ -421,6 +422,10 @@ pub struct Hardware {
     /// TPM 2.0 for the guest (state in `nvram/tpm2.json`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tpm: bool,
+    /// UEFI Secure Boot (native backend: OVMF with Microsoft keys enrolled; Hyper-V decides by guest OS).
+    /// Changing it recreates the UEFI variables (boot entries are reset).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure_boot: bool,
     /// Intel HD Audio with a line-out codec (native VMM; output only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio: bool,
@@ -451,6 +456,7 @@ impl Default for Hardware {
             cpu_model: None,
             gpu: GpuMode::None,
             tpm: false,
+            secure_boot: false,
             audio: false,
             audio_input: false,
             usb_xhci: false,
