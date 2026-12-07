@@ -508,6 +508,8 @@ pub struct GuestClipboard {
     pub serial: u64,
     pub text: String,
     pub supported: bool,
+    /// The guest's last change was an image (fetch it with `get_image`), not the text.
+    pub image_latest: bool,
 }
 
 impl ClipboardLink {
@@ -523,7 +525,21 @@ impl ClipboardLink {
             serial: r["serial"].as_u64().unwrap_or(0),
             text: r["text"].as_str().unwrap_or_default().to_string(),
             supported: r["supported"].as_bool().unwrap_or(false),
+            image_latest: r["latest"].as_str() == Some("image"),
         })
+    }
+
+    /// The guest's clipboard image as a PNG file.
+    pub fn get_image(&mut self) -> Result<Vec<u8>> {
+        let r = self.qmp.execute("vc-clipboard-get", Some(json!({ "format": "image" })))?;
+        crate::base64::decode(r["png"].as_str().unwrap_or_default()).context("clipboard image is not base64")
+    }
+
+    /// Puts an image (a PNG file) on the guest clipboard; false if the guest cannot take it yet.
+    pub fn set_image(&mut self, png: &[u8]) -> Result<bool> {
+        let args = json!({ "format": "image", "png": crate::base64::encode(png) });
+        let r = self.qmp.execute("vc-clipboard-set", Some(args))?;
+        Ok(r["supported"].as_bool().unwrap_or(false))
     }
 
     /// Puts text on the guest clipboard; false if the guest cannot take it yet.

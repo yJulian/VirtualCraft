@@ -214,6 +214,23 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
+    // VC_CLIP_IMAGE=<seconds>:<png path>: put an image on the guest clipboard then
+    // (and report every 5 s what image the guest has copied, if any).
+    if let Some((secs, path)) = env("VC_CLIP_IMAGE").as_deref().and_then(|v| v.split_once(':')) {
+        let (secs, path): (u64, String) = (secs.parse()?, path.into());
+        let current = current.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            let Some(vm) = current.lock().unwrap().clone() else { return };
+            let png = std::fs::read(&path).unwrap_or_default();
+            eprintln!("[Clipboard image {path} ({} bytes): taken {}]", png.len(), vm.clipboard_set_image(&png));
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let (latest, png) = vm.clipboard_image_get();
+                eprintln!("[Guest clipboard image: {} bytes, latest {latest}, serial {}]", png.len(), vm.clipboard_get().0);
+            }
+        });
+    }
     if let Some((secs, path)) = env("VC_SAVE").as_deref().and_then(|v| v.split_once(':')) {
         let (secs, path): (u64, String) = (secs.parse()?, path.into());
         let current = current.clone();

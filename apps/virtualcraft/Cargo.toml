@@ -7,10 +7,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 chrono.workspace = true
 directories.workspace = true
 eframe.workspace = true
+png = "0.18"
 raw-window-handle = "0.6"
 rfd.workspace = true
 uuid.workspace = true
@@ -26,6 +27,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_OpenGL",
     "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
 ] }

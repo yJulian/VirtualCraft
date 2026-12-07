@@ -7,6 +7,8 @@ use std::time::Duration;
 mod clipboard;
 #[path = "files.rs"]
 mod files;
+#[path = "image.rs"]
+mod image;
 
 // ---------------------------------------------------------------------------
 // Backdoor and message channels (open-vm-tools lib/message)
@@ -366,6 +368,7 @@ fn handle(command: &str) -> String {
                 "ERROR Clipboard busy".into()
             }
         }
+        "vc.clipboard.imgpush" => clipboard::image_piece(command),
         "Resolution_Set" | "DisplayTopology_Set" => match parse_size(command) {
             Some((w, h)) => match set_resolution(w, h) {
                 Ok(()) => {
