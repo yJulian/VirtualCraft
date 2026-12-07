@@ -107,9 +107,13 @@ Conventions for everyone working on this:
 ### 9. Audio and USB
 * **Audio**: Intel HDA controller (ICH6, 8086:2668) + a simple output codec
   (like QEMU's `hda-output`: one DAC, line out), 44.1/48 kHz 16-bit stereo
-  output via WASAPI shared mode (`windows` crate). Input later. Config
-  `hardware.audio: bool` (default on for graphical VMs created by the
-  wizard). `vc-whpx/src/hda.rs` + `audio_out.rs`.
+  output via WASAPI shared mode (`windows` crate). The codec is duplex (like
+  `hda-duplex`): the ADC behind a mic-in pin gets the host's default
+  microphone through WASAPI capture (`audio_in.rs`, opened only while the
+  guest records; silence otherwise). Config `hardware.audio: bool` (default
+  on for graphical VMs created by the wizard) and `hardware.audio_input: bool`
+  (default off for privacy; CLI `set --audio-input on|off`).
+  `vc-whpx/src/hda.rs` + `audio_out.rs` + `audio_in.rs`.
 * **USB passthrough** (second step, own work package): xHCI controller
   (needed for USB 2/3 devices; UHCI tablet stays) + host access through
   **UsbDk** (loaded dynamically, like Npcap). GUI: USB menu in the display
