@@ -36,3 +36,10 @@ OVMF does not enforce it). Releasing the driver for normal use needs Microsoft a
 The driver writes progress and errors to the VMM's debug console port (0x402). Start the VM with the
 environment variable `VC_BIOS_LOG=1` to see them in `.runtime\process.log` of the VM bundle. The agent logs
 to `%TEMP%\vc-agent.log` in the guest.
+## Memory ballooning
+
+New VMs get a virtio-balloon device (Settings > Hardware > Memory balloon) so the guest can give unused memory
+back to the host (`virtualcraft-cli balloon <vm> 2G`, QMP `balloon`) and, with free page reporting, by itself.
+Linux guests have the driver built in. Windows needs the **balloon driver of virtio-win** (`Balloon\<os>\amd64`
+on the virtio-win ISO, install `blnsvr.exe` as service to get memory statistics): without it the device
+stays idle and costs nothing. The Windows driver supports inflate/deflate and statistics, not free page reporting.

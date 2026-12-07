@@ -54,6 +54,7 @@ use crate::svga::{RamFb, SharedRamFb, VmwareSvga};
 use crate::vga::{self, DispiPorts, LegacyVga, StdVga, VgaPorts, VgaWindow};
 use vc_core::Rect;
 use crate::vmstate::DiskSlot;
+use crate::virtio::balloon::{Balloon, BalloonHandle};
 use crate::virtio::blk::Block;
 use crate::virtio::fs::Fs;
 use crate::virtio::net::{Net, RxQueue};
@@ -145,6 +146,8 @@ pub struct VmSpec {
     pub tpm: Option<TpmSpec>,
     /// Shared host folders (one virtio-fs device each).
     pub shares: Vec<ShareSpec>,
+    /// virtio-balloon; the flag turns free page reporting on.
+    pub balloon: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +223,8 @@ const MAX_DISKS: usize = 16;
 const SLOT_AHCI: u8 = 0x1F;
 /// xHCI controller (above the virtio disk slots, below the NVMe functions).
 const SLOT_XHCI: u8 = 0x16;
+/// virtio-balloon, just below the xHCI controller.
+pub(crate) const SLOT_BALLOON: u8 = 0x15;
 /// NVMe controllers occupy the slots below the AHCI function.
 const SLOT_FIRST_NVME: u8 = 0x18;
 const MAX_NVME: usize = (SLOT_AHCI - SLOT_FIRST_NVME) as usize;
@@ -304,6 +309,7 @@ pub struct Vm {
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// Media slots of the CD/DVD drives (see `change_media`).
     cd_media: Vec<crate::ata::MediaSlot>,
+    balloon: Option<BalloonHandle>,
 }
 
 struct NetHandle {
@@ -576,7 +582,7 @@ impl Vm {
         for share in &spec.shares {
             let slot = virtio_slot;
             virtio_slot += 1;
-            anyhow::ensure!(slot < SLOT_XHCI, "too many PCI devices for the shared folders");
+            anyhow::ensure!(slot < SLOT_BALLOON, "too many PCI devices for the shared folders");
             let fs = Fs::new(&share.tag, &share.path, share.read_only)
                 .with_context(|| format!("shared folder {}", share.path.display()))?;
             let transport = VirtioPci::new(
@@ -587,6 +593,17 @@ impl Vm {
             );
             slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
         }
+        let balloon = spec.balloon.map(|reporting| {
+            let (dev, shared) = Balloon::new(spec.memory_mib << 20, reporting, mem.clone());
+            let transport = Arc::new(Mutex::new(VirtioPci::new(
+                Box::new(dev),
+                mem.clone(),
+                partition.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(SLOT_BALLOON, 0))),
+            )));
+            slots.push(PciSlot { devfn: SLOT_BALLOON << 3, dev: transport.clone() });
+            BalloonHandle::new(shared, transport)
+        });
         if !sata.is_empty() || uefi {
             // Firmware boots always find a SATA controller (like real boards),
             // even without drives.
@@ -793,7 +810,13 @@ impl Vm {
             shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,
             threads: Mutex::new(Vec::new()),
             cd_media,
+            balloon,
         }))
+    }
+
+    /// The virtio-balloon of this VM (`None`: disabled in the configuration).
+    pub fn balloon(&self) -> Option<&BalloonHandle> {
+        self.balloon.as_ref()
     }
 
     /// The VM has an xHCI controller that takes passthrough devices.

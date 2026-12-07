@@ -159,6 +159,48 @@ pub struct VmCounters {
     pub net_rx_packets: u64,
     pub net_tx_bytes: u64,
     pub net_tx_packets: u64,
+    /// Balloon device of the VM, if it has one.
+    pub balloon: Option<BalloonInfo>,
+}
+
+/// Balloon figures of c-stats: what the host asked for and what the
+/// guest reports about its own memory (stats queue; missing until the
+/// guest driver answered).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BalloonInfo {
+    /// Memory size the guest was asked to shrink to.
+    pub target_bytes: u64,
+    /// Memory the guest has left after ballooning.
+    pub actual_bytes: u64,
+    /// Bytes given back to Windows so far (balloon and free page reporting).
+    pub released_bytes: u64,
+    pub mem_total: Option<u64>,
+    pub mem_free: Option<u64>,
+    pub mem_available: Option<u64>,
+    pub caches: Option<u64>,
+}
+
+impl BalloonInfo {
+    fn from_json(v: &Value) -> Self {
+        let n = |k: &str| v.get(k).and_then(Value::as_u64);
+        let s = |k: &str| v.get("stats").and_then(|s| s.get(k)).and_then(Value::as_u64);
+        BalloonInfo {
+            target_bytes: n("target_bytes").unwrap_or(0),
+            actual_bytes: n("actual_bytes").unwrap_or(0),
+            released_bytes: n("released_bytes").unwrap_or(0),
+            mem_total: s("mem_total"),
+            mem_free: s("mem_free"),
+            mem_available: s("mem_available"),
+            caches: s("caches"),
+        }
+    }
+
+    /// Memory the guest's programs use, as the guest sees it: total minus
+    /// what is available without swapping (or, lacking that, minus the free memory).
+    pub fn guest_used(&self) -> Option<u64> {
+        let total = self.mem_total?;
+        Some(total.saturating_sub(self.mem_available.or(self.mem_free)?))
+    }
 }
 
 impl VmCounters {
@@ -183,6 +225,7 @@ impl VmCounters {
             net_rx_packets: n("net_rx_packets")?,
             net_tx_bytes: n("net_tx_bytes")?,
             net_tx_packets: n("net_tx_packets")?,
+            balloon: v.get("balloon").map(BalloonInfo::from_json),
         })
     }
 
@@ -296,6 +339,8 @@ pub struct Sampler {
     pub net_available: bool,
     /// CPU, disk and network come from the VMM, not from process totals.
     pub from_vmm: bool,
+    /// Latest balloon figures (native backend with a balloon device).
+    pub balloon: Option<BalloonInfo>,
     qmp: Option<Qmp>,
     prev: Option<Raw>,
     pid: u32,
@@ -303,7 +348,7 @@ pub struct Sampler {
 
 impl Default for Sampler {
     fn default() -> Self {
-        Sampler { history: Ring::new(HISTORY), net_available: false, from_vmm: false, qmp: None, prev: None, pid: 0 }
+        Sampler { history: Ring::new(HISTORY), net_available: false, from_vmm: false, balloon: None, qmp: None, prev: None, pid: 0 }
     }
 }
 
@@ -317,6 +362,7 @@ impl Sampler {
         let vm = (info.backend == BackendKind::Native).then(|| self.query_vmm(info.qmp_port)).flatten();
         self.from_vmm = vm.is_some();
         self.net_available = vm.is_some();
+        self.balloon = vm.as_ref().and_then(|v| v.balloon.clone());
         let cur = Raw { at: Instant::now(), vm, process: process_metrics(info.pid) };
         if let Some(prev) = self.prev.replace(cur.clone()) {
             // The VMM's own CPU count is authoritative when we have it.
@@ -410,6 +456,21 @@ mod tests {
         let c = VmCounters::from_json(&v).unwrap();
         assert_eq!((c.vcpu_run_ns, c.net_tx_bytes, c.cpus), (7, 7, 2));
         assert!(VmCounters::from_json(&serde_json::json!({})).is_err());
+        assert_eq!(c.balloon, None);
+    }
+
+    #[test]
+    fn parses_balloon_stats() {
+        let v = serde_json::json!({
+            "uptime_ms": 5, "cpus": 2, "memory_bytes": 1024, "vcpu_run_ns": [],
+            "disk_read_bytes": 0, "disk_write_bytes": 0, "disk_read_ops": 0, "disk_write_ops": 0,
+            "net_rx_bytes": 0, "net_rx_packets": 0, "net_tx_bytes": 0, "net_tx_packets": 0,
+            "balloon": { "target_bytes": 800, "actual_bytes": 900, "stats": { "mem_total": 1000, "mem_free": 100, "mem_available": 400 } }
+        });
+        let b = VmCounters::from_json(&v).unwrap().balloon.unwrap();
+        assert_eq!((b.target_bytes, b.actual_bytes, b.guest_used()), (800, 900, Some(600)));
+        // without the stats queue nothing is known about the guest
+        assert_eq!(BalloonInfo::from_json(&serde_json::json!({ "target_bytes": 1 })).guest_used(), None);
     }
 
     #[cfg(windows)]

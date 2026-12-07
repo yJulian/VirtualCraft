@@ -309,6 +309,17 @@ pub fn resume(vm: &VmBundle) -> Result<()> {
     control(vm)?.execute("cont", None).map(drop)
 }
 
+/// Asks the guest of a running VM to shrink to `bytes` of memory (QMP `balloon`).
+pub fn set_balloon(vm: &VmBundle, bytes: u64) -> Result<()> {
+    control(vm)?.execute("balloon", Some(json!({ "value": bytes }))).map(drop)
+}
+
+/// Balloon figures of a running native VM (the `balloon` part of `vc-stats`).
+pub fn balloon_info(vm: &VmBundle) -> Result<crate::stats::BalloonInfo> {
+    let reply = control(vm)?.execute("vc-stats", None)?;
+    Ok(crate::stats::VmCounters::from_json(&reply)?.balloon.context("the VM has no balloon device")?)
+}
+
 /// Takes a live snapshot of a running VM through its VM process (native
 /// backend: memory and device state included); returns the snapshot ID.
 pub fn live_snapshot(vm: &VmBundle, name: &str) -> Result<String> {

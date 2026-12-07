@@ -61,6 +61,8 @@ fn main() -> anyhow::Result<()> {
             audio: env("VC_AUDIO").is_some(),
             audio_input: env("VC_AUDIO_INPUT").is_some(),
             usb_xhci: false,
+            // VC_BALLOON=1: virtio-balloon with free page reporting, 0: balloon only
+            balloon: env("VC_BALLOON").map(|v| v != "0"),
             windows_guest: false,
             // VC_TPM=1: volatile TPM, VC_TPM=<file>: TPM state kept in that file
             shares: Vec::new(),

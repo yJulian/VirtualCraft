@@ -25,10 +25,14 @@ extern "system" {
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     pub fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
     pub fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+    /// Drops the pages of a committed range from the working set; the range
+    /// stays committed and mapped. Returns 0 on success, else a Win32 error.
+    pub fn DiscardVirtualMemory(addr: *mut c_void, size: usize) -> u32;
 }
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
+pub const MEM_RESET: u32 = 0x8_0000;
 pub const MEM_RELEASE: u32 = 0x8000;
 pub const PAGE_READWRITE: u32 = 0x04;
 

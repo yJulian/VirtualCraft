@@ -77,6 +77,12 @@ enum Command {
     Pause { vm: String },
     Resume { vm: String },
     Reset { vm: String },
+    /// Shows the memory balloon of a running VM, or asks its guest to shrink
+    /// to a size (e.g. 1G); max gives all memory back to the guest
+    Balloon {
+        vm: String,
+        size: Option<String>,
+    },
     /// Connects to the serial console (exit: Ctrl+] or F12)
     Console { vm: String },
     /// Saves a screenshot of the display (.png or .ppm)
@@ -295,6 +301,9 @@ struct SetArgs {
     /// UEFI Secure Boot on or off (native backend; recreates the UEFI variables, boot entries are reset)
     #[arg(long, value_parser = parse_on_off)]
     secure_boot: Option<bool>,
+    /// Memory balloon (the guest returns unused memory to the host) on or off
+    #[arg(long, value_parser = parse_on_off)]
+    balloon: Option<bool>,
     #[arg(long)]
     headless: bool,
     #[arg(long)]
@@ -361,6 +370,7 @@ impl SetArgs {
             && self.tpm.is_none()
             && self.audio_input.is_none()
             && self.secure_boot.is_none()
+            && self.balloon.is_none()
             && self.vnc.is_none()
             && self.vnc_listen.is_none()
             && self.vnc_port.is_none()
@@ -868,6 +878,11 @@ fn run(cli: Cli) -> Result<()> {
                 let pw = if c.vnc.password.is_empty() { "no password".to_string() } else { format!("password {}", c.vnc.password) };
                 println!("VNC server:  {}:{port}, {pw}", c.vnc.listen_addr());
             }
+            println!("Balloon:     {}", match (c.hardware.balloon, c.hardware.free_page_reporting) {
+                (false, _) => "off",
+                (true, true) => "on, free page reporting",
+                (true, false) => "on",
+            });
             if let Some(k) = &c.boot.kernel {
                 println!("Kernel:      {}", k.display());
             }
@@ -1002,6 +1017,9 @@ fn run(cli: Cli) -> Result<()> {
                     eprintln!("note: the UEFI variables are recreated at the next start (boot entries reset)");
                 }
             }
+            if let Some(on) = a.balloon {
+                c.hardware.balloon = on;
+            }
             if a.headless {
                 c.display.mode = DisplayMode::Headless;
             }
@@ -1070,6 +1088,26 @@ fn run(cli: Cli) -> Result<()> {
         Command::Pause { vm } => runtime::pause(&lib.find(&vm)?)?,
         Command::Resume { vm } => runtime::resume(&lib.find(&vm)?)?,
         Command::Reset { vm } => runtime::reset(&lib.find(&vm)?)?,
+        Command::Balloon { vm, size } => {
+            let b = lib.find(&vm)?;
+            if let Some(size) = size {
+                let bytes = if size.eq_ignore_ascii_case("max") {
+                    b.config.hardware.memory_mib << 20
+                } else {
+                    parse_size(&size).map_err(anyhow::Error::msg)?
+                };
+                runtime::set_balloon(&b, bytes)?;
+            }
+            let info = runtime::balloon_info(&b)?;
+            println!("Assigned:    {}", format_size(b.config.hardware.memory_mib << 20));
+            println!("Target:      {}", format_size(info.target_bytes));
+            println!("Guest has:   {}  (the guest follows the target within a few seconds)", format_size(info.actual_bytes));
+            println!("Given back:  {}  (total released to Windows)", format_size(info.released_bytes));
+            match info.guest_used() {
+                Some(used) => println!("Guest uses:  {} of {}", format_size(used), format_size(info.mem_total.unwrap_or_default())),
+                None => println!("Guest uses:  unknown (no statistics from the guest driver yet)"),
+            }
+        }
         Command::Console { vm } => console::attach(&lib.find(&vm)?)?,
         Command::Screenshot { vm, output } => {
             runtime::screenshot(&lib.find(&vm)?, &output)?;

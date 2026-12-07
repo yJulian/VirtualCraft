@@ -291,6 +291,17 @@ impl SettingsEditor {
                         egui::Checkbox::new(&mut c.hardware.audio_input, "Pass the host microphone to the guest (off by default for privacy)"),
                     );
                     ui.end_row();
+                    ui.label("Memory balloon").on_hover_text(
+                        "virtio-balloon: the guest can give memory back to Windows (Linux has the driver built in; Windows needs the virtio-win balloon driver)",
+                    );
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut c.hardware.balloon, "Return unused guest memory to the host (native backend)");
+                        ui.add_enabled(
+                            c.hardware.balloon,
+                            egui::Checkbox::new(&mut c.hardware.free_page_reporting, "Free page reporting (the guest reports free memory by itself)"),
+                        );
+                    });
+                    ui.end_row();
                     ui.label("Display");
                     combo!(ui, "set-display", c.display.mode, DisplayMode);
                     ui.end_row();

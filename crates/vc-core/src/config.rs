@@ -570,6 +570,22 @@ pub struct Hardware {
     /// xHCI (USB 3) controller for passthrough devices; implied by [[usb]].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usb_xhci: bool,
+    /// virtio-balloon (native VMM): the guest gives memory back to the host on
+    /// request. Off for VMs saved before it existed, on for new ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub balloon: bool,
+    /// Free page reporting of the balloon: the guest tells the host which
+    /// pages are free, so they leave the host working set by themselves.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub free_page_reporting: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 fn is_default_gpu(g: &GpuMode) -> bool {
@@ -594,6 +610,8 @@ impl Default for Hardware {
             audio: false,
             audio_input: false,
             usb_xhci: false,
+            balloon: true,
+            free_page_reporting: true,
         }
     }
 }

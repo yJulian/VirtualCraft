@@ -25,6 +25,7 @@ struct Published {
     history: Vec<Sample>,
     from_vmm: bool,
     net_available: bool,
+    balloon: Option<vc_core::stats::BalloonInfo>,
 }
 
 struct Entry {
@@ -59,9 +60,9 @@ impl Usage {
         let sampler = entry.sampler.clone();
         drop(entries);
 
-        let Published { history, from_vmm, net_available } = {
+        let Published { history, from_vmm, net_available, balloon } = {
             let p = sampler.lock().unwrap();
-            Published { history: p.history.clone(), from_vmm: p.from_vmm, net_available: p.net_available }
+            Published { history: p.history.clone(), from_vmm: p.from_vmm, net_available: p.net_available, balloon: p.balloon.clone() }
         };
 
         let memory_total = vm.config.hardware.memory_mib << 20;
@@ -91,7 +92,12 @@ impl Usage {
 
             // The VM process holds the guest RAM plus the VMM itself, so it
             // can be more than the VM was given.
-            let memory = format!("{} process · {} assigned", format_size(last.memory_bytes), format_size(memory_total));
+            // With a balloon driver in the guest, its own view of the memory in use.
+            let guest_used = balloon.as_ref().and_then(|b| b.guest_used());
+            let memory = match guest_used {
+                Some(used) => format!("{} in use (guest) · {} process · {} assigned", format_size(used), format_size(last.memory_bytes), format_size(memory_total)),
+                None => format!("{} process · {} assigned", format_size(last.memory_bytes), format_size(memory_total)),
+            };
             let disk = format!("R {}  W {}", rate(last.disk_read_bps), rate(last.disk_write_bps));
             let net = if net_available { format!("in {}  out {}", rate(last.net_rx_bps), rate(last.net_tx_bps)) } else { "not available".into() };
             let cpu_text = format!("{:.0} %", last.cpu_percent);
@@ -138,6 +144,7 @@ fn spawn_sampler(ctx: &egui::Context, vm: &VmBundle) -> Entry {
                     history: local.history.iter().copied().collect(),
                     from_vmm: local.from_vmm,
                     net_available: local.net_available,
+                    balloon: local.balloon.clone(),
                 };
                 ctx.request_repaint();
             }
