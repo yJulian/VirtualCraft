@@ -9,13 +9,16 @@ use vc_core::VmBundle;
 
 use crate::vm::Vm;
 use crate::vmm::CurrentVm;
-use crate::vnc::{self, Frame, VncHost, VncOptions};
+use crate::vnc::{self, CursorImage, Frame, VncHost, VncOptions};
 use crate::keymap;
 
 struct Host {
     current: CurrentVm,
     /// Last pointer position in guest pixels, for the PS/2 fallback.
     ps2: Mutex<(f64, f64)>,
+    /// Clipboard serial of the guest's latest text: the serial also grows for
+    /// images, which VNC can't carry, and then the old text must not be resent.
+    text_serial: Mutex<u64>,
 }
 
 impl Host {
@@ -26,8 +29,21 @@ impl Host {
 
 impl VncHost for Host {
     fn frame(&self) -> Option<Frame> {
-        let (width, height, rgba) = self.vm()?.framebuffer_rgba()?;
-        Some(Frame { width, height, rgba })
+        // The cursor goes along as a shape, the server draws it where a client wants that.
+        let vm = self.vm()?;
+        let (width, height, rgba) = vm.framebuffer_rgba_with_cursor(false)?;
+        let cursor = vm.cursor_state().map(|c| CursorImage {
+            visible: c.visible,
+            x: c.x,
+            y: c.y,
+            width: c.width,
+            height: c.height,
+            hot_x: c.hot_x,
+            hot_y: c.hot_y,
+            serial: c.serial,
+            rgba: c.rgba,
+        });
+        Some(Frame { width, height, rgba, cursor })
     }
 
     fn key(&self, qcode: &str, down: bool) {
@@ -57,6 +73,24 @@ impl VncHost for Host {
             vm.clipboard_set(text);
         }
     }
+
+    fn resize(&self, width: u32, height: u32) -> bool {
+        self.vm().is_some_and(|vm| vm.request_resolution(width, height))
+    }
+
+    fn clipboard_serial(&self) -> u64 {
+        let Some(vm) = self.vm() else { return 0 };
+        let serial = vm.clipboard_serial();
+        let mut text_serial = self.text_serial.lock().unwrap();
+        if !vm.clipboard_image_latest() {
+            *text_serial = serial;
+        }
+        *text_serial
+    }
+
+    fn clipboard_text(&self) -> String {
+        self.vm().map(|vm| vm.clipboard_get().1).unwrap_or_default()
+    }
 }
 
 /// Starts the VNC server for this VM on `port`, as configured in `[vnc]`.
@@ -71,7 +105,7 @@ pub(crate) fn start(current: CurrentVm, bundle: &VmBundle, port: u16) -> Result<
     let auth = if password.is_some() { "password" } else { "no password, loopback only" };
     vnc::serve(
         listener,
-        Arc::new(Host { current, ps2: Mutex::new((0.0, 0.0)) }),
+        Arc::new(Host { current, ps2: Mutex::new((0.0, 0.0)), text_serial: Mutex::new(0) }),
         VncOptions { name: bundle.config.name.clone(), password },
     )?;
     eprintln!("VNC: listening on {addr}:{port} ({auth})");

@@ -1037,6 +1037,11 @@ impl VmwareSvga {
 
     /// Current picture as RGBA (independent of the incremental updates).
     pub fn snapshot(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.snapshot_with_cursor(true)
+    }
+
+    /// [`Self::snapshot`], the hardware cursor drawn in or left out.
+    pub fn snapshot_with_cursor(&mut self, cursor: bool) -> Option<(u32, u32, Vec<u8>)> {
         let (width, height, rgba) = if let Some(t) = self.gb.primary() {
             let mut rgba = vec![0u8; t.width as usize * t.height as usize * 4];
             self.gb.read_rect(&t, &*self.mem, (0, 0, t.width, t.height), &mut rgba);
@@ -1048,7 +1053,7 @@ impl VmwareSvga {
             return self.ramfb_picture().or_else(|| self.vga.snapshot());
         };
         let mut screen = Screen { width, height, rgba };
-        if let Some(c) = self.cursor_rect(width, height) {
+        if let Some(c) = self.cursor_rect(width, height).filter(|_| cursor) {
             self.draw_cursor(&mut screen, c);
         }
         Some((screen.width, screen.height, screen.rgba))
