@@ -564,6 +564,31 @@ impl DropStatus {
     pub fn running(&self) -> bool {
         self.state == "running"
     }
+
+    fn what(&self) -> String {
+        format!("{} file{}", self.files, if self.files == 1 { "" } else { "s" })
+    }
+
+    /// Progress line of a running drop (GUI status bar and CLI).
+    pub fn progress_text(&self) -> String {
+        use crate::units::format_size;
+        if self.total > 0 && self.sent < self.total {
+            format!("Copying {} into the VM: {} of {}", self.what(), format_size(self.sent), format_size(self.total))
+        } else {
+            format!("Dropping {} into the VM …", self.what())
+        }
+    }
+
+    /// Outcome of a finished drop: the success note or the error text.
+    pub fn outcome(&self) -> std::result::Result<String, String> {
+        use crate::units::format_size;
+        match self.state.as_str() {
+            "done" if self.message.is_empty() => Ok(format!("{} ({}) dropped into the VM", self.what(), format_size(self.total))),
+            "done" => Ok(format!("{} dropped into the VM. {}", self.what(), self.message)),
+            "failed" => Err(if self.message.is_empty() { "unknown error".into() } else { self.message.clone() }),
+            _ => Err("the drop did not start".into()),
+        }
+    }
 }
 
 impl DropLink {
@@ -583,6 +608,37 @@ impl DropLink {
     pub fn status(&mut self) -> Result<DropStatus> {
         Ok(DropStatus::parse(&self.qmp.execute("vc-drop-status", None)?))
     }
+}
+
+/// State of the host microphone passed to the guest (`vc-audio-input`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MicState {
+    /// The VM has microphone input at all (`hardware.audio_input`).
+    pub available: bool,
+    /// Runtime mute: the guest gets silence and the host device stays closed.
+    pub muted: bool,
+    /// The guest is recording right now.
+    pub recording: bool,
+}
+
+impl MicState {
+    pub fn parse(r: &serde_json::Value) -> Self {
+        let b = |k: &str| r[k].as_bool().unwrap_or(false);
+        MicState { available: b("available"), muted: b("muted"), recording: b("recording") }
+    }
+
+    /// The host capture device is open (the Windows microphone indicator is on).
+    pub fn host_in_use(&self) -> bool {
+        self.available && self.recording && !self.muted
+    }
+}
+
+/// Reads the microphone state, or mutes/unmutes first (`muted`: `Some`).
+pub fn mic_state(vm: &VmBundle, muted: Option<bool>) -> Result<MicState> {
+    let mut q = control(vm)?;
+    q.set_timeout(Duration::from_secs(5))?;
+    let args = muted.map(|m| json!({ "muted": m }));
+    Ok(MicState::parse(&q.execute("vc-audio-input", args)?))
 }
 
 /// Polls the picture with `screendump`.
@@ -757,6 +813,27 @@ pub fn encode_ppm(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_status_messages() {
+        let mut s = DropStatus { state: "running".into(), sent: 1024, total: 4096, files: 2, message: String::new() };
+        assert!(s.progress_text().starts_with("Copying 2 files into the VM: "));
+        s.state = "done".into();
+        assert!(s.outcome().unwrap().starts_with("2 files ("));
+        s.state = "failed".into();
+        assert_eq!(s.outcome(), Err("unknown error".into()));
+        s.state = "idle".into();
+        assert_eq!(s.outcome(), Err("the drop did not start".into()));
+    }
+
+    #[test]
+    fn mic_state_parses() {
+        let s = MicState::parse(&json!({ "available": true, "muted": false, "recording": true }));
+        assert!(s.host_in_use());
+        let s = MicState::parse(&json!({ "available": true, "muted": true, "recording": true }));
+        assert!(!s.host_in_use());
+        assert_eq!(MicState::parse(&json!({ "available": false })), MicState::default());
+    }
 
     #[test]
     fn ppm_roundtrip() {

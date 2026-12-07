@@ -160,6 +160,8 @@ pub struct DisplayView {
     /// The ISO in the CD/DVD drive.
     iso: Option<PathBuf>,
     usb: crate::usb_menu::UsbMenu,
+    /// Only for VMs with microphone input.
+    mic: Option<crate::mic::MicButton>,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     input: Sender<Msg>,
@@ -209,6 +211,7 @@ impl DisplayView {
             notices: VecDeque::new(),
             iso: vm.config.boot.iso.clone(),
             usb: crate::usb_menu::UsbMenu::new(vm),
+            mic: crate::mic::MicButton::new(ctx, vm),
             shared,
             stop,
             input: tx,
@@ -433,6 +436,9 @@ impl DisplayView {
         if let Some(n) = self.usb.take_notice() {
             self.notices.push_back(n);
         }
+        if let Some(n) = self.mic.as_mut().and_then(|m| m.take_notice()) {
+            self.notices.push_back(n);
+        }
         self.notices.pop_front()
     }
 
@@ -572,6 +578,9 @@ impl DisplayView {
                 }
             });
             self.usb.menu(ui, &self.vm);
+            if let Some(mic) = &mut self.mic {
+                mic.button(ui);
+            }
             if ui.button("Full screen").on_hover_text(&format!("Show only the VM, on the whole screen ({FULLSCREEN_HOTKEY} to leave)")).clicked() {
                 self.fullscreen_request = true;
             }

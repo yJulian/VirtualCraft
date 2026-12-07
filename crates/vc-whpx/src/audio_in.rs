@@ -98,13 +98,48 @@ struct Shared {
     /// Time of the guest's last read; the device is only open while recent.
     last_use: Mutex<Option<Instant>>,
     stop: AtomicBool,
+    /// Runtime mute (not persisted): the guest gets silence and the host
+    /// device stays closed.
+    muted: AtomicBool,
     /// Frames captured from the device (reported at the end with VC_AUDIO_LOG).
     captured: AtomicU64,
 }
 
 impl Shared {
-    fn wanted(&self) -> bool {
+    /// The guest read recently, i.e. it is recording.
+    fn guest_recording(&self) -> bool {
         self.last_use.lock().unwrap().is_some_and(|t| t.elapsed() < IDLE)
+    }
+
+    /// The host device should be open.
+    fn wanted(&self) -> bool {
+        !self.muted.load(Ordering::Relaxed) && self.guest_recording()
+    }
+}
+
+/// Handle to mute the microphone and to ask whether it is in use; stays
+/// valid (and harmless) after the AudioIn is gone.
+#[derive(Clone)]
+pub struct MicControl(Arc<Shared>);
+
+impl MicControl {
+    pub fn set_muted(&self, muted: bool) {
+        self.0.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn muted(&self) -> bool {
+        self.0.muted.load(Ordering::Relaxed)
+    }
+
+    /// The guest is recording right now (also true while muted: it then
+    /// records silence).
+    pub fn recording(&self) -> bool {
+        self.0.guest_recording()
+    }
+
+    /// Reply of c-audio-input.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "available": true, "muted": self.muted(), "recording": self.recording() })
     }
 }
 
@@ -121,6 +156,7 @@ impl AudioIn {
             queue: Mutex::default(),
             last_use: Mutex::new(None),
             stop: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
             captured: AtomicU64::new(0),
         });
         let s = shared.clone();
@@ -153,6 +189,10 @@ impl AudioIn {
         });
         AudioIn { shared, worker: worker.ok() }
     }
+
+    pub fn control(&self) -> MicControl {
+        MicControl(self.shared.clone())
+    }
 }
 
 impl Default for AudioIn {
@@ -176,6 +216,11 @@ impl Drop for AudioIn {
 impl PcmSource for AudioIn {
     fn capture(&mut self, out: &mut [i16], rate: u32) {
         *self.shared.last_use.lock().unwrap() = Some(Instant::now());
+        if self.shared.muted.load(Ordering::Relaxed) {
+            out.fill(0);
+            *self.shared.queue.lock().unwrap() = Queue::default();
+            return;
+        }
         self.shared.queue.lock().unwrap().pull(out, rate);
     }
 }
@@ -300,6 +345,48 @@ mod tests {
         assert_eq!(out[0], 8192);
         assert_eq!(out[out.len() - 1], 0); // ran dry
         assert!(!q.primed);
+    }
+
+    fn test_shared() -> Arc<Shared> {
+        Arc::new(Shared {
+            queue: Mutex::default(),
+            last_use: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            captured: AtomicU64::new(0),
+        })
+    }
+
+    #[test]
+    fn mute_closes_the_device_but_keeps_recording_state() {
+        let s = test_shared();
+        let c = MicControl(s.clone());
+        assert!(!s.wanted() && !c.recording());
+        *s.last_use.lock().unwrap() = Some(Instant::now());
+        assert!(s.wanted() && c.recording() && !c.muted());
+        c.set_muted(true);
+        assert!(!s.wanted(), "muted: host device must not be opened");
+        assert!(c.recording(), "the guest still records (silence)");
+        assert_eq!(c.to_json(), serde_json::json!({ "available": true, "muted": true, "recording": true }));
+        c.set_muted(false);
+        assert!(s.wanted());
+        *s.last_use.lock().unwrap() = Some(Instant::now() - IDLE - Duration::from_millis(1));
+        assert!(!s.wanted() && !c.recording());
+    }
+
+    #[test]
+    fn muted_capture_is_silent_and_drops_queued_audio() {
+        let s = test_shared();
+        s.queue.lock().unwrap().push(48_000, &vec![0.5; 2400 * 2]);
+        let mut input = AudioIn { shared: s.clone(), worker: None };
+        let mut out = vec![1i16; 960];
+        input.capture(&mut out, 48_000);
+        assert_eq!(out[0], 16384);
+        MicControl(s.clone()).set_muted(true);
+        s.queue.lock().unwrap().push(48_000, &vec![0.5; 2400 * 2]);
+        input.capture(&mut out, 48_000);
+        assert!(out.iter().all(|&v| v == 0));
+        assert!(s.queue.lock().unwrap().frames.is_empty());
     }
 
     #[test]

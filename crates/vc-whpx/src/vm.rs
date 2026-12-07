@@ -310,6 +310,7 @@ pub struct Vm {
     /// Media slots of the CD/DVD drives (see `change_media`).
     cd_media: Vec<crate::ata::MediaSlot>,
     balloon: Option<BalloonHandle>,
+    mic: Option<crate::audio_in::MicControl>,
 }
 
 struct NetHandle {
@@ -441,10 +442,15 @@ impl Vm {
             slots.push(PciSlot { devfn: (1 << 3) | 2, dev: uhci.clone() });
             uhci
         });
+        let mut mic = None;
         if spec.audio {
             let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_AUDIO, 0));
             let sink = Box::new(crate::audio_out::AudioOut::new());
-            let source = spec.audio_input.then(|| Box::new(crate::audio_in::AudioIn::new()) as Box<dyn crate::hda::PcmSource>);
+            let source = spec.audio_input.then(|| {
+                let input = crate::audio_in::AudioIn::new();
+                mic = Some(input.control());
+                Box::new(input) as Box<dyn crate::hda::PcmSource>
+            });
             let hda = Hda::new(mem.clone(), Box::new(move |level| irq.set_level(level)), Some(sink), source);
             slots.push(PciSlot { devfn: SLOT_AUDIO << 3, dev: hda });
         }
@@ -811,12 +817,18 @@ impl Vm {
             threads: Mutex::new(Vec::new()),
             cd_media,
             balloon,
+            mic,
         }))
     }
 
     /// The virtio-balloon of this VM (`None`: disabled in the configuration).
     pub fn balloon(&self) -> Option<&BalloonHandle> {
         self.balloon.as_ref()
+    }
+
+    /// Mute control of the host microphone (None: no audio input in this VM).
+    pub fn mic(&self) -> Option<&crate::audio_in::MicControl> {
+        self.mic.as_ref()
     }
 
     /// The VM has an xHCI controller that takes passthrough devices.
