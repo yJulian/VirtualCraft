@@ -135,8 +135,9 @@ Windows guest, stage 2:
   monitor in the display view (shown monitor gets input, follows the window size, screenshots); a monitor the
   guest leaves off says so. VNC shows monitor 0 only (pointer mapped into the desktop); a bounding-box picture
   would need per-monitor composition and leaves gaps for uneven layouts.
-  Not tested in a real guest yet (unit tests drive screen targets and screen objects through the command
-  paths). Windows: `vcdisp` stays single-monitor. Missing for more: N child devices in
+  Tested with Fedora 45 live (UEFI, 2D, `--monitors 2`): open-vm-tools takes the topology and GNOME extends
+  the desktop onto the second monitor (`screenshot --monitor 2`). Screen objects are covered only by unit
+  tests. Windows: `vcdisp` stays single-monitor. Missing for more: N child devices in
   `DxgkDdiQueryChildRelations`/`QueryChildStatus`, N VidPN sources and targets with their paths in
   `IsSupportedVidPn`/`EnumVidPnCofuncModality`/`CommitVidPn`, a VRAM region, pitch and mode list per source,
   `PresentDisplayOnly` per source (copy into that region), programming the sources through `DEFINE_SCREEN`
