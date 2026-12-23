@@ -20,6 +20,11 @@ pub struct Target {
     pub width: u32,
     pub height: u32,
     pub surface: Option<u32>,
+    /// Position in the guest's desktop (`xRoot`, `yRoot`; several monitors).
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
 }
 
 /// What a screen target currently shows (a change forces a full redraw).
@@ -31,6 +36,9 @@ pub struct TargetKey {
     pub format: u32,
     pub width: u32,
     pub height: u32,
+    /// Position in the guest's desktop.
+    pub x: i32,
+    pub y: i32,
 }
 
 /// A rectangle of a screen target the guest has updated.
@@ -225,10 +233,11 @@ impl Svga3d {
             cmd::INVALIDATE_GB_IMAGE | cmd::INVALIDATE_GB_SURFACE | cmd::INVALIDATE_GB_IMAGE_PARTIAL => {}
             cmd::DEFINE_GB_SCREENTARGET => {
                 let (stid, w, h) = (b.u32(0)?, b.u32(4)?, b.u32(8)?);
+                let (x, y) = (b.u32(12)? as i32, b.u32(16)? as i32);
                 if w == 0 || h == 0 || w > 16384 || h > 16384 {
                     return Err(CmdError::Invalid("screen target size"));
                 }
-                self.targets.insert(stid, Target { width: w, height: h, surface: None });
+                self.targets.insert(stid, Target { width: w, height: h, surface: None, x, y });
             }
             cmd::DESTROY_GB_SCREENTARGET => {
                 self.targets.remove(&b.u32(0)?);
@@ -474,16 +483,23 @@ impl Svga3d {
     /// The screen target to show: the lowest-numbered one bound to a
     /// displayable surface.
     pub fn primary(&self) -> Option<TargetKey> {
-        self.targets.iter().find_map(|(&stid, t)| {
-            let sid = t.surface?;
-            let s = self.surfaces.get(&sid)?;
-            let mob = s.mob.filter(|m| self.mobs.contains_key(m));
-            if mob.is_none() && s.host == HostState::None {
-                return None;
-            }
-            format::display_bytes(s.format)?;
-            Some(TargetKey { stid, sid, mob, format: s.format, width: t.width.min(s.width), height: t.height.min(s.height) })
-        })
+        self.targets.keys().find_map(|&stid| self.target(stid))
+    }
+
+    /// Screen target `stid`, if it is bound to a displayable surface
+    /// (`vmwgfx` numbers its screen targets after its display units, so
+    /// target `n` is monitor `n`).
+    pub fn target(&self, stid: u32) -> Option<TargetKey> {
+        let t = self.targets.get(&stid)?;
+        let sid = t.surface?;
+        let s = self.surfaces.get(&sid)?;
+        let mob = s.mob.filter(|m| self.mobs.contains_key(m));
+        if mob.is_none() && s.host == HostState::None {
+            return None;
+        }
+        format::display_bytes(s.format)?;
+        let (width, height) = (t.width.min(s.width), t.height.min(s.height));
+        Some(TargetKey { stid, sid, mob, format: s.format, width, height, x: t.x, y: t.y })
     }
 
     /// Brings rectangle `rect` (x, y, w, h) of the shared display texture up
@@ -580,6 +596,33 @@ mod tests {
         assert_eq!(gb.execute(cmd::DX_DRAW, &words(&[3, 0]), &mem, None), Err(CmdError::NoContext));
         // vmwgfx sends surface transfers outside DX contexts.
         assert!(gb.execute(cmd::DX_UPDATE_SUBRESOURCE, &words(&[3, 0, 0, 0, 0, 16, 1, 1]), &mem, None).is_ok());
+    }
+
+    /// Every monitor of `vmwgfx` is a screen target with its place in the desktop.
+    #[test]
+    fn screen_targets_per_monitor() {
+        let mem = VecMem::new(64 * PAGE as usize);
+        mem.write(PAGE, &10u64.to_le_bytes());
+        mem.write(PAGE + 8, &11u64.to_le_bytes());
+        let mut gb = Svga3d::new(None);
+        let run = |gb: &mut Svga3d, id, body: &[u32]| gb.execute(id, &words(body), &mem, None).unwrap();
+        run(&mut gb, cmd::DEFINE_GB_MOB64, &[7, mobfmt::PT64_1, 1, 0, 2 * PAGE as u32]);
+        run(&mut gb, cmd::DEFINE_GB_SURFACE, &[3, 0, 1, 1, 0, 0, 16, 16, 1]);
+        run(&mut gb, cmd::DEFINE_GB_SURFACE, &[4, 0, 1, 1, 0, 0, 8, 8, 1]);
+        run(&mut gb, cmd::BIND_GB_SURFACE, &[3, 7]);
+        run(&mut gb, cmd::BIND_GB_SURFACE, &[4, 7]);
+        run(&mut gb, cmd::DEFINE_GB_SCREENTARGET, &[0, 16, 16, 0, 0, 1, 0]);
+        run(&mut gb, cmd::DEFINE_GB_SCREENTARGET, &[1, 8, 8, 16, (-4i32) as u32, 0, 0]);
+        assert_eq!(gb.target(1), None, "not bound yet");
+        run(&mut gb, cmd::BIND_GB_SCREENTARGET, &[1, 4, 0, 0]);
+        let second = gb.target(1).unwrap();
+        assert_eq!((second.sid, second.x, second.y, second.width), (4, 16, -4, 8));
+        // Monitor 0 is off: the lowest shown target is the primary one.
+        assert_eq!(gb.primary().map(|k| k.stid), Some(1));
+        run(&mut gb, cmd::BIND_GB_SCREENTARGET, &[0, 3, 0, 0]);
+        assert_eq!(gb.primary().map(|k| (k.stid, k.x, k.y)), Some((0, 0, 0)));
+        run(&mut gb, cmd::DESTROY_GB_SCREENTARGET, &[1]);
+        assert_eq!(gb.target(1), None);
     }
 
     /// Saved states from before 3D (no sizes, no contexts) still load.

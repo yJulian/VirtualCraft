@@ -169,6 +169,8 @@ labeled_enum! {
     pub enum NetworkMode {
         User => ("user", "NAT (User-Mode)"),
         Bridged => ("bridged", "Bridged (host adapter)"),
+        Internal => ("internal", "Internal network (VMs only)"),
+        HostOnly => ("host-only", "Host-only network (VMs and host)") | "hostonly",
         None => ("none", "No network"),
     }
     default = User
@@ -679,7 +681,7 @@ impl Default for Hardware {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Display {
     #[serde(default)]
     pub mode: DisplayMode,
@@ -689,9 +691,47 @@ pub struct Display {
     /// experimental).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accel3d: bool,
+    /// Monitors of the VMware SVGA adapter (native backend, 1 to
+    /// [`MAX_MONITORS`]; the guest needs open-vm-tools to use more than one).
+    #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
+    pub monitors: u32,
     /// Clipboard sharing while the display is open (needs open-vm-tools or vc-agent in the guest).
     #[serde(default, skip_serializing_if = "is_default_clipboard")]
     pub clipboard: ClipboardMode,
+}
+
+/// Most monitors of one VM (`display.monitors`).
+pub const MAX_MONITORS: u32 = 4;
+
+fn one_monitor() -> u32 {
+    1
+}
+
+fn is_one_monitor(n: &u32) -> bool {
+    *n == 1
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Display {
+            mode: DisplayMode::default(),
+            adapter: VideoAdapter::default(),
+            accel3d: false,
+            monitors: 1,
+            clipboard: ClipboardMode::default(),
+        }
+    }
+}
+
+impl Display {
+    /// The monitors the VM gets: more than one only on the VMware SVGA adapter.
+    pub fn effective_monitors(&self) -> u32 {
+        if self.adapter == VideoAdapter::Vmware {
+            self.monitors.clamp(1, MAX_MONITORS)
+        } else {
+            1
+        }
+    }
 }
 
 fn is_default_clipboard(m: &ClipboardMode) -> bool {
@@ -735,6 +775,55 @@ pub struct Network {
     /// MAC address translation for bridging (None: automatic, on for Wi-Fi adapters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_mac_translation: Option<bool>,
+    /// Network name for `Internal` and `HostOnly`: VMs with the same name
+    /// (and mode) share one network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl NetworkMode {
+    /// Modes that join a named VM-to-VM network.
+    pub fn is_named(self) -> bool {
+        matches!(self, NetworkMode::Internal | NetworkMode::HostOnly)
+    }
+
+    /// Port forwards apply (NAT, and the host side of host-only networks).
+    pub fn has_forwards(self) -> bool {
+        matches!(self, NetworkMode::User | NetworkMode::HostOnly)
+    }
+}
+
+impl Network {
+    /// Longest network name (it travels in every switch handshake).
+    pub const MAX_NAME: usize = 64;
+
+    /// Subnet `192.168.N.0/24` of the host-only network `name` (N = 100–199,
+    /// from a hash of the name): the host is `.1`, guests get `.10`–`.250`.
+    pub fn host_only_subnet(name: &str) -> [u8; 3] {
+        let mut h = 0xCBF2_9CE4_8422_2325u64; // FNV-1a
+        for b in name.trim().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+        [192, 168, 100 + (h % 100) as u8]
+    }
+
+    /// Why the network name of a named mode is not usable, if it is not.
+    pub fn name_problem(&self) -> Option<String> {
+        if !self.mode.is_named() {
+            return None;
+        }
+        let name = self.name.as_deref().unwrap_or("").trim();
+        if name.is_empty() {
+            Some(format!("{} needs a network name", self.mode.label()))
+        } else if name.len() > Self::MAX_NAME {
+            Some(format!("Network names have at most {} bytes", Self::MAX_NAME))
+        } else if name.chars().any(char::is_control) {
+            Some("Network names cannot contain control characters".into())
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -879,6 +968,28 @@ mod tests {
     }
 
     #[test]
+    fn named_networks() {
+        let mut cfg = VmConfig::new("N", OsType::Linux);
+        let plain = toml::to_string_pretty(&cfg).unwrap();
+        let net_section = plain.split("[network]").nth(1).unwrap().split("\n[").next().unwrap();
+        assert!(!net_section.contains("name"), "no network name by default: {net_section}");
+        cfg.network.mode = NetworkMode::HostOnly;
+        assert!(cfg.network.name_problem().is_some());
+        cfg.network.name = Some("lab".into());
+        assert_eq!(cfg.network.name_problem(), None);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("mode = \"host-only\""), "{text}");
+        let back: VmConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.network, cfg.network);
+        assert_eq!("internal".parse::<NetworkMode>().unwrap(), NetworkMode::Internal);
+        assert_eq!("hostonly".parse::<NetworkMode>().unwrap(), NetworkMode::HostOnly);
+        cfg.network.name = Some("x".repeat(Network::MAX_NAME + 1));
+        assert!(cfg.network.name_problem().is_some());
+        cfg.network.mode = NetworkMode::User;
+        assert_eq!(cfg.network.name_problem(), None, "only named modes need a name");
+    }
+
+    #[test]
     fn parses_enum_ids() {
         assert_eq!("Native".parse::<BackendKind>().unwrap(), BackendKind::Native);
         assert!("foo".parse::<DiskFormat>().is_err());
@@ -902,5 +1013,22 @@ mod tests {
         assert_eq!(back.network.model, NicModel::E1000);
         assert_eq!("qemu".parse::<BackendKind>().unwrap(), BackendKind::Auto);
         assert_eq!("e1000e".parse::<NicModel>().unwrap(), NicModel::E1000);
+    }
+
+    #[test]
+    fn monitors_default_to_one_and_stay_out_of_the_file() {
+        let mut cfg = VmConfig::new("Multi", OsType::Linux);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("monitors"), "{text}");
+        let back: VmConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.display.monitors, 1);
+        cfg.display.monitors = 3;
+        let back: VmConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.display.monitors, 3);
+        // Only the VMware SVGA adapter has several.
+        assert_eq!(back.display.effective_monitors(), 1);
+        cfg.display.adapter = VideoAdapter::Vmware;
+        cfg.display.monitors = 9;
+        assert_eq!(cfg.display.effective_monitors(), MAX_MONITORS);
     }
 }

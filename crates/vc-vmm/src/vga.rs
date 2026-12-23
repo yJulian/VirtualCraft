@@ -246,12 +246,19 @@ impl StdVga {
         Some(DispiGeometry { width, height, bpp, bytes, stride, base })
     }
 
-    /// A 32-bit BGRX picture at the start of the video memory (SVGA mode).
-    pub(crate) fn linear_geometry(&self, width: usize, height: usize, stride: usize) -> Option<DispiGeometry> {
-        if width == 0 || height == 0 || stride < width * 4 || (height - 1) * stride + width * 4 > self.vram.len() {
+    /// A 32-bit BGRX picture at offset `base` of the video memory (SVGA
+    /// mode, screen objects).
+    pub(crate) fn linear_geometry(&self, base: usize, width: usize, height: usize, stride: usize) -> Option<DispiGeometry> {
+        let end = (height.checked_sub(1)?).checked_mul(stride)?.checked_add(width * 4)?.checked_add(base)?;
+        if width == 0 || stride < width * 4 || end > self.vram.len() {
             return None;
         }
-        Some(DispiGeometry { width, height, bpp: 32, bytes: 4, stride, base: 0 })
+        Some(DispiGeometry { width, height, bpp: 32, bytes: 4, stride, base })
+    }
+
+    /// The video memory (host-side copies between screens).
+    pub(crate) fn vram(&self) -> &HostBuffer {
+        &self.vram
     }
 
     pub(crate) fn cfg_mut(&mut self) -> &mut PciConfig {
@@ -309,25 +316,39 @@ impl StdVga {
 
     /// Updates `screen` from a linear picture in video memory.
     pub(crate) fn update_linear(&mut self, screen: &mut Screen, g: &DispiGeometry) -> Option<Rect> {
-        let resized = screen.resize(g.width as u32, g.height as u32);
-        let mut full = std::mem::take(&mut self.redraw) || resized;
+        let pages = self.take_dirty_pages();
+        self.update_linear_pages(screen, g, pages.as_deref(), None)
+    }
+
+    /// The video memory pages the guest wrote to since the last call (one
+    /// bit per page), or `None` if everything must be redrawn. One query
+    /// serves all screens that live in the video memory.
+    pub(crate) fn take_dirty_pages(&mut self) -> Option<Vec<u64>> {
+        let redraw = std::mem::take(&mut self.redraw);
         let mut bitmap = vec![0u64; self.vram.len().div_ceil(4096 * 64)];
         match self.mapped_at {
             Some(gpa) if self.tracking => {
-                if self.hv.query_dirty(gpa, self.vram.len() as u64, &mut bitmap).is_err() {
-                    full = true;
-                }
+                let ok = self.hv.query_dirty(gpa, self.vram.len() as u64, &mut bitmap).is_ok();
+                (ok && !redraw).then_some(bitmap)
             }
-            _ => full = true,
+            _ => None,
         }
-        let page_dirty = |page: usize| bitmap[page / 64] & (1 << (page % 64)) != 0;
+    }
+
+    /// Updates `screen` from a linear picture in video memory: rows on
+    /// `pages` (all if `None`) and the rows of `forced` (host-side changes).
+    pub(crate) fn update_linear_pages(&self, screen: &mut Screen, g: &DispiGeometry, pages: Option<&[u64]>, forced: Option<Rect>) -> Option<Rect> {
+        let resized = screen.resize(g.width as u32, g.height as u32);
+        let full = resized || pages.is_none();
+        let page_dirty = |page: usize| pages.is_some_and(|b| b.get(page / 64).is_some_and(|w| w & (1 << (page % 64)) != 0));
+        let forced_row = |y: usize| forced.is_some_and(|r| (r.y as usize..(r.y + r.h) as usize).contains(&y));
         let mut damage = Damage::default();
         let mut raw = vec![0u8; g.width * g.bytes];
         let mut row = vec![0u8; g.width * 4];
         for y in 0..g.height {
             let start = g.base + y * g.stride;
             let end = start + g.width * g.bytes;
-            if !full && !(start / 4096..end.div_ceil(4096)).any(page_dirty) {
+            if !full && !forced_row(y) && !(start / 4096..end.div_ceil(4096)).any(page_dirty) {
                 continue;
             }
             self.dispi_row(g, y, &mut raw, &mut row);

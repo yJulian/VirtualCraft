@@ -23,6 +23,7 @@ use crate::ahci::{self, Ahci};
 use crate::nvme::Nvme;
 use crate::tpm::{TpmCrb, TPM_CRB_BASE, TPM_CRB_SIZE};
 use crate::ata::{AtaDrive, DriveKind};
+use crate::blkio::Quiesce;
 use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
 use crate::bus::{Bus, IrqLine};
 use crate::devices::i8042::{self, I8042};
@@ -120,6 +121,8 @@ pub struct VmSpec {
     pub video: VideoModel,
     /// SVGA3D on the host GPU (VMware SVGA adapter only).
     pub accel3d: bool,
+    /// Monitors of the VMware SVGA adapter (1 to `svga::MAX_MONITORS`).
+    pub monitors: usize,
     pub serial_sink: SerialSink,
     /// Disks and CD/DVD drives in boot order.
     pub disks: Vec<DiskSpec>,
@@ -214,6 +217,9 @@ pub enum NetBackend {
     /// Npcap bridge to the named host adapter (`bridge.rs`); the flag forces
     /// MAC address translation on or off (None: on for Wi-Fi adapters).
     Bridged(String, Option<bool>),
+    /// Named VM-to-VM network (`netswitch.rs`); with `host_only` the host
+    /// takes part (DHCP, port forwards).
+    Switch { name: String, host_only: bool },
 }
 
 const MAX_DISKS: usize = 16;
@@ -296,6 +302,8 @@ pub struct Vm {
     pub(crate) shared: Arc<Shared>,
     /// Writable disks, which a live snapshot closes and reopens.
     pub(crate) disks: Vec<(DiskSpec, DiskSlot)>,
+    /// Disk I/O threads (AHCI ports, NVMe, virtio-blk).
+    disk_io: Vec<Arc<dyn Quiesce>>,
     serial: Arc<Mutex<Serial>>,
     i8042: Arc<Mutex<I8042>>,
     pm: Arc<Mutex<AcpiPm>>,
@@ -470,7 +478,7 @@ impl Vm {
                 }
                 VideoModel::Svga => {
                     let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_VGA, 0));
-                    let svga = VmwareSvga::new(hv.clone(), mem.clone(), bios, irq, ramfb.clone(), spec.accel3d)?;
+                    let svga = VmwareSvga::new(hv.clone(), mem.clone(), bios, irq, ramfb.clone(), spec.accel3d, spec.monitors)?;
                     let svga = Arc::new(Mutex::new(svga));
                     slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: svga.clone() });
                     display = Display::Svga(svga.clone());
@@ -489,7 +497,9 @@ impl Vm {
             let gsi = pci::intx_gsi(SLOT_NET, 0);
             let sink = match n.model {
                 NicModel::VirtioNet => {
-                    let (dev, rx) = Net::new(n.mac, to_backend);
+                    // One queue pair per vCPU (multiqueue), at most 8.
+                    let pairs = (spec.cpus as usize).min(crate::virtio::net::MAX_QUEUE_PAIRS);
+                    let (dev, rx) = Net::new(n.mac, pairs, to_backend);
                     let transport = Arc::new(Mutex::new(VirtioPci::new(
                         Box::new(dev),
                         mem.clone(),
@@ -518,6 +528,8 @@ impl Vm {
         // the ports of one AHCI controller. Boot order follows `spec.disks`.
         let mut boot_order = String::new();
         let mut writable_disks = Vec::new();
+        // I/O threads of the disk controllers, drained when the VM pauses.
+        let mut disk_io: Vec<Arc<dyn Quiesce>> = Vec::new();
         let mut sata = Vec::new();
         let mut cd_media = Vec::new();
         // IDE: primary master/slave, secondary master/slave
@@ -568,18 +580,25 @@ impl Vm {
                 nvme_count += 1;
                 let serial = format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]);
                 let nvme = Nvme::new(image, serial, mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(slot, 0));
-                slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(nvme)) });
+                disk_io.push(nvme.quiesce());
+                let nvme = Arc::new(Mutex::new(nvme));
+                Nvme::bind(&nvme);
+                slots.push(PciSlot { devfn: slot << 3, dev: nvme });
                 boot_order.push_str(&format!("/pci@i0cf8/pci1b36,10@{slot:x}/namespace@1,0\n"));
             } else {
                 let slot = virtio_slot;
                 virtio_slot += 1;
-                let transport = VirtioPci::new(
-                    Box::new(Block::new(image, format!("vcraft-disk{i}"))),
+                let block = Block::new(image, format!("vcraft-disk{i}"), mem.clone());
+                let binder = block.binder();
+                disk_io.push(block.quiesce());
+                let transport = Arc::new(Mutex::new(VirtioPci::new(
+                    Box::new(block),
                     mem.clone(),
                     hv.clone(),
                     Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
-                );
-                slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
+                )));
+                binder.bind(&transport);
+                slots.push(PciSlot { devfn: slot << 3, dev: transport });
                 boot_order.push_str(&format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
             }
         }
@@ -612,7 +631,10 @@ impl Vm {
             // Firmware boots always find a SATA controller (like real boards),
             // even without drives.
             let ahci = Ahci::new(sata, mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(SLOT_AHCI, 0));
-            slots.push(PciSlot { devfn: SLOT_AHCI << 3, dev: Arc::new(Mutex::new(ahci)) });
+            disk_io.extend(ahci.quiesce());
+            let ahci = Arc::new(Mutex::new(ahci));
+            Ahci::bind(&ahci);
+            slots.push(PciSlot { devfn: SLOT_AHCI << 3, dev: ahci });
         }
         if bios || ide_drives.iter().any(Option::is_some) {
             // The PIIX3's IDE function (00:01.1) at the legacy ports.
@@ -775,7 +797,7 @@ impl Vm {
             tsc_hz,
             apic_hz,
             shutdown_requested: AtomicBool::new(false),
-            guest_rpc: Mutex::new(GuestRpc::new(!spec.windows_guest)),
+            guest_rpc: Mutex::new(GuestRpc::new(!spec.windows_guest, if spec.video == VideoModel::Svga { spec.monitors } else { 1 })),
             mem,
             stats,
         });
@@ -789,6 +811,7 @@ impl Vm {
                             tcp_forwards: cfg.tcp_forwards,
                             udp_forwards: cfg.udp_forwards,
                             stats: Some(shared.stats.clone()),
+                            lan: nat::Lan::nat(),
                         },
                         from_guest,
                         sink,
@@ -797,6 +820,18 @@ impl Vm {
                     NetBackend::Bridged(adapter, translate) => {
                         crate::bridge::spawn(adapter, cfg.mac, *translate, from_guest, sink).context("start bridged network")?
                     }
+                    NetBackend::Switch { name, host_only } => crate::netswitch::spawn(
+                        crate::netswitch::LinkConfig {
+                            net: crate::netswitch::NetId::new(name, *host_only),
+                            mac: cfg.mac,
+                            tcp_forwards: cfg.tcp_forwards,
+                            udp_forwards: cfg.udp_forwards,
+                            stats: Some(shared.stats.clone()),
+                        },
+                        from_guest,
+                        sink,
+                    )
+                    .with_context(|| format!("start network {name:?}"))?,
                 };
                 Some(NetHandle { _thread: thread })
             }
@@ -807,6 +842,7 @@ impl Vm {
             _net: net,
             shared,
             disks: writable_disks,
+            disk_io,
             serial,
             i8042,
             pm,
@@ -892,6 +928,8 @@ impl Vm {
         for t in threads {
             let _ = t.join();
         }
+        // Writes the guest issued before it stopped reach the images.
+        self.drain_disks();
         if let Some(f) = &self.flash {
             f.lock().unwrap().persist();
         }
@@ -918,8 +956,17 @@ impl Vm {
         }
     }
 
+    /// Finishes every disk request in flight and delivers its completion,
+    /// so device state, guest memory and disk files agree (snapshots).
+    pub(crate) fn drain_disks(&self) {
+        for q in &self.disk_io {
+            q.drain();
+        }
+    }
+
     /// Pauses and waits until every vCPU has left the hypervisor (needed
-    /// before reading processor state). Returns whether the VM was running.
+    /// before reading processor state) and the disks are idle. Returns
+    /// whether the VM was running.
     pub fn pause_sync(&self) -> Result<bool> {
         let was_running = self.state() == RunState::Running;
         self.pause();
@@ -927,7 +974,11 @@ impl Vm {
         loop {
             match st.run {
                 RunState::Stopping => anyhow::bail!("the VM is shutting down"),
-                RunState::Paused if st.parked >= st.alive => return Ok(was_running),
+                RunState::Paused if st.parked >= st.alive => {
+                    drop(st);
+                    self.drain_disks();
+                    return Ok(was_running);
+                }
                 RunState::Running => anyhow::bail!("the VM was resumed meanwhile"),
                 RunState::Paused => {
                     st = self.shared.control.cv.wait_timeout(st, std::time::Duration::from_millis(100)).unwrap().0;
@@ -1020,7 +1071,7 @@ impl Vm {
         match &self.display {
             Display::None => None,
             Display::Vga(vga) => vga.lock().unwrap().snapshot(),
-            Display::Svga(svga) => svga.lock().unwrap().snapshot_with_cursor(cursor),
+            Display::Svga(svga) => svga.lock().unwrap().snapshot_head(0, cursor),
             Display::Linear(fb) => {
                 let mut data = vec![0u8; fb.size() as usize];
                 self.shared.mem.read(fb.base, &mut data).ok()?;
@@ -1038,44 +1089,86 @@ impl Vm {
         matches!(&self.display, Display::Svga(svga) if svga.lock().unwrap().gpu_presentable())
     }
 
-    /// Updates the shared GPU texture (see `VmwareSvga::present_gpu`); the
-    /// cursor is then left to the viewer.
-    pub fn present_gpu(&self, screen: &mut Screen) -> Option<crate::svga::GpuPresent> {
-        match &self.display {
-            Display::Svga(svga) => {
-                let mut s = svga.lock().unwrap();
-                s.set_cursor_in_picture(false);
-                s.present_gpu(screen)
+    /// Brings the pictures of all monitors up to date (`screens[i]` is
+    /// monitor `i`; extra entries stay empty); returns what changed in each.
+    /// `with_cursor`: draw the hardware cursor into them (`false` when the
+    /// viewer draws it). With `gpu` (see [`Vm::gpu_presentable`]) monitor 0
+    /// goes into the shared GPU texture instead, without the cursor.
+    pub fn update_screens(&self, screens: &mut [Screen], with_cursor: bool, gpu: bool) -> (Option<crate::svga::GpuPresent>, Vec<Option<Rect>>) {
+        let count = screens.len();
+        let single = |d: Option<Rect>| {
+            let mut v = vec![None; count];
+            if let Some(first) = v.first_mut() {
+                *first = d;
             }
-            _ => None,
-        }
-    }
-
-    /// The hardware cursor while the viewer draws it.
-    pub fn cursor_state(&self) -> Option<vc_core::CursorState> {
+            v
+        };
+        let Some(first) = screens.first_mut() else { return (None, Vec::new()) };
         match &self.display {
-            Display::Svga(svga) => Some(svga.lock().unwrap().cursor_state()),
-            _ => None,
-        }
-    }
-
-    /// Brings `screen` up to date with the guest picture; returns the
-    /// rectangle that changed. `with_cursor`: draw the hardware cursor into
-    /// it (`false` when the viewer draws it).
-    pub fn update_screen(&self, screen: &mut Screen, with_cursor: bool) -> Option<Rect> {
-        match &self.display {
-            Display::None => None,
-            Display::Vga(vga) => vga.lock().unwrap().update_screen(screen),
+            Display::None => (None, single(None)),
+            Display::Vga(vga) => {
+                let d = vga.lock().unwrap().update_screen(first);
+                (None, single(d))
+            }
             Display::Svga(svga) => {
                 let mut s = svga.lock().unwrap();
-                s.set_cursor_in_picture(with_cursor);
-                s.update_screen(screen)
+                s.set_cursor_in_picture(with_cursor && !gpu);
+                s.update_screens(screens, gpu)
             }
             Display::Linear(_) => {
-                let (w, h, rgba) = self.framebuffer_rgba()?;
-                screen.replace(w, h, &rgba)
+                let d = self.framebuffer_rgba().and_then(|(w, h, rgba)| first.replace(w, h, &rgba));
+                (None, single(d))
             }
         }
+    }
+
+    /// Monitors of the display adapter (1 unless the VMware SVGA adapter has more).
+    pub fn monitors(&self) -> usize {
+        match &self.display {
+            Display::Svga(svga) => svga.lock().unwrap().monitors(),
+            _ => 1,
+        }
+    }
+
+    /// The picture of monitor `screen` (see [`Vm::framebuffer_rgba_with_cursor`]).
+    pub fn screen_rgba(&self, screen: usize, cursor: bool) -> Option<(u32, u32, Vec<u8>)> {
+        match &self.display {
+            Display::Svga(svga) => svga.lock().unwrap().snapshot_head(screen, cursor),
+            _ if screen == 0 => self.framebuffer_rgba_with_cursor(cursor),
+            _ => None,
+        }
+    }
+
+    /// The hardware cursor on monitor `screen` while the viewer draws it.
+    pub fn cursor_state(&self, screen: usize) -> Option<vc_core::CursorState> {
+        match &self.display {
+            Display::Svga(svga) => Some(svga.lock().unwrap().cursor_state(screen)),
+            _ => None,
+        }
+    }
+
+    /// Where the monitors lie in the guest's desktop (one entry per
+    /// monitor, `None` for one the guest does not use).
+    pub fn screen_layout(&self) -> Vec<Option<crate::svga::HeadPlace>> {
+        match &self.display {
+            Display::Svga(svga) => svga.lock().unwrap().layout(),
+            _ => vec![self.screen_size().map(|(width, height)| crate::svga::HeadPlace { x: 0, y: 0, width, height })],
+        }
+    }
+
+    /// Maps a pointer position on monitor `screen` (`x`, `y` in 0.0..=1.0
+    /// of that monitor) to the whole desktop, which the USB tablet's range
+    /// covers, and returns it with the desktop size in pixels.
+    pub fn desktop_pointer(&self, screen: usize, x: f64, y: f64) -> (f64, f64, (u32, u32)) {
+        let places = self.screen_layout();
+        let fallback = (x, y, self.screen_size().unwrap_or((1024, 768)));
+        let Some(here) = places.get(screen).copied().flatten() else { return fallback };
+        let Some(bounds) = desktop_bounds(&places) else { return fallback };
+        let gx = here.x as f64 + x * here.width as f64;
+        let gy = here.y as f64 + y * here.height as f64;
+        let nx = (gx - bounds.x as f64) / bounds.width as f64;
+        let ny = (gy - bounds.y as f64) / bounds.height as f64;
+        (nx, ny, (bounds.width, bounds.height))
     }
 
     pub fn cpus(&self) -> u32 {
@@ -1085,8 +1178,14 @@ impl Vm {
     /// Asks the guest (open-vm-tools on a VMware SVGA adapter) to use this
     /// display resolution; returns whether a guest component takes such requests.
     pub fn request_resolution(&self, width: u32, height: u32) -> bool {
+        self.request_screen_size(0, width, height)
+    }
+
+    /// [`Vm::request_resolution`] for monitor `screen` (the others keep
+    /// the size last asked for).
+    pub fn request_screen_size(&self, screen: usize, width: u32, height: u32) -> bool {
         let mut rpc = self.shared.guest_rpc.lock().unwrap();
-        rpc.request_resolution(width, height);
+        rpc.request_screen_size(screen, width, height);
         rpc.resolution_supported()
     }
 
@@ -1163,6 +1262,21 @@ impl Vm {
     }
 }
 
+/// The bounding box of the monitors in use (the desktop the USB tablet covers).
+fn desktop_bounds(places: &[Option<crate::svga::HeadPlace>]) -> Option<crate::svga::HeadPlace> {
+    let mut it = places.iter().flatten().filter(|p| p.width > 0 && p.height > 0);
+    let first = *it.next()?;
+    let (mut x0, mut y0) = (first.x as i64, first.y as i64);
+    let (mut x1, mut y1) = (x0 + first.width as i64, y0 + first.height as i64);
+    for p in it {
+        x0 = x0.min(p.x as i64);
+        y0 = y0.min(p.y as i64);
+        x1 = x1.max(p.x as i64 + p.width as i64);
+        y1 = y1.max(p.y as i64 + p.height as i64);
+    }
+    Some(crate::svga::HeadPlace { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
+}
+
 // The NAT thread only holds weak references to the NIC: the NIC owns the
 // channel sender, so once the VM drops it, the channel closes and the NAT
 // thread ends (a strong reference would keep the whole VM – hypervisor VM and
@@ -1173,8 +1287,9 @@ fn virtio_frame_sink(transport: Arc<Mutex<VirtioPci>>, rx: RxQueue) -> nat::Fram
     let transport = Arc::downgrade(&transport);
     Box::new(move |frame| {
         if let Some(t) = transport.upgrade() {
-            Net::queue_frame(&rx, frame);
-            t.lock().unwrap().kick(0);
+            if let Some(queue) = Net::queue_frame(&rx, frame) {
+                t.lock().unwrap().kick(queue);
+            }
         }
     })
 }

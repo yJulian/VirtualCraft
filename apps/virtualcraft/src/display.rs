@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Event, Modifiers, PointerButton, Rect, RichText, Sense, Vec2};
 use vc_core::{runtime, CursorState, FrameUpdate, GpuFrame, InputEvent, MouseButton, Rect as Area, VmBundle};
 
+use crate::chrome;
 use crate::gpu_view::GpuView;
 use crate::keymap;
 
@@ -31,10 +32,17 @@ struct Shared {
     /// The cursor (drawn by the view with GPU frames); a new image waits in `cursor_image`.
     cursor: Option<CursorState>,
     cursor_image: Option<CursorState>,
+    /// The guest does not use this monitor (an empty picture).
+    inactive: bool,
 }
 
 impl Shared {
     fn apply(&mut self, u: FrameUpdate) {
+        self.inactive = u.width == 0 || u.height == 0;
+        if self.inactive {
+            (self.width, self.height, self.rgba, self.gpu, self.dirty, self.error) = (0, 0, Vec::new(), None, None, None);
+            return;
+        }
         if let Some(gpu) = u.gpu {
             (self.width, self.height) = (u.width, u.height);
             self.gpu = Some(gpu);
@@ -151,6 +159,64 @@ fn screenshot_dir() -> PathBuf {
     base.unwrap_or_else(|| PathBuf::from(".")).join("VirtualCraft")
 }
 
+/// One monitor of the VM: its session worker, picture and size requests.
+struct ScreenView {
+    shared: Arc<Mutex<Shared>>,
+    input: Sender<Msg>,
+    texture: Option<egui::TextureHandle>,
+    cursor_texture: Option<egui::TextureHandle>,
+    /// Display area size (pixels) and since when it is unchanged; the size last requested.
+    area: Option<((u32, u32), Instant)>,
+    requested: Option<(u32, u32)>,
+}
+
+impl ScreenView {
+    fn new(ctx: &egui::Context, vm: &VmBundle, screen: usize, stop: &Arc<AtomicBool>) -> Self {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker {
+            vm: vm.clone(),
+            screen,
+            shared: shared.clone(),
+            stop: stop.clone(),
+            input: rx,
+            ctx: ctx.clone(),
+            // Only the first monitor can come as a shared GPU texture.
+            gpu_capable: (screen > 0).then_some(false),
+        };
+        std::thread::spawn(move || worker.run());
+        ScreenView { shared, input: tx, texture: None, cursor_texture: None, area: None, requested: None }
+    }
+
+    /// Uploads what the worker received; returns the picture size, error,
+    /// GPU frame, cursor and whether the guest leaves this monitor unused.
+    fn refresh(&mut self, ctx: &egui::Context, index: usize) -> (Option<(u32, u32)>, Option<String>, Option<GpuFrame>, Option<CursorState>, bool) {
+        let (upload, size, error, gpu_frame, cursor, cursor_image, inactive) = {
+            let mut s = self.shared.lock().unwrap();
+            if self.texture.is_none() && !s.rgba.is_empty() {
+                s.resized = true;
+            }
+            let size = s.has_picture().then_some((s.width, s.height));
+            (s.take_upload(), size, s.error.clone(), s.gpu.clone(), s.cursor.clone(), s.cursor_image.take(), s.inactive)
+        };
+        if size.is_none() && (error.is_some() || inactive) {
+            self.texture = None;
+        }
+        if let Some(c) = cursor_image {
+            let img = egui::ColorImage::from_rgba_premultiplied([c.width as usize, c.height as usize], &c.rgba);
+            self.cursor_texture = Some(ctx.load_texture(format!("vm-cursor-{index}"), img, egui::TextureOptions::NEAREST));
+        }
+        if let Some((full, pos, img)) = upload {
+            match &mut self.texture {
+                Some(t) if !full => t.set_partial(pos, img, egui::TextureOptions::LINEAR),
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => self.texture = Some(ctx.load_texture(format!("vm-display-{index}"), img, egui::TextureOptions::LINEAR)),
+            }
+        }
+        (size, error, gpu_frame, cursor, inactive)
+    }
+}
+
 pub struct DisplayView {
     pub root: PathBuf,
     vm: VmBundle,
@@ -162,22 +228,18 @@ pub struct DisplayView {
     usb: crate::usb_menu::UsbMenu,
     /// Only for VMs with microphone input.
     mic: Option<crate::mic::MicButton>,
-    shared: Arc<Mutex<Shared>>,
+    /// One per monitor (`display.monitors`); `current` is shown and gets the input.
+    screens: Vec<ScreenView>,
+    current: usize,
     stop: Arc<AtomicBool>,
-    input: Sender<Msg>,
-    texture: Option<egui::TextureHandle>,
     capture: bool,
     mods: Modifiers,
     zoom: Zoom,
     /// Ask the guest to adopt the size of the display area.
     auto_resize: bool,
-    /// Display area size (pixels) and since when it is unchanged; the size last requested.
-    area: Option<((u32, u32), Instant)>,
-    requested: Option<(u32, u32)>,
-    /// Shows shared GPU textures; what was last reported to the worker about it.
+    /// Shows shared GPU textures (monitor 0); what was last reported to the worker about it.
     gpu: GpuView,
     gpu_reported: Option<bool>,
-    cursor_texture: Option<egui::TextureHandle>,
     /// Set by the app while the window is full screen (no toolbar).
     pub fullscreen: bool,
     fullscreen_request: bool,
@@ -190,18 +252,9 @@ pub struct DisplayView {
 
 impl DisplayView {
     pub fn new(ctx: &egui::Context, vm: &VmBundle) -> Self {
-        let shared = Arc::new(Mutex::new(Shared::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-        let worker = Worker {
-            vm: vm.clone(),
-            shared: shared.clone(),
-            stop: stop.clone(),
-            input: rx,
-            ctx: ctx.clone(),
-            gpu_capable: None,
-        };
-        std::thread::spawn(move || worker.run());
+        let monitors = vm.config.display.effective_monitors() as usize;
+        let screens = (0..monitors).map(|i| ScreenView::new(ctx, vm, i, &stop)).collect();
         crate::clipboard::spawn(vm, stop.clone());
         let (zoom, auto_resize) = PREFS.lock().unwrap().get(&vm.root).copied().unwrap_or((Zoom::Fit, true));
         DisplayView {
@@ -212,19 +265,15 @@ impl DisplayView {
             iso: vm.config.boot.iso.clone(),
             usb: crate::usb_menu::UsbMenu::new(vm),
             mic: crate::mic::MicButton::new(ctx, vm),
-            shared,
+            screens,
+            current: 0,
             stop,
-            input: tx,
-            texture: None,
             capture: false,
             mods: Modifiers::default(),
             zoom,
             auto_resize,
-            area: None,
-            requested: None,
             gpu: GpuView::new(),
             gpu_reported: None,
-            cursor_texture: None,
             fullscreen: false,
             fullscreen_request: false,
             picture: None,
@@ -253,30 +302,33 @@ impl DisplayView {
         });
     }
 
+    /// Input goes to the monitor on screen (pointer positions are relative to it).
     fn send(&self, events: Vec<InputEvent>) {
         if !events.is_empty() {
-            let _ = self.input.send(Msg::Input(events));
+            let _ = self.screens[self.current].input.send(Msg::Input(events));
         }
     }
 
-    /// Asks the guest to follow the display area once its size settles.
+    /// Asks the guest to give the monitor on screen the size of the display
+    /// area once it settles (each monitor follows the area while it is shown).
     fn follow_area(&mut self, ctx: &egui::Context, avail: Vec2, guest: Option<(u32, u32)>) {
         let px = avail * ctx.pixels_per_point();
         let size = ((px.x as u32) & !1, (px.y as u32) & !1);
         if size.0 < 640 || size.1 < 480 {
             return;
         }
-        match self.area {
-            Some((s, _)) if s == size => {}
-            _ => self.area = Some((size, Instant::now())),
+        let s = &mut self.screens[self.current];
+        match s.area {
+            Some((a, _)) if a == size => {}
+            _ => s.area = Some((size, Instant::now())),
         }
-        let Some((size, since)) = self.area else { return };
+        let Some((size, since)) = s.area else { return };
         let settled = since.elapsed() >= RESIZE_DELAY;
         if !settled {
             ctx.request_repaint_after(RESIZE_DELAY);
-        } else if self.requested != Some(size) && guest != Some(size) {
-            let _ = self.input.send(Msg::Resize(size.0, size.1));
-            self.requested = Some(size);
+        } else if s.requested != Some(size) && guest != Some(size) {
+            let _ = s.input.send(Msg::Resize(size.0, size.1));
+            s.requested = Some(size);
         }
     }
 
@@ -319,33 +371,18 @@ impl DisplayView {
             if let Some(e) = self.gpu.failure() {
                 eprintln!("display: shared GPU textures unavailable: {e}");
             }
-            let _ = self.input.send(Msg::GpuCapable(capable == Some(true)));
+            let _ = self.screens[0].input.send(Msg::GpuCapable(capable == Some(true)));
             self.gpu_reported = capable;
         }
-        let (upload, size, error, gpu_frame, cursor, cursor_image) = {
-            let mut s = self.shared.lock().unwrap();
-            if self.texture.is_none() && !s.rgba.is_empty() {
-                s.resized = true;
-            }
-            let size = s.has_picture().then_some((s.width, s.height));
-            (s.take_upload(), size, s.error.clone(), s.gpu.clone(), s.cursor.clone(), s.cursor_image.take())
-        };
-        if size.is_none() && error.is_some() {
-            self.texture = None;
-        }
-        if let Some(c) = cursor_image {
-            let img = egui::ColorImage::from_rgba_premultiplied([c.width as usize, c.height as usize], &c.rgba);
-            self.cursor_texture = Some(ui.ctx().load_texture("vm-cursor", img, egui::TextureOptions::NEAREST));
-        }
-        if let Some((full, pos, img)) = upload {
-            match &mut self.texture {
-                Some(t) if !full => t.set_partial(pos, img, egui::TextureOptions::LINEAR),
-                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                None => {
-                    self.texture = Some(ui.ctx().load_texture("vm-display", img, egui::TextureOptions::LINEAR))
-                }
+        // Every monitor's picture stays current, so switching between them is instant.
+        let mut shown = None;
+        for (i, screen) in self.screens.iter_mut().enumerate() {
+            let state = screen.refresh(ui.ctx(), i);
+            if i == self.current {
+                shown = Some(state);
             }
         }
+        let (size, error, gpu_frame, cursor, inactive) = shown.expect("the current monitor exists");
 
         self.poll_jobs(ui.ctx());
         // Full screen shows nothing but the picture (fitted to the screen).
@@ -354,7 +391,8 @@ impl DisplayView {
         }
 
         // Picture size: the GPU frame's, else the CPU texture's.
-        let picture = match (&gpu_frame, &self.texture, size) {
+        let texture = &self.screens[self.current].texture;
+        let picture = match (&gpu_frame, texture, size) {
             (Some(_), _, Some((w, h))) => Some(Vec2::new(w as f32, h as f32)),
             (None, Some(t), _) => Some(t.size_vec2()),
             _ => None,
@@ -366,6 +404,13 @@ impl DisplayView {
                     ui.label(RichText::new("No display available").size(16.0));
                     ui.label(RichText::new(e).weak());
                     ui.label("For VMs without graphics, use the “Console” tab.");
+                }
+                None if inactive => {
+                    ui.label(RichText::new(format!("Monitor {} is not in use", self.current + 1)).size(16.0));
+                    ui.label(
+                        RichText::new("Linux guests with open-vm-tools switch it on by themselves; otherwise enable it in the guest's display settings.")
+                            .weak(),
+                    );
                 }
                 None => {
                     ui.spinner();
@@ -388,7 +433,8 @@ impl DisplayView {
             Zoom::X2 => 2.0 / ppp,
         };
         let size = tex_size * scale;
-        let picture = Picture { gpu_frame, cursor, tex_id: self.texture.as_ref().map(|t| t.id()), scale };
+        let tex_id = self.screens[self.current].texture.as_ref().map(|t| t.id());
+        let picture = Picture { gpu_frame, cursor, tex_id, scale };
         let (rect, response) = if self.fullscreen {
             let rect = Rect::from_center_size(ui.max_rect().center(), size);
             let response = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -424,6 +470,17 @@ impl DisplayView {
         if error.is_some() {
             self.release_capture();
         }
+    }
+
+    /// Shows monitor `i`: keys held for the old one are released first, and
+    /// the new one follows the window size again.
+    fn switch_screen(&mut self, i: usize) {
+        if self.capture {
+            self.release_capture();
+        }
+        self.current = i.min(self.screens.len() - 1);
+        let s = &mut self.screens[self.current];
+        (s.area, s.requested) = (None, None);
     }
 
     /// Whether the user asked for full screen (cleared by reading it).
@@ -464,6 +521,7 @@ impl DisplayView {
 
     fn screenshot(&self, ctx: &egui::Context) {
         let vm = self.vm.clone();
+        let screen = self.current;
         let (tx, ctx) = (self.jobs.0.clone(), ctx.clone());
         std::thread::spawn(move || {
             let done = (|| -> anyhow::Result<(PathBuf, Option<egui::ColorImage>)> {
@@ -471,11 +529,12 @@ impl DisplayView {
                 std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
                 let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
                 let name: String = vm.config.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
-                let path = dir.join(format!("{name}_{stamp}.png"));
-                runtime::screenshot(&vm, &path)?;
+                let monitor = if screen > 0 { format!("_monitor{}", screen + 1) } else { String::new() };
+                let path = dir.join(format!("{name}_{stamp}{monitor}.png"));
+                runtime::screenshot_screen(&vm, screen, &path)?;
                 // The clipboard wants pixels: a second dump, decoded here.
                 let ppm = vm.runtime_dir().join(format!("shot-{}.ppm", std::process::id()));
-                let image = runtime::screenshot(&vm, &ppm)
+                let image = runtime::screenshot_screen(&vm, screen, &ppm)
                     .and_then(|_| Ok(runtime::parse_ppm(&std::fs::read(&ppm)?)?))
                     .ok()
                     .map(|f| egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba));
@@ -522,6 +581,20 @@ impl DisplayView {
         let before = (self.zoom, self.auto_resize);
         // Wraps into a second row in a narrow window.
         ui.horizontal_wrapped(|ui| {
+            // Several monitors: one tab each; the one shown gets the input
+            // and, with "Resize guest with window", the size of the window.
+            if self.screens.len() > 1 {
+                for i in 0..self.screens.len() {
+                    let selected = i == self.current;
+                    let label = RichText::new(format!("Monitor {}", i + 1));
+                    let label = if selected { label.strong().color(chrome::Palette::TEXT) } else { label.color(chrome::Palette::WEAK) };
+                    let tip = if selected { "Shown now" } else { "Show this monitor of the VM" };
+                    if ui.selectable_label(selected, label).on_hover_text(tip).clicked() && !selected {
+                        self.switch_screen(i);
+                    }
+                }
+                ui.separator();
+            }
             if ui.button("Ctrl+Alt+Del").on_hover_text("Send Ctrl+Alt+Del to the VM").clicked() {
                 self.send_ctrl_alt_del();
             }
@@ -612,7 +685,7 @@ impl DisplayView {
         // Without a hardware cursor (e.g. standard VGA) the guest draws its own.
         let Some(c) = &p.cursor else { return };
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-        let Some(t) = self.cursor_texture.as_ref().filter(|_| c.visible) else { return };
+        let Some(t) = self.screens[self.current].cursor_texture.as_ref().filter(|_| c.visible) else { return };
         let min = pos - Vec2::new(c.hot_x as f32, c.hot_y as f32) * p.scale;
         let r = Rect::from_min_size(min, t.size_vec2() * p.scale);
         let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -712,6 +785,8 @@ impl Drop for DisplayView {
 
 struct Worker {
     vm: VmBundle,
+    /// The monitor this worker shows.
+    screen: usize,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     input: Receiver<Msg>,
@@ -723,7 +798,7 @@ struct Worker {
 impl Worker {
     fn run(mut self) {
         while !self.stop.load(Ordering::SeqCst) {
-            let mut session = match runtime::open_display(&self.vm) {
+            let mut session = match runtime::open_display_screen(&self.vm, self.screen) {
                 Ok(s) => s,
                 Err(e) => {
                     self.shared.lock().unwrap().error = Some(format!("{e:#}"));

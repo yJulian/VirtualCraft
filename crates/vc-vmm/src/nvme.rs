@@ -1,11 +1,14 @@
 //! NVMe 1.3 controller with one namespace (PCI class 01:08:02).
 //!
 //! Windows ships `stornvme.sys`, OVMF `NvmExpressDxe` and Linux `nvme`.
-//! Commands are executed synchronously when the guest rings a submission
-//! queue doorbell; data moves through PRP lists. Features: admin and I/O
-//! queues (physically contiguous), MSI-X (plus pin-based fallback), Read,
-//! Write, Flush, Write Zeroes and Dataset Management (ignored). No SGLs,
-//! no namespace management, no end-to-end protection.
+//! Admin commands are executed when the guest rings the admin doorbell; I/O
+//! commands go to the disk's I/O thread ([`crate::blkio`]), which runs them
+//! in submission order and moves the data through the PRP lists, so every
+//! I/O queue can have as many commands in flight as its completion queue
+//! has room for. Features: admin and I/O queues (physically contiguous),
+//! MSI-X (plus pin-based fallback), Read, Write (FUA), Flush, Write Zeroes
+//! (with deallocate) and Dataset Management (deallocate; such blocks read
+//! as zeros). No SGLs, no namespace management, no end-to-end protection.
 
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vc_disk::DiskImage;
 
+use crate::blkio::{self, IoQueue, Quiesce};
 use crate::bus::{read_le, write_le, IrqLine};
 use crate::devices::ioapic::IoApic;
 use crate::memory::GuestMemory;
@@ -89,6 +93,7 @@ struct MsixEntry {
 }
 
 /// One 64-byte submission queue entry.
+#[derive(Clone, Copy)]
 struct Command {
     opcode: u8,
     cid: u16,
@@ -120,13 +125,28 @@ impl Command {
 /// Completion result: status (SCT << 8 | SC) and command specific dword 0.
 type Outcome = (u16, u32);
 
+/// Work for the I/O thread.
+enum Job {
+    /// An I/O command from submission queue `sqid`.
+    Io(u16, Command),
+    /// Controller shutdown: flush, no completion entry.
+    Flush,
+}
+
+/// A finished I/O command: submission queue, command id, result.
+type Done = Option<(u16, u16, Outcome)>;
+
 pub struct Nvme {
     cfg: PciConfig,
     msix_cap: usize,
     mem: Arc<GuestMemory>,
     hv: Arc<dyn HvVm>,
     intx: IrqLine,
-    disk: Box<dyn DiskImage>,
+    sectors: u64,
+    io: IoQueue<Job, Done>,
+    /// Commands in flight per completion queue: a submission queue is only
+    /// read while its completion queue has room for all of them.
+    inflight: Vec<u32>,
     serial: String,
     uuid: [u8; 16],
     cc: u32,
@@ -169,13 +189,25 @@ impl Nvme {
         uuid[6] = (uuid[6] & 0x0F) | 0x40;
         uuid[8] = (uuid[8] & 0x3F) | 0x80;
 
+        let sectors = disk.size() / SECTOR;
+        let mut ns = Namespace { disk, mem: mem.clone(), sectors };
+        let io = IoQueue::spawn(&format!("nvme-{serial}"), move |job| match job {
+            Job::Io(sqid, cmd) => Some((sqid, cmd.cid, ns.execute(&cmd))),
+            Job::Flush => {
+                let _ = ns.disk.flush();
+                None
+            }
+        });
+
         Nvme {
             cfg,
             msix_cap,
             mem,
             hv,
             intx: IrqLine::new(ioapic, gsi),
-            disk,
+            sectors,
+            io,
+            inflight: vec![0; MAX_QUEUES],
             serial,
             uuid,
             cc: 0,
@@ -192,8 +224,45 @@ impl Nvme {
         }
     }
 
+    /// Lets the I/O thread deliver completions into the shared controller.
+    pub fn bind(dev: &Arc<Mutex<Nvme>>) {
+        let weak = Arc::downgrade(dev);
+        dev.lock().unwrap().io.set_hook(move |block| blkio::deliver(&weak, block, Nvme::reap));
+    }
+
+    /// Drains the namespace's commands when the VM pauses.
+    pub fn quiesce(&self) -> Arc<dyn Quiesce> {
+        self.io.quiesce()
+    }
+
     fn namespace_sectors(&self) -> u64 {
-        self.disk.size() / SECTOR
+        self.sectors
+    }
+
+    /// Posts the completions of finished I/O commands (one interrupt per
+    /// completion queue and batch).
+    fn reap(&mut self) {
+        let mut touched = [false; MAX_QUEUES];
+        for (sqid, cid, outcome) in self.io.take_done().into_iter().flatten() {
+            let sqid = sqid as usize;
+            let cqid = self.sqs[sqid].cqid as usize;
+            self.inflight[cqid] = self.inflight[cqid].saturating_sub(1);
+            if !self.sqs[sqid].active || !self.cqs[cqid].active || self.cq_full(cqid) {
+                continue; // queue deleted meanwhile (cannot be full: room was reserved)
+            }
+            self.post_entry(sqid, cid, outcome);
+            touched[cqid] = true;
+        }
+        for (cqid, _) in touched.iter().enumerate().filter(|(_, &t)| t) {
+            self.notify(cqid);
+        }
+    }
+
+    /// Waits for the I/O thread and posts what it finished (before queues
+    /// change under it).
+    fn settle(&mut self) {
+        self.io.wait_idle();
+        self.reap();
     }
 
     // ------------------------------------------------------------ interrupts
@@ -244,37 +313,8 @@ impl Nvme {
 
     // ------------------------------------------------------------ PRP access
 
-    /// Splits a data buffer described by PRP1/PRP2 into guest segments.
-    fn prp_segments(&self, prp1: u64, prp2: u64, len: u64) -> Option<Vec<(u64, usize)>> {
-        prp_walk(prp1, prp2, len, |gpa| {
-            let mut b = [0u8; 8];
-            self.mem.read(gpa, &mut b).ok()?;
-            Some(u64::from_le_bytes(b))
-        })
-    }
-
     fn copy_to_guest(&self, prp1: u64, prp2: u64, data: &[u8]) -> bool {
-        let Some(segs) = self.prp_segments(prp1, prp2, data.len() as u64) else { return false };
-        let mut off = 0;
-        for (gpa, n) in segs {
-            if self.mem.write(gpa, &data[off..off + n]).is_err() {
-                return false;
-            }
-            off += n;
-        }
-        true
-    }
-
-    fn copy_from_guest(&self, prp1: u64, prp2: u64, data: &mut [u8]) -> bool {
-        let Some(segs) = self.prp_segments(prp1, prp2, data.len() as u64) else { return false };
-        let mut off = 0;
-        for (gpa, n) in segs {
-            if self.mem.read(gpa, &mut data[off..off + n]).is_err() {
-                return false;
-            }
-            off += n;
-        }
-        true
+        copy_to_guest(&self.mem, prp1, prp2, data)
     }
 
     // ----------------------------------------------------------- controller
@@ -294,6 +334,10 @@ impl Nvme {
     }
 
     fn reset_controller(&mut self) {
+        // Commands in flight finish, but their completions are dropped.
+        self.io.wait_idle();
+        self.io.take_done();
+        self.inflight.fill(0);
         self.sqs.fill(Sq::default());
         self.cqs.fill(Cq::default());
         self.msix_pending.fill(false);
@@ -313,7 +357,11 @@ impl Nvme {
             self.reset_controller();
         }
         if (v >> 14) & 3 != 0 {
-            let _ = self.disk.flush();
+            // Shutdown: everything submitted so far is on disk afterwards.
+            self.settle();
+            self.io.submit(Job::Flush);
+            self.io.wait_idle();
+            self.io.take_done();
             self.csts = self.csts & !0xC | CSTS_SHST_DONE;
         } else {
             self.csts &= !0xC;
@@ -322,7 +370,13 @@ impl Nvme {
 
     // ------------------------------------------------------------- queues
 
-    fn post(&mut self, sqid: usize, cid: u16, (status, dw0): Outcome) {
+    fn post(&mut self, sqid: usize, cid: u16, outcome: Outcome) {
+        self.post_entry(sqid, cid, outcome);
+        self.notify(self.sqs[sqid].cqid as usize);
+    }
+
+    /// Writes a completion entry (without interrupting).
+    fn post_entry(&mut self, sqid: usize, cid: u16, (status, dw0): Outcome) {
         let cqid = self.sqs[sqid].cqid as usize;
         let cq = &mut self.cqs[cqid];
         let mut cqe = [0u8; 16];
@@ -339,12 +393,18 @@ impl Nvme {
             cq.tail = 0;
             cq.phase = !cq.phase;
         }
-        self.notify(cqid);
     }
 
     fn cq_full(&self, cqid: usize) -> bool {
         let cq = &self.cqs[cqid];
         (cq.tail + 1) % cq.entries == cq.head
+    }
+
+    /// Free completion queue entries not reserved by commands in flight.
+    fn cq_room(&self, cqid: usize) -> u32 {
+        let cq = &self.cqs[cqid];
+        let used = (cq.tail + cq.entries - cq.head) % cq.entries;
+        (cq.entries - 1 - used).saturating_sub(self.inflight[cqid])
     }
 
     /// Executes every queued command of all submission queues.
@@ -360,7 +420,7 @@ impl Nvme {
         }
         while self.sqs[sqid].active && self.sqs[sqid].head != self.sqs[sqid].tail {
             let cqid = self.sqs[sqid].cqid as usize;
-            if !self.cqs[cqid].active || self.cq_full(cqid) {
+            if !self.cqs[cqid].active || self.cq_room(cqid) == 0 {
                 return;
             }
             let sq = self.sqs[sqid];
@@ -371,9 +431,14 @@ impl Nvme {
                 continue;
             }
             let cmd = Command::parse(&raw);
-            let outcome = if sqid == 0 { self.admin(&cmd) } else { self.io(&cmd) };
-            if let Some(outcome) = outcome {
-                self.post(sqid, cmd.cid, outcome);
+            if sqid == 0 {
+                if let Some(outcome) = self.admin(&cmd) {
+                    self.post(sqid, cmd.cid, outcome);
+                }
+            } else {
+                // The completion is posted when the I/O thread is done.
+                self.inflight[cqid] += 1;
+                self.io.submit(Job::Io(sqid as u16, cmd));
             }
         }
     }
@@ -477,6 +542,8 @@ impl Nvme {
         if qid == 0 || qid >= MAX_QUEUES || !self.sqs[qid].active {
             return (SC_INVALID_QID, 0);
         }
+        // Its commands complete before the queue goes away.
+        self.settle();
         self.sqs[qid] = Sq::default();
         (SC_OK, 0)
     }
@@ -572,6 +639,8 @@ impl Nvme {
         p[8..16].copy_from_slice(&sectors.to_le_bytes()); // NCAP
         p[16..24].copy_from_slice(&sectors.to_le_bytes()); // NUSE
         p[104..120].copy_from_slice(&self.uuid); // NGUID
+        // DLFEAT: deallocated blocks read as zeros; Write Zeroes may deallocate.
+        p[33] = 0x01 | 0x08;
         p[130] = 9; // LBAF0: LBADS = 512 bytes
     }
 
@@ -599,94 +668,6 @@ impl Nvme {
             0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0x08 | 0x09 | 0x0B | 0x0E => (SC_OK, 0),
             _ => (SC_INVALID_FIELD, 0),
         }
-    }
-
-    // --------------------------------------------------------- I/O commands
-
-    fn io(&mut self, c: &Command) -> Option<Outcome> {
-        Some(match c.opcode {
-            0x00 => self.flush(c),
-            0x01 => self.read_write(c, true),
-            0x02 => self.read_write(c, false),
-            0x08 => self.write_zeroes(c),
-            0x09 => self.valid_ns(c).map_or_else(|e| e, |_| (SC_OK, 0)), // trim: nothing to reclaim
-            _ => (SC_INVALID_OPCODE, 0),
-        })
-    }
-
-    fn valid_ns(&self, c: &Command) -> Result<(), Outcome> {
-        if c.nsid == NSID {
-            Ok(())
-        } else {
-            Err((SC_INVALID_NS, 0))
-        }
-    }
-
-    /// Validates SLBA/NLB; returns the byte offset and length.
-    fn range(&self, c: &Command) -> Result<(u64, u64), Outcome> {
-        self.valid_ns(c)?;
-        let slba = c.cdw10 as u64 | (c.cdw11 as u64) << 32;
-        let blocks = (c.cdw12 & 0xFFFF) as u64 + 1;
-        if slba.checked_add(blocks).is_none_or(|end| end > self.namespace_sectors()) {
-            return Err((SC_LBA_RANGE, 0));
-        }
-        Ok((slba * SECTOR, blocks * SECTOR))
-    }
-
-    fn flush(&mut self, c: &Command) -> Outcome {
-        if let Err(e) = self.valid_ns(c) {
-            return e;
-        }
-        match self.disk.flush() {
-            Ok(()) => (SC_OK, 0),
-            Err(_) => (SC_INTERNAL, 0),
-        }
-    }
-
-    fn read_write(&mut self, c: &Command, write: bool) -> Outcome {
-        let (offset, len) = match self.range(c) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        if len > MAX_TRANSFER {
-            return (SC_INVALID_FIELD, 0);
-        }
-        let mut buf = vec![0u8; len as usize];
-        if write {
-            if !self.copy_from_guest(c.prp1, c.prp2, &mut buf) {
-                return (SC_DATA_TRANSFER, 0);
-            }
-            match self.disk.write_at(offset, &buf) {
-                Ok(()) => (SC_OK, 0),
-                Err(_) => (SC_INTERNAL, 0),
-            }
-        } else {
-            if self.disk.read_at(offset, &mut buf).is_err() {
-                return (SC_INTERNAL, 0);
-            }
-            if self.copy_to_guest(c.prp1, c.prp2, &buf) {
-                (SC_OK, 0)
-            } else {
-                (SC_DATA_TRANSFER, 0)
-            }
-        }
-    }
-
-    fn write_zeroes(&mut self, c: &Command) -> Outcome {
-        let (offset, len) = match self.range(c) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let zeros = vec![0u8; (len.min(MAX_TRANSFER)) as usize];
-        let mut done = 0;
-        while done < len {
-            let n = (len - done).min(zeros.len() as u64) as usize;
-            if self.disk.write_at(offset + done, &zeros[..n]).is_err() {
-                return (SC_INTERNAL, 0);
-            }
-            done += n as u64;
-        }
-        (SC_OK, 0)
     }
 
     // ------------------------------------------------------------ registers
@@ -766,6 +747,169 @@ impl Nvme {
             _ => {}
         }
     }
+}
+
+/// The namespace's side of I/O commands, owned by the I/O thread.
+struct Namespace {
+    disk: Box<dyn DiskImage>,
+    mem: Arc<GuestMemory>,
+    sectors: u64,
+}
+
+impl Namespace {
+    fn execute(&mut self, c: &Command) -> Outcome {
+        match c.opcode {
+            0x00 => self.flush(c),
+            0x01 => self.read_write(c, true),
+            0x02 => self.read_write(c, false),
+            0x08 => self.write_zeroes(c),
+            0x09 => self.dataset_management(c),
+            _ => (SC_INVALID_OPCODE, 0),
+        }
+    }
+
+    fn valid_ns(&self, c: &Command) -> Result<(), Outcome> {
+        if c.nsid == NSID {
+            Ok(())
+        } else {
+            Err((SC_INVALID_NS, 0))
+        }
+    }
+
+    /// Validates a block range; returns the byte offset and length.
+    fn check(&self, slba: u64, blocks: u64) -> Result<(u64, u64), Outcome> {
+        if slba.checked_add(blocks).is_none_or(|end| end > self.sectors) {
+            return Err((SC_LBA_RANGE, 0));
+        }
+        Ok((slba * SECTOR, blocks * SECTOR))
+    }
+
+    /// Validates SLBA/NLB; returns the byte offset and length.
+    fn range(&self, c: &Command) -> Result<(u64, u64), Outcome> {
+        self.valid_ns(c)?;
+        self.check(c.cdw10 as u64 | (c.cdw11 as u64) << 32, (c.cdw12 & 0xFFFF) as u64 + 1)
+    }
+
+    fn flush(&mut self, c: &Command) -> Outcome {
+        if let Err(e) = self.valid_ns(c) {
+            return e;
+        }
+        match self.disk.flush() {
+            Ok(()) => (SC_OK, 0),
+            Err(_) => (SC_INTERNAL, 0),
+        }
+    }
+
+    fn read_write(&mut self, c: &Command, write: bool) -> Outcome {
+        let (offset, len) = match self.range(c) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        if len > MAX_TRANSFER {
+            return (SC_INVALID_FIELD, 0);
+        }
+        let mut buf = vec![0u8; len as usize];
+        if write {
+            if !copy_from_guest(&self.mem, c.prp1, c.prp2, &mut buf) {
+                return (SC_DATA_TRANSFER, 0);
+            }
+            let fua = c.cdw12 & (1 << 30) != 0;
+            match self.disk.write_at(offset, &buf).and_then(|()| if fua { self.disk.flush() } else { Ok(()) }) {
+                Ok(()) => (SC_OK, 0),
+                Err(_) => (SC_INTERNAL, 0),
+            }
+        } else {
+            if self.disk.read_at(offset, &mut buf).is_err() {
+                return (SC_INTERNAL, 0);
+            }
+            if copy_to_guest(&self.mem, c.prp1, c.prp2, &buf) {
+                (SC_OK, 0)
+            } else {
+                (SC_DATA_TRANSFER, 0)
+            }
+        }
+    }
+
+    fn write_zeroes(&mut self, c: &Command) -> Outcome {
+        let (offset, len) = match self.range(c) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        // DEAC: deallocate if possible (deallocated blocks read as zeros).
+        let r = if c.cdw12 & (1 << 25) != 0 {
+            self.disk.discard(offset, len)
+        } else {
+            self.disk.write_zeroes(offset, len)
+        };
+        match r {
+            Ok(()) => (SC_OK, 0),
+            Err(_) => (SC_INTERNAL, 0),
+        }
+    }
+
+    /// Dataset Management: deallocates the listed ranges if AD is set (the
+    /// other attributes are hints).
+    fn dataset_management(&mut self, c: &Command) -> Outcome {
+        if let Err(e) = self.valid_ns(c) {
+            return e;
+        }
+        let count = (c.cdw10 & 0xFF) as usize + 1;
+        let mut list = vec![0u8; count * 16];
+        if !copy_from_guest(&self.mem, c.prp1, c.prp2, &mut list) {
+            return (SC_DATA_TRANSFER, 0);
+        }
+        if c.cdw11 & (1 << 2) == 0 {
+            return (SC_OK, 0);
+        }
+        let mut ranges = Vec::with_capacity(count);
+        for r in list.chunks_exact(16) {
+            let blocks = u32::from_le_bytes(r[4..8].try_into().unwrap()) as u64;
+            let slba = u64::from_le_bytes(r[8..16].try_into().unwrap());
+            match self.check(slba, blocks) {
+                Ok(range) => ranges.push(range),
+                Err(e) => return e,
+            }
+        }
+        for (offset, len) in ranges {
+            if self.disk.discard(offset, len).is_err() {
+                return (SC_INTERNAL, 0);
+            }
+        }
+        (SC_OK, 0)
+    }
+}
+
+/// Splits a data buffer described by PRP1/PRP2 into guest segments.
+fn prp_segments(mem: &GuestMemory, prp1: u64, prp2: u64, len: u64) -> Option<Vec<(u64, usize)>> {
+    prp_walk(prp1, prp2, len, |gpa| {
+        let mut b = [0u8; 8];
+        mem.read(gpa, &mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    })
+}
+
+fn copy_to_guest(mem: &GuestMemory, prp1: u64, prp2: u64, data: &[u8]) -> bool {
+    let Some(segs) = prp_segments(mem, prp1, prp2, data.len() as u64) else { return false };
+    let mut off = 0;
+    for (gpa, n) in segs {
+        if mem.write(gpa, &data[off..off + n]).is_err() {
+            return false;
+        }
+        off += n;
+    }
+    true
+}
+
+fn copy_from_guest(mem: &GuestMemory, prp1: u64, prp2: u64, data: &mut [u8]) -> bool {
+    let Some(segs) = prp_segments(mem, prp1, prp2, data.len() as u64) else { return false };
+    let mut off = 0;
+    for (gpa, n) in segs {
+        if mem.read(gpa, &mut data[off..off + n]).is_err() {
+            return false;
+        }
+        off += n;
+    }
+    true
 }
 
 /// Resolves PRP1/PRP2 for a transfer of `len` bytes into `(gpa, bytes)`

@@ -126,6 +126,20 @@ impl DiskImage for CountingDisk {
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()
     }
+
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.inner.discard(offset, len)
+    }
+
+    fn write_zeroes(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.inner.write_zeroes(offset, len)?;
+        self.stats.add_disk(true, len);
+        Ok(())
+    }
+
+    fn discard_granularity(&self) -> u64 {
+        self.inner.discard_granularity()
+    }
 }
 
 #[cfg(test)]

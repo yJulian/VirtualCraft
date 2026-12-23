@@ -36,6 +36,7 @@ mod acpi;
 mod ahci;
 mod aml;
 mod balloon_auto;
+mod blkio;
 mod ata;
 #[cfg(windows)]
 mod audio_in;
@@ -72,6 +73,7 @@ mod vmstate;
 mod flash;
 mod fw_cfg;
 pub mod nat;
+pub mod netswitch;
 #[cfg(windows)]
 pub mod bridge;
 #[cfg(not(windows))]

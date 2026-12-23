@@ -30,9 +30,10 @@ impl Host {
 impl VncHost for Host {
     fn frame(&self) -> Option<Frame> {
         // The cursor goes along as a shape, the server draws it where a client wants that.
+        // With several monitors VNC shows the first one (as with VMware's VNC server).
         let vm = self.vm()?;
         let (width, height, rgba) = vm.framebuffer_rgba_with_cursor(false)?;
-        let cursor = vm.cursor_state().map(|c| CursorImage {
+        let cursor = vm.cursor_state(0).map(|c| CursorImage {
             visible: c.visible,
             x: c.x,
             y: c.y,
@@ -54,12 +55,13 @@ impl VncHost for Host {
 
     fn pointer(&self, x: f64, y: f64, buttons: u8, wheel: i32) {
         let Some(vm) = self.vm() else { return };
+        // VNC shows the first monitor; the pointer devices span all of them.
+        let (x, y, (w, h)) = vm.desktop_pointer(0, x, y);
         // The USB tablet places the pointer exactly; the PS/2 mouse is the
         // fallback until the guest has a USB stack running.
         if vm.tablet_active() {
             vm.send_tablet(x, y, wheel, buttons);
         } else {
-            let (w, h) = vm.screen_size().unwrap_or((1024, 768));
             let mut last = self.ps2.lock().unwrap();
             let (tx, ty) = (x * w as f64, y * h as f64);
             let (dx, dy) = ((tx - last.0).round() as i32, (ty - last.1).round() as i32);

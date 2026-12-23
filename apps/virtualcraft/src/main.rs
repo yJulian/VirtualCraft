@@ -1049,6 +1049,9 @@ impl App {
                     let mut display = c.display.mode.label().to_string();
                     if !c.is_headless() {
                         display = format!("{} · {}{}", display, c.display.adapter.label(), if c.display.accel3d { " · 3D" } else { "" });
+                        if c.display.effective_monitors() > 1 {
+                            display += &format!(" · {} monitors", c.display.effective_monitors());
+                        }
                     }
                     kv_grid(ui, "ov-hw", vec![
                         ("Display", display),

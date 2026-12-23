@@ -1,7 +1,7 @@
 //! ATA disks and ATAPI CD/DVD drives, independent of the transport (AHCI).
 //!
-//! Disks implement the 28/48-bit LBA read/write, flush and identify
-//! commands (no NCQ, no TRIM). CD/DVD drives speak MMC over `PACKET` with
+//! Disks implement the 28/48-bit LBA read/write, flush, identify and DATA
+//! SET MANAGEMENT (TRIM; trimmed sectors read as zeros) commands (no NCQ). CD/DVD drives speak MMC over `PACKET` with
 //! the commands OVMF, Linux and Windows' `cdrom.sys` issue for a read-only
 //! data disc (ISO image, 2048-byte sectors).
 
@@ -22,6 +22,8 @@ const ERROR_ABRT: u8 = 0x04;
 
 const SECTOR: u64 = 512;
 const CD_SECTOR: u64 = 2048;
+/// DATA SET MANAGEMENT: 512-byte blocks of range entries per command.
+const TRIM_MAX_BLOCKS: usize = 8;
 
 /// ATA signatures (LBA high/mid/low, count) after reset.
 pub const SIG_ATA: u32 = 0x0000_0101;
@@ -240,6 +242,7 @@ impl AtaDrive {
             0xCA | 0xCB | 0x30 | 0x31 | 0xC5 => {
                 self.disk_write(lba28(), count28(), !matches!(cmd.command, 0xCA | 0xCB), fetch)
             }
+            0x06 => self.disk_trim(cmd, fetch),
             0xE7 | 0xEA => {
                 if self.image.is_read_only() || self.image.flush().is_ok() {
                     Completion::ok()
@@ -260,7 +263,7 @@ impl AtaDrive {
             // READ VERIFY, SET FEATURES, SET MULTIPLE, INITIALIZE DEVICE
             // PARAMETERS, power management, SECURITY FREEZE LOCK, NOP-ish
             0x40 | 0x41 | 0x42 | 0xEF | 0xC6 | 0x91 | 0xE0..=0xE3 | 0xE6 | 0xF5 | 0x10..=0x1F => Completion::ok(),
-            // DEVICE RESET (ATAPI only), PACKET, IDENTIFY PACKET, NCQ, TRIM, SMART, logs
+            // DEVICE RESET (ATAPI only), PACKET, IDENTIFY PACKET, NCQ, SMART, logs
             _ => Completion::abort(),
         }
     }
@@ -286,6 +289,43 @@ impl AtaDrive {
             pio,
             ..if res.is_ok() { Completion::ok() } else { Completion::abort() }
         }
+    }
+
+    /// DATA SET MANAGEMENT with TRIM: `count` 512-byte blocks of 8-byte
+    /// range entries (48-bit LBA, 16-bit length; length 0 = unused entry).
+    fn disk_trim(&mut self, cmd: &AtaCommand, fetch: FetchData) -> Completion {
+        let blocks = cmd.count as usize;
+        if cmd.features & 1 == 0 || blocks == 0 || blocks > TRIM_MAX_BLOCKS || self.image.is_read_only() {
+            return Completion::abort();
+        }
+        let list = fetch(blocks * SECTOR as usize);
+        let mut ranges = Vec::new();
+        for e in list.chunks_exact(8) {
+            let e = u64::from_le_bytes(e.try_into().unwrap());
+            let (lba, len) = (e & 0xFFFF_FFFF_FFFF, e >> 48);
+            if len == 0 {
+                continue;
+            }
+            if lba + len > self.sectors() {
+                return Completion::abort();
+            }
+            ranges.push((lba, len));
+        }
+        // Neighbouring entries (Linux sends 64 KiB-sector pieces) in one go.
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (lba, len) in ranges {
+            match merged.last_mut() {
+                Some((l, n)) if *l + *n >= lba => *n = (*n).max(lba + len - *l),
+                _ => merged.push((lba, len)),
+            }
+        }
+        for (lba, len) in merged {
+            if self.image.discard(lba * SECTOR, len * SECTOR).is_err() {
+                return Completion::abort();
+            }
+        }
+        Completion::ok()
     }
 
     fn identify_disk(&self) -> Vec<u8> {
@@ -330,6 +370,11 @@ impl AtaDrive {
             *word = (sectors >> (16 * i)) as u16;
         }
         w[106] = 0x4000; // one logical sector per physical sector
+        if !self.image.is_read_only() {
+            w[69] = (1 << 14) | (1 << 5); // deterministic read after TRIM: zeros
+            w[105] = TRIM_MAX_BLOCKS as u16; // range list blocks per command
+            w[169] = 0x0001; // DATA SET MANAGEMENT / TRIM
+        }
         w[217] = 0x0001; // non-rotating medium
         finish_identify(&mut w)
     }
@@ -812,6 +857,39 @@ mod tests {
         let c = d.execute(&cmd, &[], &mut |_| unreachable!());
         assert_eq!(c.data.len(), 1024);
         assert!(c.data[..512].iter().all(|&b| b == 0xAB) && c.data[512..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn trim_zeroes_ranges() {
+        let mut d = AtaDrive::new(DriveKind::Disk, Box::new(Mem(vec![0xAA; 64 * 512])), "SN".into());
+        let id = d.identify_disk();
+        let word = |i: usize| u16::from_le_bytes([id[i * 2], id[i * 2 + 1]]);
+        assert_eq!(word(169) & 1, 1);
+        assert_eq!(word(69) & (1 << 14 | 1 << 5), 1 << 14 | 1 << 5);
+        let entry = |lba: u64, n: u64| (lba | n << 48).to_le_bytes();
+        let mut list = vec![0u8; 512];
+        list[0..8].copy_from_slice(&entry(4, 2));
+        list[8..16].copy_from_slice(&entry(6, 1)); // adjacent: merged
+        list[16..24].copy_from_slice(&entry(40, 3));
+        let cmd = AtaCommand { command: 0x06, features: 1, count: 1, ..Default::default() };
+        let c = d.execute(&cmd, &[], &mut |n| {
+            let mut l = list.clone();
+            l.resize(n, 0);
+            l
+        });
+        assert_eq!(c.status, STATUS_OK);
+        let read = AtaCommand { command: 0x25, lba: 0, count: 64, ..Default::default() };
+        let data = d.execute(&read, &[], &mut |_| unreachable!()).data;
+        for s in 0..64 {
+            let zero = matches!(s, 4..=6 | 40..=42);
+            assert!(data[s * 512..(s + 1) * 512].iter().all(|&b| b == if zero { 0 } else { 0xAA }), "sector {s}");
+        }
+        // Out of range and missing TRIM bit abort.
+        list[0..8].copy_from_slice(&entry(63, 2));
+        let c = d.execute(&cmd, &[], &mut |_| list.clone());
+        assert_eq!(c.status & STATUS_ERR, STATUS_ERR);
+        let c = d.execute(&AtaCommand { features: 0, ..cmd }, &[], &mut |_| list.clone());
+        assert_eq!(c.status & STATUS_ERR, STATUS_ERR);
     }
 
     #[test]
