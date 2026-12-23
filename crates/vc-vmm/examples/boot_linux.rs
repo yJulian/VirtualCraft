@@ -48,11 +48,21 @@ fn main() -> anyhow::Result<()> {
             })
             .into_iter()
             .collect(),
-        network: env("VC_NET").map(|_| NetSpec {
-            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
-            tcp_forwards: vec![(18022, 22)],
+        network: env("VC_NET").map(|net| NetSpec {
+            mac: [0x52, 0x54, 0, 0x12, 0x34, env("VC_MAC").and_then(|v| v.parse().ok()).unwrap_or(0x56)],
+            // NAT: SSH on 18022; named networks: VC_FWD=<host>:<guest>
+            tcp_forwards: match env("VC_FWD").and_then(|f| f.split_once(':').map(|(h, g)| (h.parse(), g.parse()))) {
+                Some((Ok(h), Ok(g))) => vec![(h, g)],
+                _ if net == "1" => vec![(18022, 22)],
+                _ => vec![],
+            },
             udp_forwards: vec![],
-            backend: NetBackend::Nat,
+            backend: match net.split_once(':') {
+                Some((kind @ ("internal" | "host-only"), name)) => {
+                    NetBackend::Switch { name: name.into(), host_only: kind == "host-only" }
+                }
+                _ => NetBackend::Nat,
+            },
             model: if env("VC_NIC").as_deref() == Some("e1000") { NicModel::E1000 } else { NicModel::VirtioNet },
         }),
         rtc_utc_offset: 0,

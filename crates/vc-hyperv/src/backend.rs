@@ -200,6 +200,9 @@ pub fn hyperv_notes(vm: &VmBundle) -> Vec<String> {
     if cfg.network.mode == NetworkMode::Bridged {
         notes.push("Bridged networking is not supported on Hyper-V (the Default Switch is used)".into());
     }
+    if cfg.network.mode.is_named() {
+        notes.push("Internal and host-only networks run on the native backend only (Hyper-V uses the Default Switch)".into());
+    }
     if cfg.os == OsType::Windows {
         notes.push("Windows guests get Secure Boot and a virtual TPM (Windows 11 compatible)".into());
     }

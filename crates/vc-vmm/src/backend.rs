@@ -170,9 +170,12 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
         if !crate::bridge::npcap_installed() {
             notes.push("Bridged networking needs Npcap (https://npcap.com)".into());
         }
-        if !cfg.network.forwards.is_empty() {
-            notes.push("Port forwards only apply to NAT networking".into());
-        }
+    }
+    if !cfg.network.mode.has_forwards() && cfg.network.mode != NetworkMode::None && !cfg.network.forwards.is_empty() {
+        notes.push("Port forwards only apply to NAT and host-only networking".into());
+    }
+    if let Some(problem) = cfg.network.name_problem() {
+        notes.push(problem);
     }
     if cfg.boot.iso.is_some() && cfg.boot.kernel.is_some() {
         notes.push("The ISO image is ignored for native kernel boot".into());

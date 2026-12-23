@@ -552,6 +552,15 @@ impl PciDevice for VirtioPci {
     fn restore_state(&mut self, state: &Value) -> Result<()> {
         load_fields!(self, state; device_feature_sel, driver_feature_sel, driver_features, status, config_generation,
             queue_sel, queues, config_vector, isr, msix, msix_pending);
+        // States of older versions may hold fewer queues (single-queue
+        // virtio-net); the driver never set the others up.
+        let n = self.dev.num_queues();
+        while self.queues.len() < n {
+            self.queues.push(Virtqueue::new(self.dev.queue_max_size()));
+        }
+        if self.msix.len() < n + 1 {
+            self.msix.resize(n + 1, MsixEntry { masked: true, ..Default::default() });
+        }
         self.cfg.restore(&state["config"])?;
         if self.status & STATUS_FEATURES_OK != 0 {
             self.dev.set_driver_features(self.driver_features);

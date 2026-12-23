@@ -64,6 +64,8 @@ pub struct CreateRequest {
     pub gpu: GpuMode,
     pub network: NetworkMode,
     pub bridge_adapter: Option<String>,
+    /// Name of the internal or host-only network.
+    pub network_name: String,
     pub location: String,
     /// Unattended installation ("Easy install"); needs an ISO.
     pub unattend: Option<UnattendRequest>,
@@ -327,6 +329,7 @@ impl CreateDialog {
                 gpu: GpuMode::None,
                 network: NetworkMode::User,
                 bridge_adapter: None,
+                network_name: String::new(),
                 location: vm_dir.display().to_string(),
                 unattend: None,
             },
@@ -677,7 +680,12 @@ impl CreateDialog {
                     self.validate_easy()?;
                 }
             },
-            Step::Hardware => {}
+            Step::Hardware => {
+                let net = vc_core::Network { mode: r.network, name: Some(r.network_name.clone()), ..Default::default() };
+                if let Some(problem) = net.name_problem() {
+                    return Err(problem);
+                }
+            }
             Step::Storage => {
                 if r.disk == DiskChoice::Existing {
                     check_file(&r.existing, "the disk image", true)?;
@@ -1174,12 +1182,28 @@ impl CreateDialog {
             segmented(
                 ui,
                 &mut r.network,
-                &[(NetworkMode::User, "NAT"), (NetworkMode::Bridged, "Bridged"), (NetworkMode::None, "No network")],
+                &[
+                    (NetworkMode::User, "NAT"),
+                    (NetworkMode::Bridged, "Bridged"),
+                    (NetworkMode::Internal, "Internal"),
+                    (NetworkMode::HostOnly, "Host-only"),
+                    (NetworkMode::None, "No network"),
+                ],
             );
             if r.network == NetworkMode::User {
                 ui.label(RichText::new("Internet through the host, DHCP").color(WEAK));
             }
         });
+        if r.network.is_named() {
+            ui.horizontal(|ui| {
+                ui.label("Network name");
+                ui.add(egui::TextEdit::singleline(&mut r.network_name).hint_text("e.g. lab").desired_width(160.0));
+            });
+            ui.label(RichText::new(named_network_hint(r.network, &r.network_name)).small().color(WEAK));
+            if r.backend == BackendKind::HyperV {
+                ui.label(RichText::new("Internal and host-only networks need the native backend.").small().color(WEAK));
+            }
+        }
         if r.network == NetworkMode::Bridged {
             crate::bridge_ui::adapter_picker(ui, "create-bridge", &mut r.bridge_adapter);
             if r.gpu == GpuMode::Partition {
@@ -1329,7 +1353,15 @@ impl CreateDialog {
             (if t == Template::LinuxKernel { "Kernel" } else if t == Template::ExistingDisk { "Disk image" } else { "ISO image" }, media, Step::Media),
             ("Hardware", hw, Step::Hardware),
             ("Display", display, Step::Hardware),
-            ("Network", r.network.label().into(), Step::Hardware),
+            (
+                "Network",
+                if r.network.is_named() {
+                    format!("{} \"{}\"", r.network.label(), r.network_name.trim())
+                } else {
+                    r.network.label().into()
+                },
+                Step::Hardware,
+            ),
             ("Backend", r.backend.label().into(), Step::Hardware),
             ("Storage", storage, storage_step),
         ];
@@ -1607,6 +1639,24 @@ fn opt_path(s: &str) -> Option<PathBuf> {
     (!t.is_empty()).then(|| PathBuf::from(t))
 }
 
+/// What an internal or host-only network gives the guest (wizard and settings).
+pub(crate) fn named_network_hint(mode: NetworkMode, name: &str) -> String {
+    match mode {
+        NetworkMode::HostOnly => {
+            let s = vc_core::Network::host_only_subnet(name);
+            format!(
+                "VMs with the same network name see each other. DHCP gives {0}.{1}.{2}.10-250; \
+                 the host is {0}.{1}.{2}.1 (reaches the host's localhost). No internet. \
+                 The host reaches guests through port forwards on 127.0.0.1.",
+                s[0], s[1], s[2]
+            )
+        }
+        _ => "VMs with the same network name see each other (Ethernet). No host, no internet, \
+              no DHCP: give the guests static addresses or run a DHCP server in one of them."
+            .into(),
+    }
+}
+
 fn file_name(s: &str) -> Option<String> {
     opt_path(s).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
 }
@@ -1698,6 +1748,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
     cfg.backend.kind = req.backend;
     cfg.network.mode = req.network;
     cfg.network.bridge_adapter = if req.network == NetworkMode::Bridged { req.bridge_adapter.clone() } else { None };
+    cfg.network.name = req.network.is_named().then(|| req.network_name.trim().to_string());
     match req.mode {
         BootMode::Kernel => {
             cfg.boot.cmdline = req.cmdline.trim().to_string();

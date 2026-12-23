@@ -224,14 +224,27 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
     let forwards = |p: Protocol| -> Vec<(u16, u16)> {
         cfg.network.forwards.iter().filter(|f| f.protocol == p).map(|f| (f.host_port, f.guest_port)).collect()
     };
-    let network = (cfg.network.mode == NetworkMode::User || bridged).then(|| NetSpec {
+    let backend = match cfg.network.mode {
+        NetworkMode::None => None,
+        NetworkMode::User => Some(NetBackend::Nat),
+        NetworkMode::Bridged => {
+            cfg.network.bridge_adapter.clone().map(|a| NetBackend::Bridged(a, cfg.network.bridge_mac_translation))
+        }
+        mode @ (NetworkMode::Internal | NetworkMode::HostOnly) => {
+            if let Some(problem) = cfg.network.name_problem() {
+                anyhow::bail!("{problem} (Settings > Network)");
+            }
+            Some(NetBackend::Switch {
+                name: cfg.network.name.clone().unwrap_or_default().trim().to_string(),
+                host_only: mode == NetworkMode::HostOnly,
+            })
+        }
+    };
+    let network = backend.map(|backend| NetSpec {
         mac: mac_for(cfg.id.as_bytes()),
         tcp_forwards: forwards(Protocol::Tcp),
         udp_forwards: forwards(Protocol::Udp),
-        backend: match (bridged, &cfg.network.bridge_adapter) {
-            (true, Some(a)) => NetBackend::Bridged(a.clone(), cfg.network.bridge_mac_translation),
-            _ => NetBackend::Nat,
-        },
+        backend,
         model: match cfg.network.model {
             vc_core::NicModel::VirtioNet => NicModel::VirtioNet,
             vc_core::NicModel::E1000 => NicModel::E1000,

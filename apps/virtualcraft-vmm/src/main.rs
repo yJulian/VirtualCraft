@@ -1,5 +1,6 @@
 //! `virtualcraft-vmm` – runs a single VM: natively on the host hypervisor
-//! (WHPX), or with `--hyperv` as stand-in process for a Hyper-V VM.
+//! (WHPX), or with `--hyperv` as stand-in process for a Hyper-V VM; with
+//! `--net-switch` it is the switch of an internal or host-only network.
 //! Normally started by `virtualcraft` / `virtualcraft-cli`, not by hand.
 
 use std::path::PathBuf;
@@ -48,8 +49,19 @@ fn redirect_output(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `--net-switch <internal:name|host-only:name>`: runs the switch of a named
+/// network (`vc_vmm::netswitch`), started by the first VM on that network.
+fn net_switch() -> Option<anyhow::Result<()>> {
+    let mut args = std::env::args().skip(1);
+    (args.next().as_deref() == Some("--net-switch"))
+        .then(|| vc_vmm::netswitch::run_switch(&args.next().unwrap_or_default()))
+}
+
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    if let Some(r) = net_switch() {
+        return r;
+    }
     let a = Args::parse();
     if let Some(log) = &a.log {
         redirect_output(log)?;
@@ -86,6 +98,9 @@ fn redirect_output(path: &std::path::Path) -> anyhow::Result<()> {
 
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
+    if let Some(r) = net_switch() {
+        return r;
+    }
     let a = Args::parse();
     #[cfg(unix)]
     if let Some(log) = &a.log {

@@ -112,7 +112,7 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Firmware | UEFI: OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`). BIOS: SeaBIOS from ROM below 4 GiB, aliased at 0xE0000, SeaVGABIOS as the VGA option ROM. Both get memory map, boot order, ACPI table loader and SMBIOS through `fw_cfg` (BIOS: with the DMA interface) |
 | Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window) or VMware SVGA II (`--video vmware`: Linux `vmwgfx` with screen targets and hardware cursor; the open-vm-tools of Fedora/Ubuntu adapt the guest resolution to the window via GuestRPC; Windows gets the same with the Guest Additions in `guest/windows`: display driver `vcdisp` + agent `vc-agent`; under UEFI the firmware screen is a ramfb; experimental `--accel3d`: SVGA3D DX10 contexts rendered with Direct3D 11 on the host GPU, see `docs/graphics-plan.md`), shared-memory display with dirty tracking, linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
-| Network | built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
+| Network | virtio-net with multiqueue (one queue pair per vCPU up to 8, MSI-X vector per queue, control queue with RX filter; single-queue drivers see a one-pair device) or e1000. Modes: built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP/UDP port forwards; bridged via Npcap; **internal** and **host-only** VM-to-VM networks (see below) |
 | TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json` |
 | Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC – in the hypervisor's own format, see `HvVm::save_cpu`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
@@ -127,6 +127,47 @@ fallback.
 
 **Not native yet:** SMM (WHPX has none, so Secure Boot uses an OVMF build without SMM: enforcement works, but
 the variable store is not protected against the guest OS), floppy drives.
+
+#### Internal and host-only networks
+
+```powershell
+# Two VMs on the internal network "lab": they see each other at L2, nothing else
+virtualcraft-cli set "VM A" --network internal --network-name lab
+virtualcraft-cli set "VM B" --network internal --network-name lab
+# Host-only: DHCP from VirtualCraft, the host takes part; SSH from the host via a forward
+virtualcraft-cli set "VM C" --network host-only --network-name dev
+virtualcraft-cli create "VM D" --iso alpine.iso --network host-only --network-name dev --forward 2223:22
+```
+
+In `vm.toml`: `[network] mode = "internal"` or `"host-only"`, `name = "lab"`. VMs with the same mode and name
+share one network; no driver, Npcap or admin rights are needed. Like port forwards, the network is open to every
+program on this computer (its switch listens on 127.0.0.1), not to other machines.
+
+* **internal**: a plain Ethernet segment between the VMs. No DHCP, no host, no internet – give the guests static
+  addresses (or run a DHCP server in one of them).
+* **host-only**: as internal, plus VirtualCraft's DHCP server in a subnet of its own, `192.168.N.0/24` with N
+  between 100 and 199 derived from the network name (shown in the settings and by `virtualcraft-cli info`).
+  Guests get `.10`–`.250` (leases by MAC address), no gateway and no DNS. The host is `.1`: connections from a
+  guest to `192.168.N.1:<port>` reach the host's `127.0.0.1:<port>`, and the VM's port forwards
+  (`127.0.0.1:<host port>` → guest) work as with NAT. Ping to `.1` is answered.
+
+  **Trade-off:** the host has no network interface in the subnet (that would need a TAP or Npcap driver), so host
+  programs cannot open `192.168.N.x` directly – they reach guests only through the forwarded ports on 127.0.0.1.
+  Every VMM answers as `.1` for its own guest with its user-mode TCP/IP stack (the NAT engine without internet).
+
+How it works (`vc-vmm/src/netswitch.rs`): every network has one learning Ethernet switch (MAC learning with
+aging, broadcast/multicast and unknown unicast flooded, the host-only DHCP server) behind a UDP socket on
+127.0.0.1. The first VM on a network starts it as a small process (`virtualcraft-vmm --net-switch host-only:dev`)
+that ends 30 s after the last VM left, so the network survives any VM quitting or crashing. VMMs exchange one
+Ethernet frame per datagram with it. UDP on loopback was chosen because it works the same on Windows and Linux
+without rights or drivers, needs no framing and leaves nothing behind when a process dies; shared memory would
+be faster but needs per-OS code and its own liveness protocol. The switch port is one of eight candidates in
+20000–29999 derived from the network name; VMMs find it with a HELLO that the switch answers with the network's
+name (foreign programs on a candidate port are skipped), and binding the port is the election when two VMs start
+at once. Links and switch exchange keep-alives every second: the switch forgets VMs silent for 5 s, VMMs look for
+(and if needed start) a new switch after 3 s of silence, so a killed switch costs a few seconds of traffic.
+Every frame is one loopback datagram to the switch and one from it (no offloads); `VC_TRACE_NET=1` logs
+the switch a VMM uses and every frame.
 
 Older `vm.toml` files with options of the removed QEMU backend still load:
 the backend `qemu` becomes `auto`, the e1000e/RTL8139 cards an e1000, the Cirrus/VirtIO GPU adapters the standard VGA.
@@ -186,8 +227,8 @@ Requirements and differences:
   and clipboard sync stay off. Kernel-mode users of the backdoor (the Linux VMware platform code, vmmouse)
   work either way.
 * Not available on Linux yet: host audio (the guest's sound card plays into the void and records silence),
-  bridged networking, USB passthrough and the host-shutdown handling. NAT, disks, display, VNC, TPM, shared
-  folders and snapshots are host independent.
+  bridged networking, USB passthrough and the host-shutdown handling. NAT, internal and host-only networks,
+  disks, display, VNC, TPM, shared folders and snapshots are host independent.
 * The KVM local APIC timer runs at 1 GHz; Linux guests learn this through the VMware timing leaf.
 
 Building for Linux: `cargo build --release` on a Linux machine (the GUI also needs the usual X11/Wayland
@@ -300,7 +341,8 @@ the environment variable `VIRTUALCRAFT_HOME`.
 cargo test --workspace
 # Test the native VMM directly (serial console on stdout):
 cargo run -p vc-vmm --example boot_linux -- <bzImage> <initrd> <seconds> "rdinit=/bin/sh"
-#   Environment variables: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2"
+#   Environment variables: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2",
+#   VC_NET=internal:<name>|host-only:<name> (named network), VC_MAC=<last byte> (several VMs on one network)
 cargo run -p vc-vmm --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.png [disk.vhdx|install.iso ...]
 cargo run -p vc-vmm --example boot_uefi -- bios - <seconds> shot.png [disk.vhdx|install.iso ...]   # SeaBIOS
 #   .iso = DVD drive; VC_SATA, VC_NVME, VC_IDE, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (screenshot every n s),
