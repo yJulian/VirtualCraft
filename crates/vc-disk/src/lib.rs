@@ -10,6 +10,7 @@ use anyhow::{bail, Result};
 pub mod copy;
 pub mod crc32c;
 pub mod raw;
+mod sparse;
 pub mod tools;
 pub mod vhdx;
 
@@ -26,7 +27,33 @@ pub trait DiskImage: Send {
     fn may_have_data(&self, _offset: u64, _len: u64) -> bool {
         true
     }
+    /// Makes `offset..offset+len` read as zeros and lets the image release
+    /// the space behind it where the format can (TRIM / UNMAP / DISCARD).
+    /// Afterwards the range reads as zeros – deterministically, also in a
+    /// differencing disk whose parent has data there.
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.write_zeroes(offset, len)
+    }
+    /// Writes zeros to `offset..offset+len`.
+    fn write_zeroes(&mut self, offset: u64, len: u64) -> Result<()> {
+        let zeros = vec![0u8; len.min(ZERO_CHUNK) as usize];
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(ZERO_CHUNK) as usize;
+            self.write_at(offset + done, &zeros[..n])?;
+            done += n as u64;
+        }
+        Ok(())
+    }
+    /// Discards of whole, aligned units of this size release space; smaller
+    /// pieces are only zeroed. Reported to guests as discard granularity.
+    fn discard_granularity(&self) -> u64 {
+        4096
+    }
 }
+
+/// Zeros are written in pieces of this size.
+const ZERO_CHUNK: u64 = 1 << 20;
 
 /// Image formats this crate can open natively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
