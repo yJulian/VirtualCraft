@@ -1182,8 +1182,8 @@ impl CreateDialog {
         });
         if r.network == NetworkMode::Bridged {
             crate::bridge_ui::adapter_picker(ui, "create-bridge", &mut r.bridge_adapter);
-            if r.backend == BackendKind::HyperV {
-                ui.label(RichText::new("Bridged networking needs the native backend.").small().color(WEAK));
+            if r.gpu == GpuMode::Partition {
+                ui.label(RichText::new("Bridged networking needs the native backend (not with GPU partitioning).").small().color(WEAK));
             }
         }
 
@@ -1192,23 +1192,21 @@ impl CreateDialog {
             ui.horizontal(|ui| {
                 ui.label("Backend");
                 egui::ComboBox::from_id_salt("create-backend").selected_text(r.backend.label()).show_ui(ui, |ui| {
-                    for b in BackendKind::ALL {
+                    for b in BackendKind::SELECTABLE {
                         ui.selectable_value(&mut r.backend, *b, b.label());
                     }
                 });
             });
-            ui.label(RichText::new("Automatic runs the VM on the native VMM (Hyper-V for GPU partitioning).").small().color(WEAK));
+            ui.label(RichText::new("Automatic runs the VM on the native VMM (on the deprecated Hyper-V backend with GPU partitioning).").small().color(WEAK));
             if r.mode == BootMode::Firmware {
                 ui.add_space(4.0);
                 let mut gpu = r.gpu == GpuMode::Partition;
-                if ui.checkbox(&mut gpu, "Share the host GPU (GPU partitioning, runs on Hyper-V)").changed() {
+                if ui.checkbox(&mut gpu, "Share the host GPU (GPU partitioning, deprecated Hyper-V backend)").changed() {
                     r.gpu = if gpu { GpuMode::Partition } else { GpuMode::None };
                     if gpu {
-                        r.backend = BackendKind::HyperV;
+                        r.backend = BackendKind::Auto;
                         r.firmware = Firmware::Uefi;
                         r.disk_format = DiskFormat::Vhdx;
-                    } else if r.backend == BackendKind::HyperV {
-                        r.backend = BackendKind::Auto;
                     }
                 }
             }

@@ -65,6 +65,12 @@ fn probe() -> &'static Probe {
     })
 }
 
+/// The Hyper-V backend is deprecated: everything but GPU partitioning
+/// (Secure Boot, TPM 2.0, …) runs on the native VMM.
+pub const DEPRECATED: &str = "The Hyper-V backend is deprecated and only runs VMs with GPU partitioning. \
+     Set the backend to Automatic or Native (the guest then sees new hardware and Hyper-V's TPM state is not \
+     carried over – keep the BitLocker recovery key at hand) or enable GPU partitioning.";
+
 const NO_ACCESS_HINT: &str = "VMs start with an elevation prompt. To avoid the prompt: add your account to the \
      “Hyper-V Administrators” group (File > Set up Hyper-V) and sign in again.";
 
@@ -80,7 +86,7 @@ impl Backend for HyperVBackend {
         } else if self.vmm.is_none() {
             (false, format!("{VMM_BINARY} not found (expected next to the application)"))
         } else if p.access.is_ok() {
-            (true, "Hyper-V ready".to_string())
+            (true, "Hyper-V ready (deprecated, GPU partitioning only)".to_string())
         } else {
             (true, NO_ACCESS_HINT.to_string())
         };
@@ -118,6 +124,9 @@ impl Backend for HyperVBackend {
             problems.push(info.detail);
         }
         let cfg = &vm.config;
+        if cfg.hardware.gpu != GpuMode::Partition {
+            problems.push(DEPRECATED.into());
+        }
         if cfg.boot.kernel.is_some() {
             problems.push("Hyper-V cannot boot a Linux kernel directly – use UEFI boot".into());
         }
@@ -181,7 +190,10 @@ impl Backend for HyperVBackend {
 /// Notes about this VM on Hyper-V (shown in the overview).
 pub fn hyperv_notes(vm: &VmBundle) -> Vec<String> {
     let cfg = &vm.config;
-    let mut notes = vec!["Hyper-V devices: SCSI disks, synthetic network (“Default Switch”), VMBus graphics".to_string()];
+    let mut notes = vec![
+        "The Hyper-V backend is deprecated and only kept for GPU partitioning".to_string(),
+        "Hyper-V devices: SCSI disks, synthetic network (“Default Switch”), VMBus graphics".to_string(),
+    ];
     if cfg.network.mode == NetworkMode::User && !cfg.network.forwards.is_empty() {
         notes.push("Hyper-V has no port forwarding – the guest is reachable via its IP on the Default Switch".into());
     }

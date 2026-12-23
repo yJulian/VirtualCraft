@@ -240,7 +240,7 @@ struct CreateArgs {
     headless: bool,
     #[arg(long, default_value = "auto")]
     backend: BackendKind,
-    /// GPU acceleration: none or partition (GPU-P, runs on Hyper-V)
+    /// GPU acceleration: none or partition (GPU-P, runs on the deprecated Hyper-V backend)
     #[arg(long)]
     gpu: Option<GpuMode>,
     /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx)
@@ -303,7 +303,7 @@ struct SetArgs {
     cmdline: Option<String>,
     #[arg(long)]
     backend: Option<BackendKind>,
-    /// GPU acceleration: none or partition (GPU-P, Hyper-V)
+    /// GPU acceleration: none or partition (GPU-P, deprecated Hyper-V backend)
     #[arg(long)]
     gpu: Option<GpuMode>,
     /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx)
@@ -628,6 +628,17 @@ fn progress_printer(label: &str) -> impl FnMut(u64, u64) + '_ {
     }
 }
 
+/// The Hyper-V backend is deprecated and only runs VMs with GPU partitioning.
+fn warn_hyperv_deprecated(c: &VmConfig) {
+    if c.backend.kind == BackendKind::HyperV {
+        if c.hardware.gpu == GpuMode::Partition {
+            eprintln!("Note: the Hyper-V backend is deprecated; --gpu partition alone selects it (--backend auto)");
+        } else {
+            eprintln!("Warning: {}", vc_backends::HYPERV_DEPRECATED);
+        }
+    }
+}
+
 fn ensure_stopped(vm: &VmBundle) -> Result<()> {
     if runtime::state(vm).is_active() {
         bail!("“{}” is running – stop it first", vm.config.name);
@@ -821,6 +832,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(g) = a.gpu {
                 cfg.hardware.gpu = g;
             }
+            warn_hyperv_deprecated(&cfg);
             if let Some(v) = a.video {
                 cfg.display.adapter = v;
             }
@@ -1030,6 +1042,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(g) = a.gpu {
                 c.hardware.gpu = g;
+            }
+            if a.backend.is_some() || a.gpu.is_some() {
+                warn_hyperv_deprecated(c);
             }
             if let Some(v) = a.video {
                 c.display.adapter = v;

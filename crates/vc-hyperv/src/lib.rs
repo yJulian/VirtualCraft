@@ -1,5 +1,6 @@
-//! Hyper-V backend: runs VirtualCraft bundles as Hyper-V VMs (generation 2),
-//! which enables GPU partitioning (GPU-P), Secure Boot and a virtual TPM.
+//! Hyper-V backend (deprecated): runs VirtualCraft bundles as Hyper-V VMs
+//! (generation 2). Only kept for GPU partitioning (GPU-P), which WHPX cannot
+//! offer; Secure Boot and TPM 2.0 run on the native VMM.
 //!
 //! The Hyper-V VM is created and updated from the bundle on every start
 //! (PowerShell Hyper-V module, see `provision.ps1`); while it runs, a proxy
@@ -13,7 +14,7 @@ mod provision;
 #[cfg(windows)]
 pub mod proxy;
 
-pub use backend::{hyperv_notes, HyperVBackend};
+pub use backend::{hyperv_notes, HyperVBackend, DEPRECATED};
 
 /// One-time setup: adds the current user to the local "Hyper-V
 /// Administrators" group (well-known SID S-1-5-32-578), with a UAC prompt.
