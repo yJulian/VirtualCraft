@@ -121,6 +121,8 @@ pub struct VmSpec {
     pub video: VideoModel,
     /// SVGA3D on the host GPU (VMware SVGA adapter only).
     pub accel3d: bool,
+    /// Monitors of the VMware SVGA adapter (1 to `svga::MAX_MONITORS`).
+    pub monitors: usize,
     pub serial_sink: SerialSink,
     /// Disks and CD/DVD drives in boot order.
     pub disks: Vec<DiskSpec>,
@@ -470,7 +472,7 @@ impl Vm {
                 }
                 VideoModel::Svga => {
                     let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_VGA, 0));
-                    let svga = VmwareSvga::new(hv.clone(), mem.clone(), bios, irq, ramfb.clone(), spec.accel3d)?;
+                    let svga = VmwareSvga::new(hv.clone(), mem.clone(), bios, irq, ramfb.clone(), spec.accel3d, spec.monitors)?;
                     let svga = Arc::new(Mutex::new(svga));
                     slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: svga.clone() });
                     display = Display::Svga(svga.clone());
@@ -784,7 +786,7 @@ impl Vm {
             tsc_hz,
             apic_hz,
             shutdown_requested: AtomicBool::new(false),
-            guest_rpc: Mutex::new(GuestRpc::new(!spec.windows_guest)),
+            guest_rpc: Mutex::new(GuestRpc::new(!spec.windows_guest, if spec.video == VideoModel::Svga { spec.monitors } else { 1 })),
             mem,
             stats,
         });
@@ -1058,7 +1060,7 @@ impl Vm {
         match &self.display {
             Display::None => None,
             Display::Vga(vga) => vga.lock().unwrap().snapshot(),
-            Display::Svga(svga) => svga.lock().unwrap().snapshot_with_cursor(cursor),
+            Display::Svga(svga) => svga.lock().unwrap().snapshot_head(0, cursor),
             Display::Linear(fb) => {
                 let mut data = vec![0u8; fb.size() as usize];
                 self.shared.mem.read(fb.base, &mut data).ok()?;
@@ -1076,44 +1078,86 @@ impl Vm {
         matches!(&self.display, Display::Svga(svga) if svga.lock().unwrap().gpu_presentable())
     }
 
-    /// Updates the shared GPU texture (see `VmwareSvga::present_gpu`); the
-    /// cursor is then left to the viewer.
-    pub fn present_gpu(&self, screen: &mut Screen) -> Option<crate::svga::GpuPresent> {
-        match &self.display {
-            Display::Svga(svga) => {
-                let mut s = svga.lock().unwrap();
-                s.set_cursor_in_picture(false);
-                s.present_gpu(screen)
+    /// Brings the pictures of all monitors up to date (`screens[i]` is
+    /// monitor `i`; extra entries stay empty); returns what changed in each.
+    /// `with_cursor`: draw the hardware cursor into them (`false` when the
+    /// viewer draws it). With `gpu` (see [`Vm::gpu_presentable`]) monitor 0
+    /// goes into the shared GPU texture instead, without the cursor.
+    pub fn update_screens(&self, screens: &mut [Screen], with_cursor: bool, gpu: bool) -> (Option<crate::svga::GpuPresent>, Vec<Option<Rect>>) {
+        let count = screens.len();
+        let single = |d: Option<Rect>| {
+            let mut v = vec![None; count];
+            if let Some(first) = v.first_mut() {
+                *first = d;
             }
-            _ => None,
-        }
-    }
-
-    /// The hardware cursor while the viewer draws it.
-    pub fn cursor_state(&self) -> Option<vc_core::CursorState> {
+            v
+        };
+        let Some(first) = screens.first_mut() else { return (None, Vec::new()) };
         match &self.display {
-            Display::Svga(svga) => Some(svga.lock().unwrap().cursor_state()),
-            _ => None,
-        }
-    }
-
-    /// Brings `screen` up to date with the guest picture; returns the
-    /// rectangle that changed. `with_cursor`: draw the hardware cursor into
-    /// it (`false` when the viewer draws it).
-    pub fn update_screen(&self, screen: &mut Screen, with_cursor: bool) -> Option<Rect> {
-        match &self.display {
-            Display::None => None,
-            Display::Vga(vga) => vga.lock().unwrap().update_screen(screen),
+            Display::None => (None, single(None)),
+            Display::Vga(vga) => {
+                let d = vga.lock().unwrap().update_screen(first);
+                (None, single(d))
+            }
             Display::Svga(svga) => {
                 let mut s = svga.lock().unwrap();
-                s.set_cursor_in_picture(with_cursor);
-                s.update_screen(screen)
+                s.set_cursor_in_picture(with_cursor && !gpu);
+                s.update_screens(screens, gpu)
             }
             Display::Linear(_) => {
-                let (w, h, rgba) = self.framebuffer_rgba()?;
-                screen.replace(w, h, &rgba)
+                let d = self.framebuffer_rgba().and_then(|(w, h, rgba)| first.replace(w, h, &rgba));
+                (None, single(d))
             }
         }
+    }
+
+    /// Monitors of the display adapter (1 unless the VMware SVGA adapter has more).
+    pub fn monitors(&self) -> usize {
+        match &self.display {
+            Display::Svga(svga) => svga.lock().unwrap().monitors(),
+            _ => 1,
+        }
+    }
+
+    /// The picture of monitor `screen` (see [`Vm::framebuffer_rgba_with_cursor`]).
+    pub fn screen_rgba(&self, screen: usize, cursor: bool) -> Option<(u32, u32, Vec<u8>)> {
+        match &self.display {
+            Display::Svga(svga) => svga.lock().unwrap().snapshot_head(screen, cursor),
+            _ if screen == 0 => self.framebuffer_rgba_with_cursor(cursor),
+            _ => None,
+        }
+    }
+
+    /// The hardware cursor on monitor `screen` while the viewer draws it.
+    pub fn cursor_state(&self, screen: usize) -> Option<vc_core::CursorState> {
+        match &self.display {
+            Display::Svga(svga) => Some(svga.lock().unwrap().cursor_state(screen)),
+            _ => None,
+        }
+    }
+
+    /// Where the monitors lie in the guest's desktop (one entry per
+    /// monitor, `None` for one the guest does not use).
+    pub fn screen_layout(&self) -> Vec<Option<crate::svga::HeadPlace>> {
+        match &self.display {
+            Display::Svga(svga) => svga.lock().unwrap().layout(),
+            _ => vec![self.screen_size().map(|(width, height)| crate::svga::HeadPlace { x: 0, y: 0, width, height })],
+        }
+    }
+
+    /// Maps a pointer position on monitor `screen` (`x`, `y` in 0.0..=1.0
+    /// of that monitor) to the whole desktop, which the USB tablet's range
+    /// covers, and returns it with the desktop size in pixels.
+    pub fn desktop_pointer(&self, screen: usize, x: f64, y: f64) -> (f64, f64, (u32, u32)) {
+        let places = self.screen_layout();
+        let fallback = (x, y, self.screen_size().unwrap_or((1024, 768)));
+        let Some(here) = places.get(screen).copied().flatten() else { return fallback };
+        let Some(bounds) = desktop_bounds(&places) else { return fallback };
+        let gx = here.x as f64 + x * here.width as f64;
+        let gy = here.y as f64 + y * here.height as f64;
+        let nx = (gx - bounds.x as f64) / bounds.width as f64;
+        let ny = (gy - bounds.y as f64) / bounds.height as f64;
+        (nx, ny, (bounds.width, bounds.height))
     }
 
     pub fn cpus(&self) -> u32 {
@@ -1123,8 +1167,14 @@ impl Vm {
     /// Asks the guest (open-vm-tools on a VMware SVGA adapter) to use this
     /// display resolution; returns whether a guest component takes such requests.
     pub fn request_resolution(&self, width: u32, height: u32) -> bool {
+        self.request_screen_size(0, width, height)
+    }
+
+    /// [`Vm::request_resolution`] for monitor `screen` (the others keep
+    /// the size last asked for).
+    pub fn request_screen_size(&self, screen: usize, width: u32, height: u32) -> bool {
         let mut rpc = self.shared.guest_rpc.lock().unwrap();
-        rpc.request_resolution(width, height);
+        rpc.request_screen_size(screen, width, height);
         rpc.resolution_supported()
     }
 
@@ -1199,6 +1249,21 @@ impl Vm {
     pub fn drop_status(&self) -> crate::guest_rpc::DropStatus {
         self.shared.guest_rpc.lock().unwrap().drop_status()
     }
+}
+
+/// The bounding box of the monitors in use (the desktop the USB tablet covers).
+fn desktop_bounds(places: &[Option<crate::svga::HeadPlace>]) -> Option<crate::svga::HeadPlace> {
+    let mut it = places.iter().flatten().filter(|p| p.width > 0 && p.height > 0);
+    let first = *it.next()?;
+    let (mut x0, mut y0) = (first.x as i64, first.y as i64);
+    let (mut x1, mut y1) = (x0 + first.width as i64, y0 + first.height as i64);
+    for p in it {
+        x0 = x0.min(p.x as i64);
+        y0 = y0.min(p.y as i64);
+        x1 = x1.max(p.x as i64 + p.width as i64);
+        y1 = y1.max(p.y as i64 + p.height as i64);
+    }
+    Some(crate::svga::HeadPlace { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
 }
 
 // The NAT thread only holds weak references to the NIC: the NIC owns the

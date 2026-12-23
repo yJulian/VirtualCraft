@@ -112,6 +112,9 @@ enum Command {
         vm: String,
         #[arg(short, long)]
         output: PathBuf,
+        /// Monitor to capture (1 = the first)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4))]
+        monitor: u32,
     },
     /// Shows the logs of a VM
     Log {
@@ -249,6 +252,9 @@ struct CreateArgs {
     /// 3D acceleration on the host GPU (native backend, --video vmware; experimental)
     #[arg(long)]
     accel3d: bool,
+    /// Monitors of the VMware SVGA adapter, 1 to 4 (native backend, --video vmware)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
+    monitors: Option<u32>,
     /// TPM 2.0 for the guest (default: on for Windows guests)
     #[arg(long, conflicts_with = "no_tpm")]
     tpm: bool,
@@ -318,6 +324,9 @@ struct SetArgs {
     /// 3D acceleration on the host GPU on or off (native backend, VMware SVGA; experimental)
     #[arg(long)]
     accel3d: Option<bool>,
+    /// Monitors of the VMware SVGA adapter, 1 to 4 (native backend)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
+    monitors: Option<u32>,
     /// TPM 2.0 on or off
     #[arg(long)]
     tpm: Option<bool>,
@@ -402,6 +411,7 @@ impl SetArgs {
             && self.gpu.is_none()
             && self.video.is_none()
             && self.accel3d.is_none()
+            && self.monitors.is_none()
             && self.tpm.is_none()
             && self.audio_input.is_none()
             && self.secure_boot.is_none()
@@ -848,6 +858,9 @@ fn run(cli: Cli) -> Result<()> {
                 cfg.display.adapter = v;
             }
             cfg.display.accel3d = a.accel3d;
+            if let Some(n) = a.monitors {
+                cfg.display.monitors = n;
+            }
             if a.tpm || a.no_tpm {
                 cfg.hardware.tpm = a.tpm;
             }
@@ -926,7 +939,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("CPUs/RAM:    {} / {}", c.hardware.cpus, format_size(c.hardware.memory_mib << 20));
             println!("Firmware:    {}", c.hardware.firmware.label());
             let accel = if c.display.accel3d { ", 3D" } else { "" };
-            println!("Display:     {} ({}{accel})", c.display.mode.label(), c.display.adapter.label());
+            let n = c.display.effective_monitors();
+            let monitors = if n > 1 { format!(", {n} monitors") } else { String::new() };
+            println!("Display:     {} ({}{accel}{monitors})", c.display.mode.label(), c.display.adapter.label());
             println!("Backend:     {}", c.backend.kind.label());
             if c.hardware.gpu != GpuMode::None {
                 println!("GPU:         {}", c.hardware.gpu.label());
@@ -1078,6 +1093,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(on) = a.accel3d {
                 c.display.accel3d = on;
+            }
+            if let Some(n) = a.monitors {
+                c.display.monitors = n;
             }
             if let Some(t) = a.tpm {
                 c.hardware.tpm = t;
@@ -1239,8 +1257,8 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Console { vm } => console::attach(&lib.find(&vm)?)?,
-        Command::Screenshot { vm, output } => {
-            runtime::screenshot(&lib.find(&vm)?, &output)?;
+        Command::Screenshot { vm, output, monitor } => {
+            runtime::screenshot_screen(&lib.find(&vm)?, monitor as usize - 1, &output)?;
             println!("Saved: {}", output.display());
         }
         Command::Log { vm, serial } => {

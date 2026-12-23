@@ -350,6 +350,17 @@ impl SettingsEditor {
                         egui::Checkbox::new(&mut c.display.accel3d, "Host GPU (experimental)"),
                     );
                     ui.end_row();
+                    ui.label("Monitors").on_hover_text(
+                        "Displays of the VMware SVGA adapter, each shown in its own tab of the VM display. Linux guests with open-vm-tools switch the extra monitors on by themselves; the Windows driver uses only the first.",
+                    );
+                    ui.add_enabled_ui(c.display.adapter == VideoAdapter::Vmware, |ui| {
+                        ui.horizontal(|ui| {
+                            for n in 1..=vc_core::MAX_MONITORS {
+                                ui.radio_value(&mut c.display.monitors, n, n.to_string());
+                            }
+                        });
+                    });
+                    ui.end_row();
                     ui.label("Clipboard").on_hover_text("Text clipboard sharing while the display is open (open-vm-tools or the VirtualCraft agent in the guest)");
                     combo!(ui, "set-clip", c.display.clipboard, ClipboardMode);
                     ui.end_row();

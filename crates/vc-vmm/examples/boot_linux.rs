@@ -27,6 +27,7 @@ fn main() -> anyhow::Result<()> {
         graphics: env("VC_FB").is_some(),
         video: Default::default(),
         accel3d: false,
+        monitors: 1,
         serial_sink: Arc::new(|b: &[u8]| {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b);
