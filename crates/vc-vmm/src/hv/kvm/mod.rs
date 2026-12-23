@@ -23,6 +23,10 @@
 //!   KVM_RUN finish the instruction and return before running the guest.
 //! * `CLI; HLT` never leaves KVM_RUN (in-kernel local APIC); a once-a-second
 //!   kick of vCPU 0 finds it and reports [`VcpuExit::Halted`] like WHPX.
+//! * Hyper-V enlightenments ([`hyperv`]) are KVM's own emulation: the
+//!   leaves of `KVM_GET_SUPPORTED_HV_CPUID` (filtered) replace KVM's
+//!   kvmclock leaves, SynIC v2 is enabled on every vCPU, and snapshots
+//!   carry the synthetic MSRs and the VM clock (`KVM_GET_CLOCK`).
 //! * User-mode calls of the VMware backdoor (guest tools) are an `IN` from
 //!   ring 3, which faults before KVM sees it unless the module parameter
 //!   `kvm.enable_vmware_backdoor=1` is set; kernel-mode calls always work.
@@ -39,6 +43,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 
 use self::sys::{ioctl_ptr, ioctl_val, CpuidEntry2};
+use super::hyperv::{self, HvFeatures};
 use super::{
     BackdoorRegs, CpuidChange, CpuidPatch, DeliveryMode, ExitHandler, HvProbe, HvVcpu, HvVm, Hypervisor, Interrupt,
     MapFlags, Reg, RegValue, Segment, VcpuExit, VmOptions, VMWARE_BACKDOOR_PORT,
@@ -199,6 +204,7 @@ fn probe() -> HvProbe {
         detail,
         processor_vendor: vendor,
         tsc_frequency_hz: tsc_hz(&kvm),
+        enlightenments: hyperv_leaves(&kvm).map_or_else(HvFeatures::default, |l| features_of(&l)),
         apic_frequency_hz: Some(APIC_HZ),
     }
 }
@@ -251,6 +257,8 @@ struct Inner {
     /// GSI = index.
     level_routes: Mutex<Vec<(u8, MsiMessage)>>,
     xsave_size: usize,
+    /// Hyper-V enlightenments are on (synthetic MSRs in snapshots).
+    hyperv: bool,
 }
 
 /// A vCPU's file descriptor and its shared `kvm_run` page.
@@ -401,6 +409,16 @@ impl Inner {
                 e.ecx |= 1 << 24;
             }
         }
+        let (hyperv, synic) = if opts.enlightenments {
+            let leaves = hyperv_leaves(&kvm).context("the kernel's KVM offers no Hyper-V enlightenments")?;
+            let synic = leaves.iter().any(|l| l.0 == hyperv::LEAF_FEATURES && l.1[0] & hyperv::privilege::SYNIC != 0);
+            // KVM's own leaves (kvmclock) give way to Hyper-V.
+            cpuid.retain(|e| !(0x4000_0000..0x4000_0100).contains(&e.function));
+            cpuid.extend(leaves.into_iter().map(|(leaf, regs)| cpuid_entry(leaf, 0, 0, regs)));
+            (true, synic)
+        } else {
+            (false, false)
+        };
         apply_patches(&mut cpuid, &opts.cpuid);
         // The in-kernel local APIC always has x2APIC mode.
         apply_patches(&mut cpuid, &[super::x2apic_cpuid(true)]);
@@ -410,6 +428,12 @@ impl Inner {
             let fd = owned(ioctl_val(&vm, sys::CREATE_VCPU, vp as u64).with_context(|| format!("KVM_CREATE_VCPU {vp}"))?);
             let mut c = sys::Cpuid2::new(&vcpu_cpuid(&cpuid, vp, opts.cpus));
             ioctl_ptr(&fd, sys::SET_CPUID2, &mut *c).with_context(|| format!("KVM_SET_CPUID2 (vCPU {vp})"))?;
+            if synic {
+                // SynIC (version 2: KVM leaves the guest pages alone on
+                // enable); synthetic timers need it, also in direct mode.
+                sys::enable_cap(&fd, sys::CAP_HYPERV_SYNIC2, 0)
+                    .with_context(|| format!("KVM_CAP_HYPERV_SYNIC2 (vCPU {vp})"))?;
+            }
             // SAFETY: maps the vCPU's kvm_run page as KVM documents.
             let run = unsafe {
                 libc::mmap(
@@ -432,6 +456,7 @@ impl Inner {
             slots: Mutex::new(Slots { list: Vec::new(), free: Vec::new(), next: 0, max: max_slots }),
             level_routes: Mutex::new(Vec::new()),
             xsave_size,
+            hyperv,
         })
     }
 
@@ -475,6 +500,49 @@ fn supported_cpuid(kvm: &File) -> Result<Vec<CpuidEntry2>> {
     let mut c = sys::Cpuid2::new(&[]);
     ioctl_ptr(kvm, sys::GET_SUPPORTED_CPUID, &mut *c).context("KVM_GET_SUPPORTED_CPUID")?;
     Ok(c.entries().to_vec())
+}
+
+/// The Hyper-V leaves KVM can emulate, from the system ioctl or (older
+/// kernels) a scratch vCPU; `None` without Hyper-V support.
+fn supported_hv_cpuid(kvm: &File) -> Option<Vec<CpuidEntry2>> {
+    let mut c = sys::Cpuid2::new(&[]);
+    if sys::check_extension(kvm, sys::CAP_SYS_HYPERV_CPUID) > 0 {
+        ioctl_ptr(kvm, sys::GET_SUPPORTED_HV_CPUID, &mut *c).ok()?;
+    } else if sys::check_extension(kvm, sys::CAP_HYPERV_CPUID) > 0 {
+        let vm = create_vm_fd(kvm).ok()?;
+        let vcpu = owned(ioctl_val(&vm, sys::CREATE_VCPU, 0).ok()?);
+        ioctl_ptr(&vcpu, sys::GET_SUPPORTED_HV_CPUID, &mut *c).ok()?;
+    } else {
+        return None;
+    }
+    Some(c.entries().to_vec())
+}
+
+/// The Hyper-V leaves a guest gets on this host ([`hyperv::guest_leaves`]);
+/// without SynIC v2 there are no SynIC and no synthetic timers.
+fn hyperv_leaves(kvm: &File) -> Option<Vec<(u32, [u32; 4])>> {
+    if sys::check_extension(kvm, sys::CAP_HYPERV) <= 0 {
+        return None;
+    }
+    let host = supported_hv_cpuid(kvm)?;
+    let mut leaves = hyperv::guest_leaves(|leaf| {
+        host.iter().find(|e| e.function == leaf).map(|e| [e.eax, e.ebx, e.ecx, e.edx])
+    });
+    if sys::check_extension(kvm, sys::CAP_HYPERV_SYNIC2) <= 0 {
+        for (leaf, regs) in &mut leaves {
+            if *leaf == hyperv::LEAF_FEATURES {
+                regs[0] &= !(hyperv::privilege::SYNIC | hyperv::privilege::SYNTIMER);
+                regs[3] &= !hyperv::misc::STIMER_DIRECT_MODE;
+            }
+        }
+    }
+    let f = features_of(&leaves);
+    f.available().then_some(leaves)
+}
+
+fn features_of(leaves: &[(u32, [u32; 4])]) -> HvFeatures {
+    let get = |l: u32| leaves.iter().find(|e| e.0 == l).map_or([0; 4], |e| e.1);
+    HvFeatures::from_leaves(get(hyperv::LEAF_FEATURES), get(hyperv::LEAF_RECOMMENDATIONS))
 }
 
 fn cpuid_entry(function: u32, index: u32, flags: u32, [eax, ebx, ecx, edx]: [u32; 4]) -> CpuidEntry2 {
@@ -681,14 +749,17 @@ const MSR_TSC: u32 = 0x10;
 const MSR_TSC_DEADLINE: u32 = 0x6E0;
 
 /// MSRs saved per vCPU (those the host does not have are skipped). The TSC
-/// deadline comes last: it only sticks once the local APIC is loaded.
-fn saved_msrs() -> impl Iterator<Item = u32> {
+/// deadline comes last: it only sticks once the local APIC is loaded. With
+/// Hyper-V enlightenments the synthetic MSRs (hypercall page, reference TSC,
+/// VP assist page, SynIC, synthetic timers) come after the TSC.
+fn saved_msrs(hyperv: bool) -> impl Iterator<Item = u32> {
     [MSR_TSC, 0x3B, 0x48, 0x174, 0x175, 0x176, 0x1A0, 0x277, 0x2FF]
         .into_iter()
         .chain(0x200..=0x20F) // variable MTRRs
         .chain([0x250, 0x258, 0x259])
         .chain(0x268..=0x26F) // fixed MTRRs
         .chain([0xDA0, 0xC000_0081, 0xC000_0082, 0xC000_0083, 0xC000_0084, 0xC000_0102, 0xC000_0103])
+        .chain(hyperv::saved_msrs().filter(move |_| hyperv))
         .chain([MSR_TSC_DEADLINE])
 }
 
@@ -849,7 +920,7 @@ impl HvVm for KvmVm {
 
     fn save_cpu(&self, vp: u32, w: &mut StateWriter) -> Result<()> {
         let v = self.inner.vcpu(vp)?;
-        let msrs: Vec<(u32, u64)> = saved_msrs().filter_map(|i| v.msr(i).ok().map(|d| (i, d))).collect();
+        let msrs: Vec<(u32, u64)> = saved_msrs(self.inner.hyperv).filter_map(|i| v.msr(i).ok().map(|d| (i, d))).collect();
         w.bytes(&format!("kvm-regs:{vp}"), &pod_bytes(&v.regs()?))?;
         w.bytes(&format!("kvm-sregs:{vp}"), &pod_bytes(&v.sregs()?))?;
         let xsave_request = if self.inner.xsave_size > sys::XSAVE_SIZE { sys::GET_XSAVE2 } else { sys::GET_XSAVE };
@@ -890,6 +961,25 @@ impl HvVm for KvmVm {
         v.set_bytes(sys::SET_DEBUGREGS, sys::DEBUGREGS_SIZE, &r.bytes(&format!("kvm-debugregs:{vp}"))?, "KVM_SET_DEBUGREGS")?;
         if std::env::var_os("VC_TRACE_STATE").is_some() {
             eprintln!("[state] vCPU {vp} restored: {}", self.debug_cpu(vp));
+        }
+        Ok(())
+    }
+
+    fn save_vm(&self, w: &mut StateWriter) -> Result<()> {
+        if !self.inner.hyperv {
+            return Ok(()); // the guest does not see the VM clock
+        }
+        let mut clock = sys::ClockData::default();
+        ioctl_ptr(&self.inner.vm, sys::GET_CLOCK, &mut clock).context("KVM_GET_CLOCK")?;
+        w.json("kvm-clock", &json!(clock.clock))
+    }
+
+    fn restore_vm(&self, r: &mut StateReader) -> Result<()> {
+        if self.inner.hyperv && r.has("kvm-clock") {
+            // The VM clock (Hyper-V reference time, timer expirations)
+            // continues where it stopped.
+            let mut clock = sys::ClockData { clock: serde_json::from_value(r.json("kvm-clock")?)?, ..Default::default() };
+            ioctl_ptr(&self.inner.vm, sys::SET_CLOCK, &mut clock).context("KVM_SET_CLOCK")?;
         }
         Ok(())
     }

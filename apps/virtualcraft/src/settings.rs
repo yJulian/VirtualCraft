@@ -301,6 +301,13 @@ impl SettingsEditor {
                         egui::Checkbox::new(&mut c.hardware.secure_boot, "UEFI Secure Boot (native backend; changing it resets the UEFI boot entries)"),
                     );
                     ui.end_row();
+                    ui.label("Enlightenments").on_hover_text(
+                        "Hyper-V paravirtual interfaces of the hypervisor: reference TSC clock, synthetic timers, APIC assist, \
+                         PV spinlocks, TLB flush and IPI. Windows uses them natively; Linux guests then detect Hyper-V instead \
+                         of VMware (open-vm-tools and the VMware mouse/balloon drivers stay off).",
+                    );
+                    ui.checkbox(&mut c.hardware.enlightenments, "Hyper-V enlightenments (native backend; recommended for Windows)");
+                    ui.end_row();
                     ui.label("Sound");
                     ui.checkbox(&mut c.hardware.audio, "Intel HD Audio, output (native backend)");
                     ui.end_row();

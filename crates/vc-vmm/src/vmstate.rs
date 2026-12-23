@@ -97,7 +97,13 @@ impl Vm {
         }
         let ram: Vec<(u64, u64)> = s.mem.regions().map(|(gpa, size, _)| (gpa, size)).collect();
         // Processor state is in the hypervisor's own format.
-        json!({ "hypervisor": s.hv.hypervisor(), "cpus": s.cpus, "ram": ram, "devices": devices })
+        let mut machine = json!({ "hypervisor": s.hv.hypervisor(), "cpus": s.cpus, "ram": ram, "devices": devices });
+        if s.enlightened {
+            // Different CPUID and synthetic processor state (absent in
+            // older states, which never had it).
+            machine["enlightenments"] = json!(true);
+        }
+        machine
     }
 
     /// Writes devices, processors and memory to `path`. The VM must be
@@ -145,6 +151,7 @@ impl Vm {
             }
         }
         w.json("ioapic", &ioapic.save_state().expect("IOAPIC state"))?;
+        s.hv.save_vm(&mut w).context("hypervisor")?;
         for vp in 0..s.cpus {
             s.hv.save_cpu(vp, &mut w).with_context(|| format!("vCPU {vp}"))?;
         }
@@ -224,6 +231,7 @@ impl Vm {
         // Devices may have raised interrupt lines while restoring; the
         // IOAPIC and the local APICs get their exact saved state last.
         s.ioapic.lock().unwrap().restore_state(&r.json("ioapic")?).context("IOAPIC")?;
+        s.hv.restore_vm(&mut r).context("hypervisor")?;
         for vp in 0..s.cpus {
             s.hv.restore_cpu(vp, &mut r).with_context(|| format!("vCPU {vp}"))?;
         }

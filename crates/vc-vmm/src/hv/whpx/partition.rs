@@ -27,6 +27,8 @@ pub struct PartitionOptions {
     pub cpuid_exit_leaves: Vec<u32>,
     /// Exception vectors that cause an `Exception` exit (requires the exception exit bit).
     pub exception_bitmap: u64,
+    /// Hyper-V interfaces for the guest ([`sys::synthetic`] bits; 0: none).
+    pub synthetic_features: u64,
 }
 
 impl Partition {
@@ -45,6 +47,11 @@ impl Partition {
         }
         if opts.exception_bitmap != 0 {
             p.set_property(sys::property::EXCEPTION_EXIT_BITMAP, &opts.exception_bitmap)?;
+        }
+        if opts.synthetic_features != 0 {
+            let banks = sys::SyntheticFeaturesBanks { banks_count: 1, reserved: 0, bank0: opts.synthetic_features };
+            p.set_property(sys::property::SYNTHETIC_PROCESSOR_FEATURES_BANKS, &banks)
+                .context("Hyper-V enlightenments (synthetic processor features)")?;
         }
         if !opts.cpuid_exit_leaves.is_empty() {
             // SAFETY: slice of u32 leaves as documented for CpuidExitList.
@@ -74,6 +81,41 @@ impl Partition {
             )
         };
         check(hr, &format!("WHvSetPartitionProperty({code:#x})"))
+    }
+
+    pub fn get_property<T: Default>(&self, code: u32) -> Result<T> {
+        let mut value = T::default();
+        let mut written = 0u32;
+        // SAFETY: value has size_of::<T>() writable bytes.
+        let hr = unsafe {
+            (self.api.get_partition_property)(
+                self.handle,
+                code,
+                &mut value as *mut T as *mut c_void,
+                std::mem::size_of::<T>() as u32,
+                &mut written,
+            )
+        };
+        check(hr, &format!("WHvGetPartitionProperty({code:#x})"))?;
+        Ok(value)
+    }
+
+    /// Sets the guest's reference time (100 ns units, Hyper-V clock); the
+    /// partition time is suspended meanwhile where the host can do that.
+    pub fn set_reference_time(&self, time: u64) -> Result<()> {
+        let suspended = match self.api.suspend_partition_time {
+            // SAFETY: handle is valid.
+            Some(suspend) => (unsafe { suspend(self.handle) }) >= 0,
+            None => false,
+        };
+        let result = self.set_property(sys::property::REFERENCE_TIME, &time);
+        if suspended {
+            if let Some(resume) = self.api.resume_partition_time {
+                // SAFETY: handle is valid.
+                check(unsafe { resume(self.handle) }, "WHvResumePartitionTime")?;
+            }
+        }
+        result
     }
 
     /// Maps host memory into the guest.

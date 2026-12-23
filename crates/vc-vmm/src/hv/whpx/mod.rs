@@ -6,6 +6,8 @@
 //! hypervisor – in x2APIC mode (`WHvX64LocalApicEmulationModeX2Apic`; the
 //! x2APIC MSRs never reach the VMM), or xAPIC on hosts that refuse it, with
 //! the CPUID bit cleared; the 8259 PIC reaches vCPU 0 as ExtINT events.
+//! Hyper-V enlightenments ([`hyperv`]) are the partition's synthetic
+//! processor features: the Windows hypervisor implements them itself.
 
 pub mod partition;
 pub mod sys;
@@ -13,14 +15,15 @@ pub mod sys;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 
 use self::partition::{Partition, PartitionOptions};
 use self::sys::{exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
+use super::hyperv::{self, HvFeatures};
 use super::{
-    BackdoorRegs, CpuidPatch, DeliveryMode, ExitHandler, HvProbe, HvVcpu, HvVm, Hypervisor, Interrupt, MapFlags, Reg,
-    RegValue, VcpuExit, VmOptions, VMWARE_BACKDOOR_PORT,
+    BackdoorRegs, CpuidChange, CpuidPatch, DeliveryMode, ExitHandler, HvProbe, HvVcpu, HvVm, Hypervisor, Interrupt,
+    MapFlags, Reg, RegValue, VcpuExit, VmOptions, VMWARE_BACKDOOR_PORT,
 };
 use crate::state::{StateReader, StateWriter};
 
@@ -33,13 +36,24 @@ impl Hypervisor for Whpx {
     }
 
     fn create_vm(&self, opts: &VmOptions) -> Result<Arc<dyn HvVm>> {
+        let mut cpuid = opts.cpuid.clone();
+        let synthetic = if opts.enlightenments {
+            let bank = sys::api().ok().map_or(0, supported_synthetic_features) & WANTED_SYNTHETIC;
+            if bank & sys::synthetic::HV1 == 0 {
+                anyhow::bail!("this Windows version offers no Hyper-V enlightenments for WHPX guests");
+            }
+            cpuid.push(recommendations(bank));
+            bank
+        } else {
+            0
+        };
         // x2APIC emulation where the host has it; older hosts refuse the
         // mode, then the partition is built again with xAPIC.
-        let (partition, x2apic) = match create_partition(opts, true) {
+        let (partition, x2apic) = match create_partition(opts, &cpuid, synthetic, true) {
             Ok(p) => (p, true),
             Err(e) if opts.cpus <= super::MAX_XAPIC_VCPUS => {
                 eprintln!("WHPX: no x2APIC emulation ({e:#}), using xAPIC");
-                (create_partition(opts, false)?, false)
+                (create_partition(opts, &cpuid, synthetic, false)?, false)
             }
             Err(e) => return Err(e.context(format!("{} vCPUs need the x2APIC emulation", opts.cpus))),
         };
@@ -47,14 +61,94 @@ impl Hypervisor for Whpx {
         for vp in 0..opts.cpus {
             partition.create_vcpu(vp)?;
         }
-        let mut cpuid = opts.cpuid.clone();
         cpuid.push(super::x2apic_cpuid(x2apic));
-        Ok(Arc::new(WhpxVm { partition, cpuid: cpuid.into(), x2apic }))
+        Ok(Arc::new(WhpxVm { partition, cpuid: cpuid.into(), x2apic, enlightened: synthetic != 0 }))
     }
 }
 
-fn create_partition(opts: &VmOptions, x2apic: bool) -> Result<Partition> {
-    let mut cpuid_exit_leaves: Vec<u32> = opts.cpuid.iter().map(|p| p.leaf).chain([1]).collect();
+/// The Hyper-V interfaces a VM asks the Windows hypervisor for. Not
+/// included: guest idle and debug registers, VSM, nested virtualization.
+const WANTED_SYNTHETIC: u64 = {
+    use sys::synthetic::*;
+    HYPERVISOR_PRESENT
+        | HV1
+        | ACCESS_VP_RUNTIME_REG
+        | ACCESS_PARTITION_REFERENCE_COUNTER
+        | ACCESS_SYNIC_REGS
+        | ACCESS_SYNTHETIC_TIMER_REGS
+        | ACCESS_INTR_CTRL_REGS
+        | ACCESS_HYPERCALL_REGS
+        | ACCESS_VP_INDEX
+        | ACCESS_PARTITION_REFERENCE_TSC
+        | ACCESS_FREQUENCY_REGS
+        | DIRECT_SYNTHETIC_TIMERS
+        | EXTENDED_PROCESSOR_MASKS
+        | TB_FLUSH_HYPERCALLS
+        | SYNTHETIC_CLUSTER_IPI
+        | NOTIFY_LONG_SPIN_WAIT
+};
+
+/// Bank 0 of `WHvCapabilityCodeSyntheticProcessorFeaturesBanks`; 0 on
+/// Windows versions without it (before Windows 11 / Server 2022).
+fn supported_synthetic_features(api: &sys::Api) -> u64 {
+    match capability::<sys::SyntheticFeaturesBanks>(api, sys::capability::SYNTHETIC_PROCESSOR_FEATURES_BANKS) {
+        Some(b) if b.banks_count >= 1 => b.bank0,
+        _ => 0,
+    }
+}
+
+/// What a partition with these synthetic features gives the guest.
+fn features_of(bank: u64) -> HvFeatures {
+    use sys::synthetic::*;
+    let has = |bits: u64| bank & bits == bits;
+    if !has(HYPERVISOR_PRESENT | HV1) {
+        return HvFeatures::default();
+    }
+    HvFeatures {
+        reference_tsc: has(ACCESS_PARTITION_REFERENCE_TSC),
+        synic: has(ACCESS_SYNIC_REGS),
+        synthetic_timers: has(ACCESS_SYNIC_REGS | ACCESS_SYNTHETIC_TIMER_REGS),
+        direct_timers: has(ACCESS_SYNTHETIC_TIMER_REGS | DIRECT_SYNTHETIC_TIMERS),
+        apic_assist: has(ACCESS_INTR_CTRL_REGS),
+        frequency_msrs: has(ACCESS_FREQUENCY_REGS),
+        // No TSC invariant control in WHPX's synthetic features.
+        invariant_tsc: false,
+        relaxed_timing: true,
+        spinlocks: has(NOTIFY_LONG_SPIN_WAIT),
+        tlb_flush: has(TB_FLUSH_HYPERCALLS),
+        ipi: has(SYNTHETIC_CLUSTER_IPI | ACCESS_VP_INDEX),
+    }
+}
+
+/// The hypervisor builds the Hyper-V CPUID leaves from the synthetic
+/// features; the recommendation leaf gets what the VMM wants the guest to
+/// use on top (relaxed timing: no watchdog on a preempted vCPU, APIC MSRs,
+/// the hypercalls, a spinlock retry count).
+fn recommendations(bank: u64) -> CpuidPatch {
+    use hyperv::recommend::*;
+    let f = features_of(bank);
+    let mut eax = RELAXED_TIMING;
+    if f.apic_assist {
+        eax |= APIC_ACCESS;
+    }
+    if f.tlb_flush {
+        eax |= REMOTE_TLB_FLUSH;
+    }
+    if f.ipi {
+        eax |= CLUSTER_IPI;
+    }
+    if bank & sys::synthetic::EXTENDED_PROCESSOR_MASKS != 0 && (f.ipi || f.tlb_flush) {
+        eax |= EX_PROCESSOR_MASKS;
+    }
+    let spin = if f.spinlocks { hyperv::SPIN_RETRIES } else { hyperv::SPIN_NEVER };
+    CpuidPatch {
+        leaf: hyperv::LEAF_RECOMMENDATIONS,
+        change: CpuidChange::Modify { set: [eax, spin, 0, 0], clear: [0, !spin, 0, 0] },
+    }
+}
+
+fn create_partition(opts: &VmOptions, cpuid: &[CpuidPatch], synthetic: u64, x2apic: bool) -> Result<Partition> {
+    let mut cpuid_exit_leaves: Vec<u32> = cpuid.iter().map(|p| p.leaf).chain([1]).collect();
     cpuid_exit_leaves.sort_unstable();
     cpuid_exit_leaves.dedup();
     Partition::new(&PartitionOptions {
@@ -65,6 +159,7 @@ fn create_partition(opts: &VmOptions, x2apic: bool) -> Result<Partition> {
         extended_exits: sys::extended_exits::X64_CPUID | sys::extended_exits::X64_MSR | sys::extended_exits::EXCEPTION,
         exception_bitmap: 1 << sys::VECTOR_GP,
         cpuid_exit_leaves,
+        synthetic_features: synthetic,
     })
 }
 
@@ -112,6 +207,7 @@ fn probe() -> HvProbe {
         processor_vendor: vendor,
         tsc_frequency_hz: tsc,
         apic_frequency_hz: apic,
+        enlightenments: features_of(supported_synthetic_features(api) & WANTED_SYNTHETIC),
     }
 }
 
@@ -120,7 +216,48 @@ struct WhpxVm {
     cpuid: Arc<[CpuidPatch]>,
     /// The local APIC runs in the x2APIC emulation mode.
     x2apic: bool,
+    /// The partition has Hyper-V synthetic processor features.
+    enlightened: bool,
 }
+
+/// Synthetic registers of an enlightened vCPU, in restore order (guest OS
+/// ID before the hypercall page, SynIC control and pages before the SINTs).
+/// The synthetic timers and the SynIC message/event pages are opaque
+/// processor state ([`SYNIC_STATES`]).
+const HV_REGISTERS: &[u32] = &[
+    reg::GUEST_OS_ID,
+    reg::HYPERCALL,
+    reg::VP_RUNTIME,
+    reg::REFERENCE_TSC,
+    reg::VP_ASSIST_PAGE,
+    reg::SCONTROL,
+    reg::SIEFP,
+    reg::SIMP,
+    reg::SINT0,
+    reg::SINT0 + 1,
+    reg::SINT0 + 2,
+    reg::SINT0 + 3,
+    reg::SINT0 + 4,
+    reg::SINT0 + 5,
+    reg::SINT0 + 6,
+    reg::SINT0 + 7,
+    reg::SINT0 + 8,
+    reg::SINT0 + 9,
+    reg::SINT0 + 10,
+    reg::SINT0 + 11,
+    reg::SINT0 + 12,
+    reg::SINT0 + 13,
+    reg::SINT0 + 14,
+    reg::SINT0 + 15,
+];
+
+/// SynIC message and event flag pages (overlays the hypervisor owns, not
+/// guest RAM) and the synthetic timers.
+const SYNIC_STATES: &[(u32, &str)] = &[
+    (sys::vp_state::SYNIC_MESSAGE_PAGE, "synic-msg"),
+    (sys::vp_state::SYNIC_EVENT_FLAG_PAGE, "synic-evt"),
+    (sys::vp_state::SYNIC_TIMER_STATE, "stimer"),
+];
 
 fn reg_name(r: Reg) -> u32 {
     match r {
@@ -257,6 +394,37 @@ impl HvVm for WhpxVm {
         w.json(&format!("cpu:{vp}"), &json!(regs))?;
         w.bytes(&format!("xsave:{vp}"), &p.get_state(vp, sys::vp_state::XSAVE)?)?;
         w.bytes(&format!("lapic:{vp}"), &p.get_state(vp, sys::vp_state::INTERRUPT_CONTROLLER)?)?;
+        if self.enlightened {
+            let hv: Vec<(u32, u64, u64)> = HV_REGISTERS
+                .iter()
+                .filter_map(|&name| p.get_register(vp, name).ok().map(|v| (name, v.low, v.high)))
+                .collect();
+            w.json(&format!("hv:{vp}"), &json!(hv))?;
+            for &(kind, name) in SYNIC_STATES {
+                // Missing while the guest has not enabled the page.
+                if let Ok(data) = p.get_state(vp, kind) {
+                    w.bytes(&format!("{name}:{vp}"), &data)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn save_vm(&self, w: &mut StateWriter) -> Result<()> {
+        if self.enlightened {
+            let time: u64 = self.partition.get_property(sys::property::REFERENCE_TIME)?;
+            w.json("hv-reference-time", &json!(time))?;
+        }
+        Ok(())
+    }
+
+    fn restore_vm(&self, r: &mut StateReader) -> Result<()> {
+        if self.enlightened && r.has("hv-reference-time") {
+            let time: u64 = serde_json::from_value(r.json("hv-reference-time")?)?;
+            // The guest's clock (reference TSC page, timers) continues
+            // where it stopped instead of at the new partition's zero.
+            self.partition.set_reference_time(time).context("reference time")?;
+        }
         Ok(())
     }
 
@@ -275,6 +443,22 @@ impl HvVm for WhpxVm {
         }
         p.set_state(vp, sys::vp_state::XSAVE, &r.bytes(&format!("xsave:{vp}"))?)?;
         p.set_state(vp, sys::vp_state::INTERRUPT_CONTROLLER, &r.bytes(&format!("lapic:{vp}"))?)?;
+        if self.enlightened && r.has(&format!("hv:{vp}")) {
+            let hv: Vec<(u32, u64, u64)> = serde_json::from_value(r.json(&format!("hv:{vp}"))?)?;
+            for &(name, low, high) in &hv {
+                if let Err(e) = p.set_register(vp, name, RegisterValue { low, high }) {
+                    eprintln!("VM state: vCPU {vp} synthetic register {name:#x} not restored: {e:#}");
+                }
+            }
+            // After SIMP/SIEFP: the pages exist once those are enabled.
+            for &(kind, name) in SYNIC_STATES {
+                let section = format!("{name}:{vp}");
+                if r.has(&section) {
+                    let data = r.bytes(&section)?;
+                    p.set_state(vp, kind, &data).with_context(|| section.clone())?;
+                }
+            }
+        }
         // Loading the local APIC resets its timer: arm the TSC deadline again.
         if let Some(&(_, deadline, _)) = regs.iter().find(|r| r.0 == TSC_DEADLINE) {
             p.set_register(vp, TSC_DEADLINE, RegisterValue::u64(deadline))?;

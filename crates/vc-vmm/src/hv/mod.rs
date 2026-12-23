@@ -23,6 +23,8 @@ use anyhow::Result;
 
 use crate::state::{StateReader, StateWriter};
 
+pub mod hyperv;
+
 #[cfg(windows)]
 pub mod whpx;
 
@@ -41,6 +43,8 @@ pub struct HvProbe {
     pub processor_vendor: Option<&'static str>,
     pub tsc_frequency_hz: Option<u64>,
     pub apic_frequency_hz: Option<u64>,
+    /// Hyper-V enlightenments the host can give guests ([`VmOptions::enlightenments`]).
+    pub enlightenments: hyperv::HvFeatures,
 }
 
 impl HvProbe {
@@ -54,6 +58,7 @@ impl HvProbe {
             processor_vendor: None,
             tsc_frequency_hz: None,
             apic_frequency_hz: None,
+            enlightenments: hyperv::HvFeatures::default(),
         }
     }
 }
@@ -124,6 +129,10 @@ pub struct VmOptions {
     pub cpus: u32,
     /// Changes to the CPUID results the host reports to the guest.
     pub cpuid: Vec<CpuidPatch>,
+    /// Hyper-V enlightenments ([`hyperv`]): the backend then owns CPUID
+    /// 0x4000_0000-0x4000_00FF (`cpuid` must not patch that range) and
+    /// turns on what [`HvProbe::enlightenments`] reports.
+    pub enlightenments: bool,
 }
 
 /// One CPUID leaf (subleaf 0 and every other) as the guest sees it.
@@ -294,6 +303,18 @@ pub trait HvVm: Send + Sync {
 
     /// Restores what [`HvVm::save_cpu`] saved (the vCPU is not running).
     fn restore_cpu(&self, vp: u32, r: &mut StateReader) -> Result<()>;
+
+    /// Saves VM-wide hypervisor state (the guest's reference clock); no
+    /// vCPU is running.
+    fn save_vm(&self, _w: &mut StateWriter) -> Result<()> {
+        Ok(())
+    }
+
+    /// Restores what [`HvVm::save_vm`] saved, before the vCPUs. Sections may
+    /// be missing in states of older versions.
+    fn restore_vm(&self, _r: &mut StateReader) -> Result<()> {
+        Ok(())
+    }
 
     /// One line of the most telling processor state (debugging aid).
     fn debug_cpu(&self, vp: u32) -> String;

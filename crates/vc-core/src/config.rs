@@ -529,6 +529,8 @@ impl VmConfig {
             // Windows 11 requires a TPM 2.0.
             cfg.hardware.tpm = true;
             cfg.hardware.secure_boot = true;
+            // Paravirtual clock and timers of Hyper-V, which Windows uses natively.
+            cfg.hardware.enlightenments = true;
             // Inbox driver in every Windows version, emulated by both backends.
             cfg.network.model = NicModel::E1000;
         }
@@ -641,6 +643,11 @@ pub struct Hardware {
     /// Lower limit of automatic ballooning in MiB; 0 = a quarter of the RAM, at least 1 GiB.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub balloon_min_mib: u32,
+    /// Hyper-V enlightenments for the guest (native VMM): reference TSC page,
+    /// synthetic timers, APIC assist, PV spinlocks/TLB flush/IPI. On for new
+    /// Windows VMs; Linux guests then see Hyper-V instead of VMware.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enlightenments: bool,
 }
 
 fn default_true() -> bool {
@@ -677,6 +684,7 @@ impl Default for Hardware {
             free_page_reporting: true,
             balloon_auto: false,
             balloon_min_mib: 0,
+            enlightenments: false,
         }
     }
 }
@@ -878,6 +886,19 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: VmConfig = toml::from_str(&text).unwrap();
         assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn enlightenments_default_on_for_windows_only() {
+        let win = VmConfig::new("W", OsType::Windows);
+        assert!(win.hardware.enlightenments);
+        let linux = VmConfig::new("L", OsType::Linux);
+        assert!(!linux.hardware.enlightenments);
+        let text = toml::to_string_pretty(&linux).unwrap();
+        assert!(!text.contains("enlightenments"), "skipped when off");
+        // Bundles from before the setting load with it off.
+        let old: VmConfig = toml::from_str(&toml::to_string_pretty(&win).unwrap().replace("enlightenments = true\n", "")).unwrap();
+        assert!(!old.hardware.enlightenments);
     }
 
     #[test]

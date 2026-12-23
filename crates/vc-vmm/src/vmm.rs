@@ -307,6 +307,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         usb_tablet: cfg.display.mode == DisplayMode::Graphical,
         audio: cfg.hardware.audio,
         audio_input: cfg.hardware.audio_input,
+        enlightenments: cfg.hardware.enlightenments,
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         balloon: cfg.hardware.balloon.then_some(cfg.hardware.free_page_reporting),
         windows_guest: cfg.os == OsType::Windows,
