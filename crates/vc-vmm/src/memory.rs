@@ -1,8 +1,10 @@
-//! Guest physical memory backed by `VirtualAlloc`.
+//! Guest physical memory: zeroed, page-aligned host memory from the OS
+//! (`VirtualAlloc` on Windows, `mmap` on Unix), mapped into the VM.
 
 use anyhow::{bail, Result};
 
 /// The Win32 memory functions guest RAM is built on (host OS, not hypervisor).
+#[cfg(windows)]
 pub mod win32 {
     use std::ffi::c_void;
 
@@ -24,7 +26,80 @@ pub mod win32 {
     pub const PAGE_READWRITE: u32 = 0x04;
 }
 
-use win32 as sys;
+/// Host memory allocation, per OS.
+mod os {
+    /// Zeroed, page-aligned read/write memory; null on failure.
+    #[cfg(windows)]
+    pub fn alloc(size: usize) -> *mut u8 {
+        use super::win32::*;
+        // SAFETY: plain allocation call.
+        unsafe { VirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8 }
+    }
+
+    /// # Safety
+    /// `p` and `size` must come from one [`alloc`] call.
+    #[cfg(windows)]
+    pub unsafe fn free(p: *mut u8, _size: usize) {
+        super::win32::VirtualFree(p as _, 0, super::win32::MEM_RELEASE);
+    }
+
+    /// Gives the pages back to the OS; they stay usable (content undefined).
+    ///
+    /// # Safety
+    /// The range must lie inside one [`alloc`] allocation.
+    #[cfg(windows)]
+    pub unsafe fn discard(p: *mut u8, size: usize) -> bool {
+        use super::win32::*;
+        // MEM_RESET marks the pages as garbage (no page file write), and
+        // unlocking a range that is not locked removes it from the working
+        // set: Windows can reuse the pages right away. DiscardVirtualMemory
+        // would free them for real, but costs ~0.1-100 ms per call on
+        // memory the hypervisor has mapped (see examples/balloon_bench.rs).
+        if !VirtualAlloc(p as _, size, MEM_RESET, PAGE_READWRITE).is_null() {
+            VirtualUnlock(p as _, size);
+            true
+        } else {
+            DiscardVirtualMemory(p as _, size) == 0
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn alloc(size: usize) -> *mut u8 {
+        // SAFETY: anonymous private mapping, no file involved. MAP_NORESERVE:
+        // like VirtualAlloc, pages only cost memory once touched.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            std::ptr::null_mut()
+        } else {
+            p as *mut u8
+        }
+    }
+
+    /// # Safety
+    /// `p` and `size` must come from one [`alloc`] call.
+    #[cfg(unix)]
+    pub unsafe fn free(p: *mut u8, size: usize) {
+        libc::munmap(p as _, size);
+    }
+
+    /// # Safety
+    /// The range must lie inside one [`alloc`] allocation.
+    #[cfg(unix)]
+    pub unsafe fn discard(p: *mut u8, size: usize) -> bool {
+        // Private anonymous memory reads back as zeroes afterwards; KVM
+        // follows the change through its MMU notifier.
+        libc::madvise(p as _, size, libc::MADV_DONTNEED) == 0
+    }
+}
 
 const PAGE: u64 = 4096;
 
@@ -56,15 +131,7 @@ impl GuestMemory {
             if size == 0 {
                 continue;
             }
-            // SAFETY: plain allocation call.
-            let host = unsafe {
-                sys::VirtualAlloc(
-                    std::ptr::null_mut(),
-                    size as usize,
-                    sys::MEM_RESERVE | sys::MEM_COMMIT,
-                    sys::PAGE_READWRITE,
-                )
-            } as *mut u8;
+            let host = os::alloc(size as usize);
             if host.is_null() {
                 bail!(
                     "Guest memory ({} MiB) could not be allocated",
@@ -93,7 +160,7 @@ impl GuestMemory {
         self.host_ptr(gpa, len).is_some()
     }
 
-    /// Gives the whole 4 KiB pages inside `gpa..gpa + len` back to Windows
+    /// Gives the whole 4 KiB pages inside `gpa..gpa + len` back to the host
     /// (balloon, free page reporting). The range stays committed and mapped
     /// into the VM, so the guest can touch it again at any time; its
     /// content is undefined afterwards (old data or zeroes). Returns the bytes released.
@@ -105,21 +172,8 @@ impl GuestMemory {
         }
         let size = (end - start) as usize;
         let Some(p) = self.host_ptr(start, size) else { return 0 };
-        // SAFETY: the range lies inside one committed allocation of ours.
-        let done = unsafe {
-            // MEM_RESET marks the pages as garbage (no page file write), and
-            // unlocking a range that is not locked removes it from the working
-            // set: Windows can reuse the pages right away. DiscardVirtualMemory
-            // would free them for real, but costs ~0.1-100 ms per call on
-            // memory the hypervisor has mapped (see examples/balloon_bench.rs).
-            if !sys::VirtualAlloc(p as _, size, sys::MEM_RESET, sys::PAGE_READWRITE).is_null() {
-                sys::VirtualUnlock(p as _, size);
-                true
-            } else {
-                sys::DiscardVirtualMemory(p as _, size) == 0
-            }
-        };
-        if done {
+        // SAFETY: the range lies inside one allocation of ours.
+        if unsafe { os::discard(p, size) } {
             size as u64
         } else {
             0
@@ -194,10 +248,7 @@ unsafe impl Sync for HostBuffer {}
 
 impl HostBuffer {
     pub fn new(len: usize) -> Result<Self> {
-        // SAFETY: plain allocation call.
-        let ptr = unsafe {
-            sys::VirtualAlloc(std::ptr::null_mut(), len, sys::MEM_RESERVE | sys::MEM_COMMIT, sys::PAGE_READWRITE)
-        } as *mut u8;
+        let ptr = os::alloc(len);
         if ptr.is_null() {
             bail!("Memory ({len} bytes) could not be allocated");
         }
@@ -238,16 +289,16 @@ impl HostBuffer {
 
 impl Drop for HostBuffer {
     fn drop(&mut self) {
-        // SAFETY: allocated by VirtualAlloc in `new`.
-        unsafe { sys::VirtualFree(self.ptr as _, 0, sys::MEM_RELEASE) };
+        // SAFETY: allocated by os::alloc in `new`.
+        unsafe { os::free(self.ptr, self.len) };
     }
 }
 
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         for r in &self.regions {
-            // SAFETY: allocated by VirtualAlloc in `new`.
-            unsafe { sys::VirtualFree(r.host as _, 0, sys::MEM_RELEASE) };
+            // SAFETY: allocated by os::alloc in `new`.
+            unsafe { os::free(r.host, r.size as usize) };
         }
     }
 }
@@ -256,12 +307,14 @@ impl Drop for GuestMemory {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[repr(C)]
     struct WsExInfo {
         address: *mut u8,
         attributes: usize,
     }
 
+    #[cfg(windows)]
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
@@ -269,11 +322,21 @@ mod tests {
     }
 
     /// Whether the page at `p` is in the process working set.
+    #[cfg(windows)]
     fn resident(p: *mut u8) -> bool {
         let mut info = WsExInfo { address: p, attributes: 0 };
         // SAFETY: one correctly sized entry for the current process.
         let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), &mut info, std::mem::size_of::<WsExInfo>() as u32) };
         ok != 0 && info.attributes & 1 != 0
+    }
+
+    /// Whether the page at `p` is resident in memory.
+    #[cfg(unix)]
+    fn resident(p: *mut u8) -> bool {
+        let mut vec = 0u8;
+        // SAFETY: one page-aligned page of our own mapping, one result byte.
+        let ok = unsafe { libc::mincore(p as _, PAGE as usize, &mut vec) };
+        ok == 0 && vec & 1 != 0
     }
 
     #[test]

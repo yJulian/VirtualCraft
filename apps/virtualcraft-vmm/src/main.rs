@@ -72,8 +72,33 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn redirect_output(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    // SAFETY: duplicates our own descriptor onto stdout/stderr.
+    unsafe {
+        libc::dup2(file.as_raw_fd(), 1);
+        libc::dup2(file.as_raw_fd(), 2);
+    }
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
-    let _ = Args::parse();
-    anyhow::bail!("The VM process requires Windows (WHPX or Hyper-V)")
+    let a = Args::parse();
+    #[cfg(unix)]
+    if let Some(log) = &a.log {
+        redirect_output(log)?;
+    }
+    if a.hyperv {
+        anyhow::bail!("Hyper-V VMs only run on Windows hosts");
+    }
+    vc_vmm::vmm::run(vc_vmm::vmm::VmmArgs {
+        bundle: a.bundle,
+        monitor_port: a.monitor_port,
+        session_port: a.session_port,
+        serial_port: a.serial_port,
+        vnc_port: a.vnc_port,
+    })
 }

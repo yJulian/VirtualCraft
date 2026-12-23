@@ -14,15 +14,11 @@ pub mod firmware;
 pub mod hv;
 pub mod secureboot;
 pub mod vnc;
-#[cfg(windows)]
 mod vnc_host;
 mod autosnap;
 mod hostshutdown;
-#[cfg(windows)]
 pub mod keymap;
-#[cfg(windows)]
 pub mod png;
-#[cfg(windows)]
 pub mod vmm;
 
 pub use backend::NativeBackend;
@@ -36,76 +32,59 @@ pub fn native_disk_format(format: vc_core::DiskFormat) -> Option<vc_disk::Native
     }
 }
 
-#[cfg(windows)]
 mod acpi;
-#[cfg(windows)]
 mod ahci;
-#[cfg(windows)]
 mod aml;
-#[cfg(windows)]
 mod balloon_auto;
-#[cfg(windows)]
 mod ata;
 #[cfg(windows)]
 mod audio_in;
+#[cfg(not(windows))]
+#[path = "unix/audio_in.rs"]
+mod audio_in;
 #[cfg(windows)]
 mod audio_out;
-#[cfg(windows)]
+#[cfg(not(windows))]
+#[path = "unix/audio_out.rs"]
+mod audio_out;
 mod e1000;
-#[cfg(windows)]
 mod hda;
-#[cfg(windows)]
 mod ide;
-#[cfg(windows)]
 mod nvme;
-#[cfg(windows)]
 mod smbios;
-#[cfg(windows)]
 pub(crate) mod stats;
 mod state;
-#[cfg(windows)]
 mod tpm;
-#[cfg(windows)]
 mod usb;
-#[cfg(windows)]
 mod xhci;
 #[cfg(windows)]
 pub mod usb_host;
-#[cfg(windows)]
+#[cfg(not(windows))]
+#[path = "unix/usb_host.rs"]
+pub mod usb_host;
 pub mod boot;
-#[cfg(windows)]
 pub mod bus;
-#[cfg(windows)]
 pub mod devices;
-#[cfg(windows)]
 pub mod memory;
-#[cfg(windows)]
 mod mptable;
-#[cfg(windows)]
 pub mod vm;
-#[cfg(windows)]
 mod vmstate;
-#[cfg(windows)]
 mod flash;
-#[cfg(windows)]
 mod fw_cfg;
-#[cfg(windows)]
 pub mod nat;
 #[cfg(windows)]
 pub mod bridge;
+#[cfg(not(windows))]
+#[path = "unix/bridge.rs"]
+pub mod bridge;
 pub mod bridge_wifi;
-#[cfg(windows)]
 pub mod pci;
 pub mod screen;
-#[cfg(windows)]
 mod dndcp;
 mod filedrop;
 mod guest_rpc;
-#[cfg(windows)]
 pub mod svga;
-#[cfg(windows)]
 mod vga;
-#[cfg(windows)]
 pub mod virtio;
 
 /// Checks whether the host's hypervisor is present and usable.

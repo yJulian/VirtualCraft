@@ -12,7 +12,6 @@ pub use vc_hyperv::hyperv_notes;
 #[cfg(windows)]
 pub use vc_hyperv::grant_hyperv_access;
 pub use vc_vmm::backend::native_notes;
-#[cfg(windows)]
 pub use vc_vmm::bridge::{list_adapters as bridge_adapters, npcap_installed, BridgeAdapter, NPCAP_URL};
 
 pub struct Backends {

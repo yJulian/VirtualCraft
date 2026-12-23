@@ -4235,6 +4235,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "flate2",
+ "libc",
  "serde",
  "serde_json",
  "smoltcp",
@@ -4292,6 +4293,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "vc-hyperv",
  "vc-vmm",
  "winresource",

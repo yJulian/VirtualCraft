@@ -14,8 +14,8 @@
 //! mode, KVM's in-kernel LAPIC); the IOAPIC, the 8259 PIC and every other
 //! device are emulated in user space.
 //!
-//! Implementations: [`whpx`] (Windows Hypervisor Platform). A KVM backend
-//! for Linux hosts implements the same traits and is picked by [`host`].
+//! Implementations: [`whpx`] (Windows Hypervisor Platform) and [`kvm`]
+//! (Linux KVM); [`host`] picks the one of the host.
 
 use anyhow::Result;
 
@@ -23,6 +23,9 @@ use crate::state::{StateReader, StateWriter};
 
 #[cfg(windows)]
 pub mod whpx;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod kvm;
 
 /// What a host's hypervisor offers.
 #[derive(Debug, Clone)]
@@ -68,20 +71,24 @@ pub fn host() -> &'static dyn Hypervisor {
     {
         &whpx::Whpx
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        &kvm::Kvm
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
     {
         &Unsupported
     }
 }
 
 /// Stand-in on hosts without an implementation (yet).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 struct Unsupported;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 impl Hypervisor for Unsupported {
     fn probe(&self) -> HvProbe {
-        HvProbe::unavailable("none", "no hypervisor", "no hypervisor backend for this host yet (KVM is planned)")
+        HvProbe::unavailable("none", "no hypervisor", "no hypervisor backend for this host yet")
     }
 
     fn create_vm(&self, _opts: &VmOptions) -> Result<std::sync::Arc<dyn HvVm>> {

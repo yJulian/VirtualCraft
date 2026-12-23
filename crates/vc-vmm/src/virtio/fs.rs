@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
-use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use host::{read_at, share_all, write_at};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,21 +25,26 @@ use anyhow::{Context, Result};
 use super::{VirtioDevice, Virtqueue};
 use crate::memory::GuestMemory;
 
-// Linux errno values (FUSE replies carry them negated).
+// Linux errno values (FUSE replies carry them negated). Some are only
+// needed to translate Windows error codes.
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
+#[cfg_attr(not(windows), allow(dead_code))]
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const ENOTDIR: i32 = 20;
 const EISDIR: i32 = 21;
 const EINVAL: i32 = 22;
+#[cfg_attr(not(windows), allow(dead_code))]
 const EFBIG: i32 = 27;
+#[cfg_attr(not(windows), allow(dead_code))]
 const ENOSPC: i32 = 28;
 const EROFS: i32 = 30;
 const ENAMETOOLONG: i32 = 36;
 const ENOSYS: i32 = 38;
+#[cfg_attr(not(windows), allow(dead_code))]
 const ENOTEMPTY: i32 = 39;
 
 const ROOT: u64 = 1;
@@ -52,10 +57,6 @@ const VALID_SECS: u64 = 1;
 const MAX_WRITE: u32 = 1 << 20;
 
 // Windows file attribute / open flags
-const ATTR_REPARSE_POINT: u32 = 0x400;
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-const SHARE_ALL: u32 = 7;
 
 // FUSE opcodes
 const OP_LOOKUP: u32 = 1;
@@ -118,26 +119,33 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
 
 /// Maps a host I/O error to a Linux errno.
 fn errno(e: &io::Error) -> i32 {
-    match e.raw_os_error() {
-        Some(2) | Some(3) => ENOENT,           // file / path not found
-        Some(5) | Some(1314) => EACCES,        // access denied, privilege not held
-        Some(19) => EROFS,                     // write protected
-        Some(32) | Some(33) | Some(170) => EBUSY, // sharing / lock violation
-        Some(39) | Some(112) | Some(1450) => ENOSPC, // disk full
-        Some(80) | Some(183) => EEXIST,
-        Some(87) | Some(123) | Some(161) => EINVAL,
-        Some(145) => ENOTEMPTY,
-        Some(206) => ENAMETOOLONG,
-        Some(223) => EFBIG,
-        Some(267) => ENOTDIR,
-        _ => match e.kind() {
-            io::ErrorKind::NotFound => ENOENT,
-            io::ErrorKind::PermissionDenied => EACCES,
-            io::ErrorKind::AlreadyExists => EEXIST,
-            io::ErrorKind::InvalidInput => EINVAL,
-            _ => EIO,
-        },
-    }
+    #[cfg(windows)]
+    let mapped = match e.raw_os_error() {
+        Some(2) | Some(3) => Some(ENOENT),           // file / path not found
+        Some(5) | Some(1314) => Some(EACCES),        // access denied, privilege not held
+        Some(19) => Some(EROFS),                     // write protected
+        Some(32) | Some(33) | Some(170) => Some(EBUSY), // sharing / lock violation
+        Some(39) | Some(112) | Some(1450) => Some(ENOSPC), // disk full
+        Some(80) | Some(183) => Some(EEXIST),
+        Some(87) | Some(123) | Some(161) => Some(EINVAL),
+        Some(145) => Some(ENOTEMPTY),
+        Some(206) => Some(ENAMETOOLONG),
+        Some(223) => Some(EFBIG),
+        Some(267) => Some(ENOTDIR),
+        _ => None,
+    };
+    // A Linux host already speaks the guest's errno.
+    #[cfg(target_os = "linux")]
+    let mapped = e.raw_os_error().filter(|&n| n > 0);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let mapped: Option<i32> = None;
+    mapped.unwrap_or(match e.kind() {
+        io::ErrorKind::NotFound => ENOENT,
+        io::ErrorKind::PermissionDenied => EACCES,
+        io::ErrorKind::AlreadyExists => EEXIST,
+        io::ErrorKind::InvalidInput => EINVAL,
+        _ => EIO,
+    })
 }
 
 fn io_err(e: io::Error) -> i32 {
@@ -145,7 +153,7 @@ fn io_err(e: io::Error) -> i32 {
 }
 
 fn is_reparse(md: &Metadata) -> bool {
-    md.file_attributes() & ATTR_REPARSE_POINT != 0
+    host::is_link(md)
 }
 
 /// Names the guest may create or look up: no separators, no stream or
@@ -410,7 +418,7 @@ impl Fs {
         let acc = flags & O_ACCMODE;
         let writable = acc != 0 || create.is_some();
         let mut o = OpenOptions::new();
-        o.read(acc != O_WRONLY).write(writable).share_mode(SHARE_ALL);
+        share_all(o.read(acc != O_WRONLY).write(writable));
         match create {
             Some(true) => {
                 o.read(true).create_new(true);
@@ -572,7 +580,7 @@ impl Fs {
                 let mut buf = vec![0u8; size.min(room)];
                 let mut got = 0;
                 while got < buf.len() {
-                    match file.seek_read(&mut buf[got..], off + got as u64) {
+                    match read_at(file, &mut buf[got..], off + got as u64) {
                         Ok(0) => break,
                         Ok(n) => got += n,
                         Err(e) => return Err(io_err(e)),
@@ -592,7 +600,7 @@ impl Fs {
                 let data = &data[..size.min(data.len())];
                 let mut done = 0;
                 while done < data.len() {
-                    match file.seek_write(&data[done..], off + done as u64) {
+                    match write_at(file, &data[done..], off + done as u64) {
                         Ok(0) => return Err(EIO),
                         Ok(n) => done += n,
                         Err(e) => return Err(io_err(e)),
@@ -679,7 +687,7 @@ impl Fs {
             match self.handles.get(&u64_at(body, 8)) {
                 Some(Handle::File { file, writable: true }) if valid & 64 != 0 => file.set_len(size).map_err(io_err)?,
                 _ => {
-                    let f = OpenOptions::new().write(true).share_mode(SHARE_ALL).open(&path).map_err(io_err)?;
+                    let f = share_all(OpenOptions::new().write(true)).open(&path).map_err(io_err)?;
                     f.set_len(size).map_err(io_err)?;
                 }
             }
@@ -696,12 +704,7 @@ impl Fs {
             } else if valid & SET_MTIME != 0 {
                 times = times.set_modified(from_unix(u64_at(body, 40), u32_at(body, 60)));
             }
-            let f = OpenOptions::new()
-                .access_mode(FILE_WRITE_ATTRIBUTES)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .share_mode(SHARE_ALL)
-                .open(&path)
-                .map_err(io_err)?;
+            let f = host::open_for_times(&path).map_err(io_err)?;
             f.set_times(times).map_err(io_err)?;
         }
         if want_ro == Some(true) && !md.permissions().readonly() {
@@ -784,22 +787,9 @@ fn cstr(b: &[u8]) -> &[u8] {
     &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
 }
 
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
-}
-
 /// `fuse_statfs_out` from the volume holding `root`.
 fn statfs(root: &Path) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
-    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-    // SAFETY: `wide` is NUL-terminated and the out-pointers are valid for the call.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) } != 0;
-    if !ok {
-        (avail, total, free) = (0, 0, 0);
-    }
+    let (total, free, avail) = host::disk_space(root).unwrap_or((0, 0, 0));
     const BS: u64 = 4096;
     let mut out = Vec::with_capacity(80);
     for v in [total / BS, free / BS, avail / BS, 1 << 20, 1 << 20] {
@@ -1157,5 +1147,106 @@ mod tests {
         assert_eq!((e, d.len()), (0, 80));
         assert!(u64_at(&d, 0) > 0);
         assert_eq!(call(&mut fs, 22, ROOT, &[]).0, ENOSYS); // GETXATTR
+    }
+}
+
+/// What differs between Windows and Unix hosts.
+mod host {
+    use std::fs::{File, Metadata, OpenOptions};
+    use std::io;
+    use std::path::Path;
+
+    /// Lets other programs (and our other handles) read, write and delete
+    /// the file while it is open – the Unix behaviour.
+    #[cfg(windows)]
+    pub fn share_all(o: &mut OpenOptions) -> &mut OpenOptions {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(7)
+    }
+
+    #[cfg(unix)]
+    pub fn share_all(o: &mut OpenOptions) -> &mut OpenOptions {
+        o
+    }
+
+    #[cfg(windows)]
+    pub fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        std::os::windows::fs::FileExt::seek_read(f, buf, off)
+    }
+
+    #[cfg(unix)]
+    pub fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        std::os::unix::fs::FileExt::read_at(f, buf, off)
+    }
+
+    #[cfg(windows)]
+    pub fn write_at(f: &File, data: &[u8], off: u64) -> io::Result<usize> {
+        std::os::windows::fs::FileExt::seek_write(f, data, off)
+    }
+
+    #[cfg(unix)]
+    pub fn write_at(f: &File, data: &[u8], off: u64) -> io::Result<usize> {
+        std::os::unix::fs::FileExt::write_at(f, data, off)
+    }
+
+    /// Symbolic link, junction or other reparse point (never followed).
+    #[cfg(windows)]
+    pub fn is_link(md: &Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const ATTR_REPARSE_POINT: u32 = 0x400;
+        md.file_attributes() & ATTR_REPARSE_POINT != 0
+    }
+
+    #[cfg(unix)]
+    pub fn is_link(md: &Metadata) -> bool {
+        md.file_type().is_symlink()
+    }
+
+    /// A handle to a file or directory for `File::set_times`.
+    #[cfg(windows)]
+    pub fn open_for_times(path: &Path) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // directories too
+        OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(7)
+            .open(path)
+    }
+
+    /// `futimens` needs ownership, not a writable descriptor, so a plain
+    /// open works for directories and read-only files.
+    #[cfg(unix)]
+    pub fn open_for_times(path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+
+    /// `(total, free, available to the user)` bytes of the volume holding `path`.
+    #[cfg(windows)]
+    pub fn disk_space(path: &Path) -> Option<(u64, u64, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        // SAFETY: `wide` is NUL-terminated and the out-pointers are valid for the call.
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) } != 0;
+        ok.then_some((total, free, avail))
+    }
+
+    #[cfg(unix)]
+    pub fn disk_space(path: &Path) -> Option<(u64, u64, u64)> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: zeroed POD out-struct, NUL-terminated path.
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+            return None;
+        }
+        let bs = s.f_frsize as u64;
+        Some((s.f_blocks as u64 * bs, s.f_bfree as u64 * bs, s.f_bavail as u64 * bs))
     }
 }

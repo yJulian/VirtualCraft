@@ -1,6 +1,6 @@
 # VirtualCraft
 
-VM management in Rust – with its **own VMM directly on the host hypervisor** (the Windows Hypervisor Platform, WHPX, today; KVM on Linux is next), no QEMU involved: **Windows and Linux guests** via **UEFI or BIOS from installation ISOs** (OVMF and SeaBIOS are built in, BIOS-era systems such as Windows XP included) or Linux via direct kernel boot, with SATA/AHCI, IDE, virtio and **NAT networking**. Hyper-V serves as a second backend for GPU partitioning.
+VM management in Rust – with its **own VMM directly on the host hypervisor** (the Windows Hypervisor Platform, WHPX; experimentally KVM on Linux), no QEMU involved: **Windows and Linux guests** via **UEFI or BIOS from installation ISOs** (OVMF and SeaBIOS are built in, BIOS-era systems such as Windows XP included) or Linux via direct kernel boot, with SATA/AHCI, IDE, virtio and **NAT networking**. Hyper-V serves as a second backend for GPU partitioning.
 
 * `virtualcraft` – GUI with its own title bar (borderless window, dark design): VM list with live status, live preview with mouse/keyboard input, integrated serial console for CLI-only VMs, creation wizard, settings, import/export (also via drag & drop)
 * `virtualcraft-cli` – the same features on the command line, including an interactive console
@@ -146,9 +146,35 @@ second hypervisor slots in without touching the devices:
 
 The VMM implements `ExitHandler`: port and MMIO accesses, the VMware backdoor, IOAPIC EOIs, the 8259 PIC's
 ExtINT and guest-time statistics. Each backend decodes its own exits – WHPX (`hv/whpx/`) runs MMIO and
-string I/O through `WinHvEmulation.dll`, KVM will get them pre-decoded from `kvm_run`. `hv::host()` picks the
-backend of the host. Saved VM states record the hypervisor and are only restored on the same one.
+string I/O through `WinHvEmulation.dll`, KVM (`hv/kvm/`) gets them pre-decoded from `kvm_run`. `hv::host()`
+picks the backend of the host. Saved VM states record the hypervisor and are only restored on the same one.
 `cargo run -p vc-vmm --example hello_guest` is a hypervisor-neutral smoke test.
+
+### Linux hosts (KVM) – experimental
+
+The KVM backend (`hv/kvm/`) compiles and has unit tests, but has **not yet run a guest**. It talks to
+`/dev/kvm` directly (no QEMU, no libvirt) with the same division of work as on WHPX: KVM's *split* IRQ chip
+emulates the local APICs in the kernel, the IOAPIC and the 8259 PIC stay in the VMM. IOAPIC and MSI messages go
+in through `KVM_SIGNAL_MSI` (level-triggered vectors also get a GSI route so KVM reports their EOI), the PIC
+reaches vCPU 0 through `KVM_INTERRUPT` and interrupt-window exits, unknown MSRs read as zero
+(`KVM_CAP_X86_USER_SPACE_MSR`), and each vCPU gets its APIC ID and a flat core topology in CPUID. Live
+snapshots save KVM's own vCPU state (registers, XSAVE, local APIC, events, MSRs).
+
+Requirements and differences:
+
+* Read/write access to `/dev/kvm` (usually the `kvm` group) and Linux 4.11 or newer (split IRQ chip,
+  immediate exit); `virtualcraft-cli host` names what is missing.
+* Guest tools (open-vm-tools, `vc-agent`) call the VMware backdoor from user mode. KVM only lets that through
+  with `options kvm enable_vmware_backdoor=1` (e.g. in `/etc/modprobe.d/kvm.conf`); without it, resolution
+  and clipboard sync stay off. Kernel-mode users of the backdoor (the Linux VMware platform code, vmmouse)
+  work either way.
+* Not available on Linux yet: host audio (the guest's sound card plays into the void and records silence),
+  bridged networking, USB passthrough and the host-shutdown handling. NAT, disks, display, VNC, TPM, shared
+  folders and snapshots are host independent.
+* The KVM local APIC timer runs at 1 GHz; Linux guests learn this through the VMware timing leaf.
+
+Building for Linux: `cargo build --release` on a Linux machine (the GUI also needs the usual X11/Wayland
+development packages of eframe).
 
 ### Hyper-V backend (GPU partitioning)
 
@@ -273,4 +299,4 @@ cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX int
 
 1. USB passthrough / more USB devices
 2. Secure Boot (OVMF build with Secure Boot, without SMM)
-3. KVM backend for Linux hosts: a second implementation of the `hv` traits (see “Hypervisor layer”)
+3. Linux hosts: run guests on the KVM backend, then host audio (PipeWire/ALSA), bridging (TAP) and USB passthrough (usbfs)
