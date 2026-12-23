@@ -39,6 +39,9 @@ pub const CREATE_VM: u64 = io(0x01);
 pub const CHECK_EXTENSION: u64 = io(0x03);
 pub const GET_VCPU_MMAP_SIZE: u64 = io(0x04);
 pub const GET_SUPPORTED_CPUID: u64 = iowr(0x05, FLEX_HEADER);
+/// Hyper-V CPUID leaves KVM can emulate (system ioctl with
+/// `CAP_SYS_HYPERV_CPUID`, otherwise on a vCPU with `CAP_HYPERV_CPUID`).
+pub const GET_SUPPORTED_HV_CPUID: u64 = iowr(0xC1, FLEX_HEADER);
 
 // VM
 pub const CREATE_VCPU: u64 = io(0x41);
@@ -49,6 +52,8 @@ pub const SET_IDENTITY_MAP_ADDR: u64 = iow(0x48, 8);
 pub const SET_GSI_ROUTING: u64 = iow(0x6A, FLEX_HEADER);
 pub const ENABLE_CAP: u64 = iow(0xA3, size_of::<EnableCap>());
 pub const SIGNAL_MSI: u64 = iow(0xA5, size_of::<Msi>());
+pub const SET_CLOCK: u64 = iow(0x7B, size_of::<ClockData>());
+pub const GET_CLOCK: u64 = ior(0x7C, size_of::<ClockData>());
 
 // vCPU
 pub const RUN: u64 = io(0x80);
@@ -96,6 +101,10 @@ pub const CAP_SPLIT_IRQCHIP: i32 = 121;
 pub const CAP_IMMEDIATE_EXIT: i32 = 136;
 pub const CAP_X86_USER_SPACE_MSR: i32 = 188;
 pub const CAP_XSAVE2: i32 = 208;
+pub const CAP_HYPERV: i32 = 44;
+pub const CAP_HYPERV_SYNIC2: i32 = 148;
+pub const CAP_HYPERV_CPUID: i32 = 167;
+pub const CAP_SYS_HYPERV_CPUID: i32 = 191;
 
 /// `KVM_CAP_X86_USER_SPACE_MSR`: exit to user space for MSRs KVM does not know.
 pub const MSR_EXIT_REASON_UNKNOWN: u64 = 1 << 1;
@@ -158,6 +167,19 @@ pub struct Msi {
     pub flags: u32,
     pub devid: u32,
     pub pad: [u8; 12],
+}
+
+/// `kvm_clock_data`: the VM's kvmclock, which also drives KVM's Hyper-V
+/// reference time.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClockData {
+    pub clock: u64,
+    pub flags: u32,
+    pub pad0: u32,
+    pub realtime: u64,
+    pub host_tsc: u64,
+    pub pad: [u32; 4],
 }
 
 #[repr(C)]
@@ -438,6 +460,7 @@ const _: () = {
     assert!(std::mem::offset_of!(KvmRun, kvm_valid_regs) == 288);
     assert!(size_of::<ExitIo>() == 16);
     assert!(size_of::<ExitMsr>() == 24);
+    assert!(size_of::<ClockData>() == 48);
     assert!(size_of::<ExitInternal>() <= 256);
     assert!(size_of::<ExitSystemEvent>() <= 256);
 };

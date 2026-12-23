@@ -333,6 +333,9 @@ struct SetArgs {
     /// Pass the host microphone to the guest (needs the HD Audio device): on or off
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     audio_input: Option<bool>,
+    /// Hyper-V enlightenments on or off (native backend: paravirtual clock, timers, APIC assist; default on for Windows)
+    #[arg(long, value_parser = parse_on_off)]
+    enlightenments: Option<bool>,
     /// UEFI Secure Boot on or off (native backend; recreates the UEFI variables, boot entries are reset)
     #[arg(long, value_parser = parse_on_off)]
     secure_boot: Option<bool>,
@@ -415,6 +418,7 @@ impl SetArgs {
             && self.tpm.is_none()
             && self.audio_input.is_none()
             && self.secure_boot.is_none()
+            && self.enlightenments.is_none()
             && self.balloon.is_none()
             && self.balloon_auto.is_none()
             && self.balloon_min.is_none()
@@ -948,6 +952,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
             println!("Secure Boot: {}", if c.hardware.secure_boot { "on" } else { "off" });
+            println!("Hyper-V PV:  {}", if c.hardware.enlightenments { "enlightenments on" } else { "off" });
             if c.hardware.audio {
                 println!("Sound:       HD Audio{}", if c.hardware.audio_input { " (microphone on)" } else { "" });
             }
@@ -1102,6 +1107,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(on) = a.audio_input {
                 c.hardware.audio_input = on;
+            }
+            if let Some(on) = a.enlightenments {
+                c.hardware.enlightenments = on;
             }
             if let Some(on) = a.secure_boot {
                 c.hardware.secure_boot = on;

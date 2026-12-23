@@ -37,7 +37,7 @@ pub mod capability {
     pub const PROCESSOR_FEATURES: u32 = 0x0000_1001;
     pub const PROCESSOR_CLOCK_FREQUENCY: u32 = 0x0000_1004;
     pub const INTERRUPT_CLOCK_FREQUENCY: u32 = 0x0000_1005;
-    pub const SYNTHETIC_PROCESSOR_FEATURES_BANKS: u32 = 0x0000_1009;
+    pub const SYNTHETIC_PROCESSOR_FEATURES_BANKS: u32 = 0x0000_1008;
 }
 
 pub mod property {
@@ -48,6 +48,7 @@ pub mod property {
     pub const CPUID_EXIT_LIST: u32 = 0x0000_1003;
     pub const CPUID_RESULT_LIST: u32 = 0x0000_1004;
     pub const LOCAL_APIC_EMULATION_MODE: u32 = 0x0000_1005;
+    pub const REFERENCE_TIME: u32 = 0x0000_100B;
     pub const SYNTHETIC_PROCESSOR_FEATURES_BANKS: u32 = 0x0000_100C;
     pub const PROCESSOR_COUNT: u32 = 0x0000_1FFF;
 }
@@ -59,6 +60,39 @@ pub mod extended_exits {
     pub const EXCEPTION: u64 = 1 << 2;
     pub const X64_RDTSC: u64 = 1 << 3;
     pub const X64_APIC_INIT_SIPI_TRAP: u64 = 1 << 6;
+}
+
+/// Bits of `WHV_SYNTHETIC_PROCESSOR_FEATURES` (bank 0): the Hyper-V
+/// interfaces the Windows hypervisor implements for the partition.
+pub mod synthetic {
+    pub const HYPERVISOR_PRESENT: u64 = 1 << 0;
+    pub const HV1: u64 = 1 << 1;
+    pub const ACCESS_VP_RUNTIME_REG: u64 = 1 << 2;
+    pub const ACCESS_PARTITION_REFERENCE_COUNTER: u64 = 1 << 3;
+    pub const ACCESS_SYNIC_REGS: u64 = 1 << 4;
+    pub const ACCESS_SYNTHETIC_TIMER_REGS: u64 = 1 << 5;
+    pub const ACCESS_INTR_CTRL_REGS: u64 = 1 << 6;
+    pub const ACCESS_HYPERCALL_REGS: u64 = 1 << 7;
+    pub const ACCESS_VP_INDEX: u64 = 1 << 8;
+    pub const ACCESS_PARTITION_REFERENCE_TSC: u64 = 1 << 9;
+    pub const ACCESS_GUEST_IDLE_REG: u64 = 1 << 10;
+    pub const ACCESS_FREQUENCY_REGS: u64 = 1 << 11;
+    pub const EXTENDED_GVA_RANGES_FOR_FLUSH: u64 = 1 << 15;
+    pub const FAST_HYPERCALL_OUTPUT: u64 = 1 << 18;
+    pub const DIRECT_SYNTHETIC_TIMERS: u64 = 1 << 22;
+    pub const EXTENDED_PROCESSOR_MASKS: u64 = 1 << 24;
+    pub const TB_FLUSH_HYPERCALLS: u64 = 1 << 25;
+    pub const SYNTHETIC_CLUSTER_IPI: u64 = 1 << 26;
+    pub const NOTIFY_LONG_SPIN_WAIT: u64 = 1 << 27;
+}
+
+/// `WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS` with one bank.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyntheticFeaturesBanks {
+    pub banks_count: u32,
+    pub reserved: u32,
+    pub bank0: u64,
 }
 
 pub const LOCAL_APIC_EMULATION_XAPIC: u32 = 1;
@@ -127,6 +161,16 @@ pub mod reg {
     pub const INTERRUPT_STATE: u32 = 0x8000_0001;
     pub const PENDING_EVENT: u32 = 0x8000_0002;
     pub const DELIVERABILITY_NOTIFICATIONS: u32 = 0x8000_0004;
+    // SynIC and other synthetic registers (Hyper-V enlightenments)
+    pub const SINT0: u32 = 0x4000;
+    pub const SCONTROL: u32 = 0x4010;
+    pub const SIEFP: u32 = 0x4012;
+    pub const SIMP: u32 = 0x4013;
+    pub const VP_RUNTIME: u32 = 0x5000;
+    pub const HYPERCALL: u32 = 0x5001;
+    pub const GUEST_OS_ID: u32 = 0x5002;
+    pub const VP_ASSIST_PAGE: u32 = 0x5013;
+    pub const REFERENCE_TSC: u32 = 0x5017;
 }
 
 /// `WHV_X64_PENDING_EXT_INT_EVENT` in `PendingEvent`: an interrupt from
@@ -145,6 +189,9 @@ pub const NOTIFY_INTERRUPT_WINDOW: u64 = 1 << 1;
 pub mod vp_state {
     pub const INTERRUPT_CONTROLLER: u32 = 0x0000_1000;
     pub const XSAVE: u32 = 0x0000_1001;
+    pub const SYNIC_MESSAGE_PAGE: u32 = 0x0000_0000;
+    pub const SYNIC_EVENT_FLAG_PAGE: u32 = 0x0000_0001;
+    pub const SYNIC_TIMER_STATE: u32 = 0x0000_0002;
 }
 
 pub const WHV_E_INSUFFICIENT_BUFFER: Hresult = 0x8037_0301u32 as i32;
@@ -441,6 +488,10 @@ pub struct Api {
     pub setup_partition: unsafe extern "system" fn(Handle) -> Hresult,
     pub delete_partition: unsafe extern "system" fn(Handle) -> Hresult,
     pub set_partition_property: unsafe extern "system" fn(Handle, u32, *const c_void, u32) -> Hresult,
+    pub get_partition_property: unsafe extern "system" fn(Handle, u32, *mut c_void, u32, *mut u32) -> Hresult,
+    /// Windows 10 1903 and later (stopping the guest's reference clock).
+    pub suspend_partition_time: Option<unsafe extern "system" fn(Handle) -> Hresult>,
+    pub resume_partition_time: Option<unsafe extern "system" fn(Handle) -> Hresult>,
     pub map_gpa_range: unsafe extern "system" fn(Handle, *mut c_void, u64, u64, u32) -> Hresult,
     pub unmap_gpa_range: unsafe extern "system" fn(Handle, u64, u64) -> Hresult,
     pub create_virtual_processor: unsafe extern "system" fn(Handle, u32, u32) -> Hresult,
@@ -517,6 +568,9 @@ fn load() -> Result<Api, String> {
             setup_partition: symbol(hv, "WHvSetupPartition")?,
             delete_partition: symbol(hv, "WHvDeletePartition")?,
             set_partition_property: symbol(hv, "WHvSetPartitionProperty")?,
+            get_partition_property: symbol(hv, "WHvGetPartitionProperty")?,
+            suspend_partition_time: symbol(hv, "WHvSuspendPartitionTime").ok(),
+            resume_partition_time: symbol(hv, "WHvResumePartitionTime").ok(),
             map_gpa_range: symbol(hv, "WHvMapGpaRange")?,
             unmap_gpa_range: symbol(hv, "WHvUnmapGpaRange")?,
             create_virtual_processor: symbol(hv, "WHvCreateVirtualProcessor")?,

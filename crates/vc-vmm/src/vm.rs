@@ -149,6 +149,9 @@ pub struct VmSpec {
     pub shares: Vec<ShareSpec>,
     /// virtio-balloon; the flag turns free page reporting on.
     pub balloon: Option<bool>,
+    /// Hyper-V enlightenments (paravirtual clock, timers, APIC assist) where
+    /// the hypervisor offers them; see [`hv::hyperv`].
+    pub enlightenments: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +280,8 @@ pub(crate) struct Shared {
     _rom: Option<HostBuffer>,
     control: Control,
     pub(crate) cpus: u32,
+    /// The guest has Hyper-V enlightenments (part of the saved machine).
+    pub(crate) enlightened: bool,
     tsc_hz: u64,
     apic_hz: u64,
     /// Set once the host asked for a graceful shutdown: the guest's
@@ -340,7 +345,17 @@ impl Vm {
         let uefi = matches!(spec.boot, BootSpec::Uefi { .. });
         let bios = matches!(spec.boot, BootSpec::Bios { .. });
 
-        let hv = hv::host().create_vm(&VmOptions { cpus: spec.cpus, cpuid: cpuid_patches(tsc_hz, apic_hz) })?;
+        let enlightened = spec.enlightenments && probe.enlightenments.available();
+        if spec.enlightenments && !enlightened {
+            eprintln!("Hyper-V enlightenments: not offered by {} on this host, the VM runs without them", probe.name);
+        } else if enlightened {
+            eprintln!("Hyper-V enlightenments: {}", probe.enlightenments.summary());
+        }
+        let hv = hv::host().create_vm(&VmOptions {
+            cpus: spec.cpus,
+            cpuid: cpuid_patches(tsc_hz, apic_hz, enlightened),
+            enlightenments: enlightened,
+        })?;
 
         let layout = MemoryLayout::for_size(spec.memory_mib << 20);
         let mut ranges = layout.ranges();
@@ -783,6 +798,7 @@ impl Vm {
                 cv: Condvar::new(),
             },
             cpus: spec.cpus,
+            enlightened,
             tsc_hz,
             apic_hz,
             shutdown_requested: AtomicBool::new(false),
@@ -1460,8 +1476,15 @@ impl ExitHandler for VcpuExits<'_> {
 }
 
 /// How the guest's CPUID differs from the host's.
-fn cpuid_patches(tsc_hz: u64, apic_hz: u64) -> Vec<CpuidPatch> {
+///
+/// The hypervisor leaves: without enlightenments the VMM presents itself
+/// as VMware-compatible at 0x4000_0000 (Linux takes the TSC frequency from
+/// 0x4000_0010 and loads vmmouse/vmw_balloon). With enlightenments the
+/// backend puts Hyper-V there, and the VMware signature moves to
+/// [`hv::hyperv::VMWARE_ALT_BASE`], where vc-agent finds it.
+fn cpuid_patches(tsc_hz: u64, apic_hz: u64, enlightened: bool) -> Vec<CpuidPatch> {
     let sig = |s: &[u8; 4]| u32::from_le_bytes(*s);
+    let base = if enlightened { hv::hyperv::VMWARE_ALT_BASE } else { 0x4000_0000 };
     let mut patches = vec![
         CpuidPatch {
             leaf: 0x1,
@@ -1472,15 +1495,35 @@ fn cpuid_patches(tsc_hz: u64, apic_hz: u64) -> Vec<CpuidPatch> {
         },
         // Present ourselves as VMware-compatible platform (see the backdoor).
         CpuidPatch {
-            leaf: 0x4000_0000,
-            change: CpuidChange::Replace([0x4000_0010, sig(b"VMwa"), sig(b"reVM"), sig(b"ware")]),
+            leaf: base,
+            change: CpuidChange::Replace([base + 0x10, sig(b"VMwa"), sig(b"reVM"), sig(b"ware")]),
         },
         // VMware's timing leaf: TSC and APIC bus frequency in kHz.
         CpuidPatch {
-            leaf: 0x4000_0010,
+            leaf: base + 0x10,
             change: CpuidChange::Replace([(tsc_hz / 1000) as u32, (apic_hz / 1000) as u32, 0, 0]),
         },
     ];
-    patches.extend((0x4000_0001..=0x4000_000F).map(|leaf| CpuidPatch { leaf, change: CpuidChange::Replace([0; 4]) }));
+    patches.extend((base + 1..=base + 0xF).map(|leaf| CpuidPatch { leaf, change: CpuidChange::Replace([0; 4]) }));
     patches
+}
+
+#[cfg(test)]
+mod cpuid_tests {
+    use super::*;
+
+    #[test]
+    fn enlightenments_move_the_vmware_leaves_out_of_the_hyperv_range() {
+        let plain = cpuid_patches(2_000_000_000, 1_000_000_000, false);
+        let vmware = plain.iter().find(|p| p.leaf == 0x4000_0000).unwrap();
+        assert_eq!(vmware.change, CpuidChange::Replace([0x4000_0010, 0x6177_4D56, 0x4D56_6572, 0x6572_6177]));
+        assert!(plain.iter().any(|p| p.leaf == 0x4000_0010));
+
+        let hv = cpuid_patches(2_000_000_000, 1_000_000_000, true);
+        assert!(hv.iter().all(|p| p.leaf < 0x4000_0000 || p.leaf >= 0x4000_0100), "Hyper-V range left to the backend");
+        let alt = hv.iter().find(|p| p.leaf == 0x4000_0100).unwrap();
+        assert_eq!(alt.change, CpuidChange::Replace([0x4000_0110, 0x6177_4D56, 0x4D56_6572, 0x6572_6177]));
+        let timing = hv.iter().find(|p| p.leaf == 0x4000_0110).unwrap();
+        assert_eq!(timing.change, CpuidChange::Replace([2_000_000, 1_000_000, 0, 0]));
+    }
 }

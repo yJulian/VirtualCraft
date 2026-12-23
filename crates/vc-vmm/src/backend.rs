@@ -63,7 +63,11 @@ impl Backend for NativeBackend {
                     name: probe.long_name.into(),
                     available: probe.available,
                     detail: match (probe.tsc_frequency_hz, probe.processor_vendor) {
-                        (Some(tsc), Some(v)) => format!("{v}, TSC {:.2} GHz", tsc as f64 / 1e9),
+                        (Some(tsc), Some(v)) => format!(
+                            "{v}, TSC {:.2} GHz; Hyper-V enlightenments: {}",
+                            tsc as f64 / 1e9,
+                            probe.enlightenments.summary()
+                        ),
                         _ => probe.detail,
                     },
                 },

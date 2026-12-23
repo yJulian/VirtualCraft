@@ -60,7 +60,7 @@ fn main() -> anyhow::Result<()> {
 
     // Declared first, so it is dropped after the VM that maps it.
     let mem = GuestMemory::new(&[(0, 0x10_0000)])?;
-    let vm = host.create_vm(&VmOptions { cpus: 1, cpuid: Vec::new() })?;
+    let vm = host.create_vm(&VmOptions { cpus: 1, ..Default::default() })?;
 
     // mov dx,0x3f8 ; mov si,msg ; loop: lodsb ; out dx,al ; test al,al ; jnz loop ; hlt
     // The terminating NUL goes out too and ends the test: with the
