@@ -176,6 +176,8 @@ mod imp {
         std::path::Path::new(&format!("/proc/{pid}")).exists()
             || std::process::Command::new("kill")
                 .args(["-0", &pid.to_string()])
+                // "No such process" is the expected answer, not an error
+                .stderr(std::process::Stdio::null())
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
