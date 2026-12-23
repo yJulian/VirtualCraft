@@ -1,0 +1,695 @@
+//! [`Hypervisor`] on the Windows Hypervisor Platform (`WinHvPlatform.dll`).
+//!
+//! WHPX reports device accesses as raw exits; MMIO and string I/O go
+//! through Microsoft's instruction emulator (`WinHvEmulation.dll`), whose
+//! callbacks end in the [`ExitHandler`]. The local APIC is emulated by the
+//! hypervisor (xAPIC mode); the 8259 PIC reaches vCPU 0 as ExtINT events.
+
+pub mod partition;
+pub mod sys;
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde_json::json;
+
+use self::partition::{Partition, PartitionOptions};
+use self::sys::{exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
+use super::{
+    BackdoorRegs, CpuidPatch, DeliveryMode, ExitHandler, HvProbe, HvVcpu, HvVm, Hypervisor, Interrupt, MapFlags, Reg,
+    RegValue, VcpuExit, VmOptions, VMWARE_BACKDOOR_PORT,
+};
+use crate::state::{StateReader, StateWriter};
+
+/// The Windows Hypervisor Platform.
+pub struct Whpx;
+
+impl Hypervisor for Whpx {
+    fn probe(&self) -> HvProbe {
+        probe()
+    }
+
+    fn create_vm(&self, opts: &VmOptions) -> Result<Arc<dyn HvVm>> {
+        let partition = Arc::new(Partition::new(&PartitionOptions {
+            cpus: opts.cpus,
+            local_apic: true,
+            // #GP exits let user-mode tools reach the VMware backdoor port
+            // (an IN from ring 3 faults before the hypervisor sees it).
+            extended_exits: sys::extended_exits::X64_CPUID
+                | sys::extended_exits::X64_MSR
+                | sys::extended_exits::EXCEPTION,
+            exception_bitmap: 1 << sys::VECTOR_GP,
+            cpuid_exit_leaves: opts.cpuid.iter().map(|p| p.leaf).collect(),
+        })?);
+        for vp in 0..opts.cpus {
+            partition.create_vcpu(vp)?;
+        }
+        Ok(Arc::new(WhpxVm { partition, cpuid: opts.cpuid.clone().into() }))
+    }
+}
+
+const NAME: &str = "WHPX";
+const LONG_NAME: &str = "Windows Hypervisor Platform";
+
+fn capability<T: Default>(api: &sys::Api, code: u32) -> Option<T> {
+    let mut value = T::default();
+    let mut written = 0u32;
+    // SAFETY: buffer has size_of::<T>() bytes.
+    let hr = unsafe {
+        (api.get_capability)(
+            code,
+            &mut value as *mut T as *mut c_void,
+            std::mem::size_of::<T>() as u32,
+            &mut written,
+        )
+    };
+    (hr >= 0).then_some(value)
+}
+
+fn probe() -> HvProbe {
+    let api = match sys::api() {
+        Ok(api) => api,
+        Err(e) => return HvProbe::unavailable(NAME, LONG_NAME, e),
+    };
+    let present = capability::<i32>(api, sys::capability::HYPERVISOR_PRESENT).unwrap_or(0) != 0;
+    let vendor = capability::<u32>(api, sys::capability::PROCESSOR_VENDOR).map(|v| match v {
+        0 => "AMD",
+        1 => "Intel",
+        2 => "Hygon",
+        _ => "unknown",
+    });
+    let tsc = capability::<u64>(api, sys::capability::PROCESSOR_CLOCK_FREQUENCY).filter(|&f| f > 0);
+    let apic = capability::<u64>(api, sys::capability::INTERRUPT_CLOCK_FREQUENCY).filter(|&f| f > 0);
+    HvProbe {
+        name: NAME,
+        long_name: LONG_NAME,
+        available: present,
+        detail: if present {
+            format!("Windows Hypervisor Platform active ({})", vendor.unwrap_or("?"))
+        } else {
+            "WinHvPlatform.dll present, but no hypervisor is active (enable virtualization in the BIOS/UEFI?)".into()
+        },
+        processor_vendor: vendor,
+        tsc_frequency_hz: tsc,
+        apic_frequency_hz: apic,
+    }
+}
+
+struct WhpxVm {
+    partition: Arc<Partition>,
+    cpuid: Arc<[CpuidPatch]>,
+}
+
+fn reg_name(r: Reg) -> u32 {
+    match r {
+        Reg::Rax => reg::RAX,
+        Reg::Rbx => reg::RBX,
+        Reg::Rcx => reg::RCX,
+        Reg::Rdx => reg::RDX,
+        Reg::Rsi => reg::RSI,
+        Reg::Rdi => reg::RDI,
+        Reg::Rsp => reg::RSP,
+        Reg::Rbp => reg::RBP,
+        Reg::Rip => reg::RIP,
+        Reg::Rflags => reg::RFLAGS,
+        Reg::Cs => reg::CS,
+        Reg::Ds => reg::DS,
+        Reg::Es => reg::ES,
+        Reg::Fs => reg::FS,
+        Reg::Gs => reg::GS,
+        Reg::Ss => reg::SS,
+        Reg::Tr => reg::TR,
+        Reg::Ldtr => reg::LDTR,
+        Reg::Gdtr => reg::GDTR,
+        Reg::Idtr => reg::IDTR,
+        Reg::Cr0 => reg::CR0,
+        Reg::Cr3 => reg::CR3,
+        Reg::Cr4 => reg::CR4,
+        Reg::Efer => reg::EFER,
+    }
+}
+
+fn reg_value(v: RegValue) -> RegisterValue {
+    match v {
+        RegValue::U64(v) => RegisterValue::u64(v),
+        RegValue::Segment(s) => RegisterValue::segment(s.base, s.limit, s.selector, s.attributes),
+        RegValue::Table { base, limit } => RegisterValue::table(base, limit),
+    }
+}
+
+/// Processor registers saved per vCPU. Registers the host does not support
+/// are skipped; FPU/SSE/AVX state comes with the XSAVE area.
+const SAVED_REGISTERS: &[u32] = &[
+    // general purpose, RIP, RFLAGS
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11,
+    // segments, LDTR, TR, IDTR, GDTR
+    0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
+    // CR0, CR2, CR3, CR4, CR8, DR0-DR3, DR6, DR7, XCR0
+    0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+    // TSC, EFER, KernelGsBase, APIC base, PAT, SYSENTER, STAR/LSTAR/CSTAR/SFMASK
+    0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x200B,
+    // MTRR default type, variable and fixed MTRRs
+    0x200E, 0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2016, 0x2017, 0x2040, 0x2041, 0x2042, 0x2043, 0x2044,
+    0x2045, 0x2046, 0x2047, 0x2070, 0x2071, 0x2072, 0x2073, 0x2074, 0x2075, 0x2076, 0x2077, 0x2078, 0x2079, 0x207A,
+    // TSC_AUX, SPEC_CTRL, XSS, TSC_DEADLINE, TSC_ADJUST
+    0x207D, 0x2084, 0x208B, 0x2095, 0x2096,
+    // pending interruption, interrupt shadow, pending event, internal activity
+    // state (a new AP waits for SIPI until this is restored)
+    0x8000_0000, 0x8000_0001, 0x8000_0002, 0x8000_0005,
+];
+
+const TSC: u32 = 0x2000;
+const TSC_DEADLINE: u32 = 0x2095;
+const INTERNAL_ACTIVITY_STATE: u32 = 0x8000_0005;
+
+impl HvVm for WhpxVm {
+    fn hypervisor(&self) -> &'static str {
+        NAME
+    }
+
+    unsafe fn map(&self, host: *mut u8, gpa: u64, size: u64, flags: MapFlags) -> Result<()> {
+        let mut f = sys::map_flags::ROM;
+        if flags.writable {
+            f |= sys::map_flags::WRITE;
+        }
+        if flags.track_dirty {
+            f |= sys::map_flags::TRACK_DIRTY_PAGES;
+        }
+        self.partition.map_range(host, gpa, size, f)
+    }
+
+    fn unmap(&self, gpa: u64, size: u64) -> Result<()> {
+        self.partition.unmap_range(gpa, size)
+    }
+
+    fn dirty_tracking(&self) -> bool {
+        self.partition.api().query_gpa_range_dirty_bitmap.is_some()
+    }
+
+    fn query_dirty(&self, gpa: u64, size: u64, bitmap: &mut [u64]) -> Result<()> {
+        self.partition.query_dirty(gpa, size, bitmap)
+    }
+
+    fn interrupt(&self, irq: &Interrupt) -> Result<()> {
+        // WHV_INTERRUPT_TYPE
+        let kind = match irq.mode {
+            DeliveryMode::Fixed => 0,
+            DeliveryMode::LowestPriority => 1,
+            DeliveryMode::Nmi => 4,
+        };
+        self.partition.request_interrupt_ex(kind, irq.logical, irq.level_triggered, irq.destination, irq.vector)
+    }
+
+    fn kick(&self, vp: u32) {
+        self.partition.cancel_run(vp);
+    }
+
+    fn set_registers(&self, vp: u32, regs: &[(Reg, RegValue)]) -> Result<()> {
+        let names: Vec<u32> = regs.iter().map(|r| reg_name(r.0)).collect();
+        let values: Vec<RegisterValue> = regs.iter().map(|r| reg_value(r.1)).collect();
+        self.partition.set_registers(vp, &names, &values)
+    }
+
+    fn save_cpu(&self, vp: u32, w: &mut StateWriter) -> Result<()> {
+        let p = &self.partition;
+        let regs: Vec<(u32, u64, u64)> = SAVED_REGISTERS
+            .iter()
+            .filter_map(|&name| p.get_register(vp, name).ok().map(|v| (name, v.low, v.high)))
+            .collect();
+        if std::env::var_os("VC_TRACE_STATE").is_some() {
+            let missing: Vec<String> = SAVED_REGISTERS
+                .iter()
+                .filter(|n| !regs.iter().any(|r| r.0 == **n))
+                .map(|n| format!("{n:#x}"))
+                .collect();
+            eprintln!("[state] vCPU {vp}: {} registers, not available: {}", regs.len(), missing.join(" "));
+            for r in &regs {
+                eprintln!("[state]   {:#x} = {:#x} {:#x}", r.0, r.1, r.2);
+            }
+        }
+        w.json(&format!("cpu:{vp}"), &json!(regs))?;
+        w.bytes(&format!("xsave:{vp}"), &p.get_state(vp, sys::vp_state::XSAVE)?)?;
+        w.bytes(&format!("lapic:{vp}"), &p.get_state(vp, sys::vp_state::INTERRUPT_CONTROLLER)?)?;
+        Ok(())
+    }
+
+    fn restore_cpu(&self, vp: u32, r: &mut StateReader) -> Result<()> {
+        let p = &self.partition;
+        let regs: Vec<(u32, u64, u64)> = serde_json::from_value(r.json(&format!("cpu:{vp}"))?)?;
+        let names: Vec<u32> = regs.iter().map(|r| r.0).collect();
+        let values: Vec<RegisterValue> = regs.iter().map(|r| RegisterValue { low: r.1, high: r.2 }).collect();
+        if p.set_registers(vp, &names, &values).is_err() {
+            // One register the host refuses must not lose all the others.
+            for (name, value) in names.iter().zip(&values) {
+                if let Err(e) = p.set_register(vp, *name, *value) {
+                    eprintln!("VM state: vCPU {vp} register {name:#x} not restored: {e:#}");
+                }
+            }
+        }
+        p.set_state(vp, sys::vp_state::XSAVE, &r.bytes(&format!("xsave:{vp}"))?)?;
+        p.set_state(vp, sys::vp_state::INTERRUPT_CONTROLLER, &r.bytes(&format!("lapic:{vp}"))?)?;
+        // Loading the local APIC resets its timer: arm the TSC deadline again.
+        if let Some(&(_, deadline, _)) = regs.iter().find(|r| r.0 == TSC_DEADLINE) {
+            p.set_register(vp, TSC_DEADLINE, RegisterValue::u64(deadline))?;
+        }
+        if std::env::var_os("VC_TRACE_STATE").is_some() {
+            let tsc = p.get_register(vp, TSC).map(|v| v.low);
+            let dl = p.get_register(vp, TSC_DEADLINE).map(|v| v.low);
+            eprintln!("[state] vCPU {vp} restored: TSC {tsc:x?}, deadline {dl:x?}");
+        }
+        Ok(())
+    }
+
+    fn debug_cpu(&self, vp: u32) -> String {
+        let r = |n: u32| self.partition.get_register(vp, n).map_or(u64::MAX, |v| v.low);
+        format!(
+            "RIP {:#x} RFLAGS {:#x} TSC {:#x} deadline {:#x} activity {:#x} pending {:#x}",
+            r(reg::RIP),
+            r(reg::RFLAGS),
+            r(TSC),
+            r(TSC_DEADLINE),
+            r(INTERNAL_ACTIVITY_STATE),
+            r(reg::PENDING_INTERRUPTION)
+        )
+    }
+
+    fn vcpu(&self, vp: u32) -> Result<Box<dyn HvVcpu>> {
+        Ok(Box::new(WhpxVcpu {
+            emulator: Emulator::new(self.partition.api())?,
+            partition: self.partition.clone(),
+            cpuid: self.cpuid.clone(),
+            vp,
+            exit: RunVpExitContext::default(),
+            pic: PicDelivery::default(),
+            trace: trace_limit(),
+            traced: 0,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// vCPU
+// ---------------------------------------------------------------------------
+
+const VMWARE_MAGIC: u64 = 0x564D_5868;
+
+struct WhpxVcpu {
+    partition: Arc<Partition>,
+    cpuid: Arc<[CpuidPatch]>,
+    vp: u32,
+    emulator: Emulator,
+    exit: RunVpExitContext,
+    pic: PicDelivery,
+    /// Number of VM exits to log to stderr (`VC_TRACE=<n>`, debugging aid).
+    trace: u64,
+    traced: u64,
+}
+
+impl HvVcpu for WhpxVcpu {
+    fn run(&mut self, exits: &dyn ExitHandler) -> Result<VcpuExit> {
+        let p = &*self.partition;
+        let vp = self.vp;
+        // The 8259 PIC is wired to the boot CPU's LINT0 (virtual wire mode).
+        // Application processors start in "wait for SIPI"; the hypervisor's
+        // local APIC emulation handles INIT/SIPI from the boot CPU.
+        if vp == 0 {
+            self.pic.deliver(p, exits)?;
+        }
+        let start = std::time::Instant::now();
+        p.run(vp, &mut self.exit)?;
+        exits.guest_time(start.elapsed().as_nanos() as u64);
+        let exit = &self.exit;
+        self.pic.interruptible =
+            exit.exit_reason == exit_reason::X64_INTERRUPT_WINDOW || exit.vp_context.interruptible();
+        if self.traced < self.trace {
+            self.traced += 1;
+            trace_exit(vp, exit);
+        }
+        match exit.exit_reason {
+            exit_reason::X64_IO_PORT_ACCESS => {
+                let io = *exit.io_port();
+                let is_string = io.access_info & 0x10 != 0;
+                if is_string {
+                    emulate(&self.emulator, &mut EmuContext { partition: p, vp, exits }, exit, true)?;
+                } else {
+                    handle_simple_io(p, vp, exits, exit, &io)?;
+                }
+            }
+            exit_reason::MEMORY_ACCESS => {
+                emulate(&self.emulator, &mut EmuContext { partition: p, vp, exits }, exit, false)?
+            }
+            exit_reason::X64_CPUID => handle_cpuid(p, vp, &self.cpuid, exit)?,
+            exit_reason::EXCEPTION => handle_exception(p, vp, exits, exit)?,
+            exit_reason::X64_MSR_ACCESS => {
+                // Unknown MSRs read as 0, writes are ignored.
+                let msr = *exit.msr();
+                if msr.access_info & 1 == 0 {
+                    p.set_registers(vp, &[reg::RAX, reg::RDX], &[RegisterValue::u64(0), RegisterValue::u64(0)])?;
+                }
+                advance_rip(p, vp, exit)?;
+            }
+            exit_reason::X64_HALT => {
+                // With the emulated LAPIC, HLT only exits when the guest can
+                // never be woken up again (interrupts disabled).
+                if exit.vp_context.rflags & (1 << 9) == 0 {
+                    return Ok(VcpuExit::Halted);
+                }
+            }
+            exit_reason::X64_APIC_EOI => exits.eoi(exit.first_u32() as u8),
+            exit_reason::X64_INTERRUPT_WINDOW => self.pic.window_requested = false,
+            exit_reason::CANCELED => {}
+            exit_reason::UNRECOVERABLE_EXCEPTION => return Ok(VcpuExit::Shutdown),
+            exit_reason::INVALID_VP_REGISTER_VALUE => {
+                anyhow::bail!("invalid register state (RIP {:#x})", exit.vp_context.rip)
+            }
+            exit_reason::UNSUPPORTED_FEATURE => {
+                anyhow::bail!("function not supported by the hypervisor ({:#x})", exit.first_u32())
+            }
+            other => anyhow::bail!("unknown VM exit {other:#x} at RIP {:#x}", exit.vp_context.rip),
+        }
+        Ok(VcpuExit::Continue)
+    }
+}
+
+/// Hands interrupts of the 8259 PIC to the boot CPU as ExtINT events. An
+/// event can only be injected where the guest accepts interrupts; otherwise
+/// the hypervisor is asked for an exit once it does (interrupt window).
+#[derive(Default)]
+struct PicDelivery {
+    /// The last exit happened at an interruptible point.
+    interruptible: bool,
+    window_requested: bool,
+}
+
+impl PicDelivery {
+    fn deliver(&mut self, partition: &Partition, exits: &dyn ExitHandler) -> Result<()> {
+        if !exits.ext_int_pending() {
+            return Ok(());
+        }
+        if self.interruptible {
+            let vector = exits.ext_int_acknowledge();
+            self.interruptible = false;
+            partition.set_register(0, reg::PENDING_EVENT, sys::ext_int_event(vector))
+        } else if !self.window_requested {
+            self.window_requested = true;
+            partition.set_register(
+                0,
+                reg::DELIVERABILITY_NOTIFICATIONS,
+                RegisterValue::u64(sys::NOTIFY_INTERRUPT_WINDOW),
+            )
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn trace_limit() -> u64 {
+    std::env::var("VC_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn trace_exit(vp: u32, exit: &RunVpExitContext) {
+    let rip = exit.vp_context.rip;
+    let cs = exit.vp_context.cs.base;
+    match exit.exit_reason {
+        exit_reason::X64_IO_PORT_ACCESS => {
+            let io = exit.io_port();
+            let write = io.access_info & 1 != 0;
+            eprintln!(
+                "[trace] vp{vp} io {} {:#06x} size {} rax {:#x} rip {cs:#x}:{rip:#x}",
+                if write { "out" } else { "in " },
+                io.port_number,
+                (io.access_info >> 1) & 7,
+                io.rax
+            );
+        }
+        exit_reason::MEMORY_ACCESS => {
+            let m = exit.memory_access();
+            eprintln!("[trace] vp{vp} mmio {:#x} type {} rip {cs:#x}:{rip:#x}", m.gpa, m.access_info & 3);
+        }
+        other => eprintln!("[trace] vp{vp} exit {other:#x} rip {cs:#x}:{rip:#x}"),
+    }
+}
+
+fn next_rip(exit: &RunVpExitContext) -> u64 {
+    exit.vp_context.rip + exit.vp_context.instruction_length()
+}
+
+fn advance_rip(p: &Partition, vp: u32, exit: &RunVpExitContext) -> Result<()> {
+    p.set_register(vp, reg::RIP, RegisterValue::u64(next_rip(exit)))
+}
+
+fn handle_simple_io(
+    p: &Partition,
+    vp: u32,
+    exits: &dyn ExitHandler,
+    exit: &RunVpExitContext,
+    io: &sys::IoPortAccessContext,
+) -> Result<()> {
+    let size = (((io.access_info >> 1) & 0x7) as usize).clamp(1, 4);
+    let is_write = io.access_info & 1 != 0;
+    let port = io.port_number;
+
+    if port == VMWARE_BACKDOOR_PORT && !is_write && io.rax & 0xFFFF_FFFF == VMWARE_MAGIC {
+        if backdoor(p, vp, exits, io.rax, next_rip(exit))? {
+            return Ok(());
+        }
+    }
+
+    if is_write {
+        exits.pio_write(port, &io.rax.to_le_bytes()[..size]);
+        advance_rip(p, vp, exit)
+    } else {
+        let mut buf = [0xFFu8; 4];
+        exits.pio_read(port, &mut buf[..size]);
+        let value = u32::from_le_bytes(buf) as u64;
+        let rax = match size {
+            1 => (io.rax & !0xFF) | (value & 0xFF),
+            2 => (io.rax & !0xFFFF) | (value & 0xFFFF),
+            _ => value & 0xFFFF_FFFF,
+        };
+        p.set_registers(vp, &[reg::RAX, reg::RIP], &[RegisterValue::u64(rax), RegisterValue::u64(next_rip(exit))])
+    }
+}
+
+/// Runs a VMware backdoor call; on success the registers carry the result
+/// and RIP is `rip`. Returns false if the handler did not take the call.
+fn backdoor(p: &Partition, vp: u32, exits: &dyn ExitHandler, rax: u64, rip: u64) -> Result<bool> {
+    let names = [reg::RBX, reg::RCX, reg::RDX, reg::RSI, reg::RDI];
+    let mut v = [RegisterValue::default(); 5];
+    p.get_registers(vp, &names, &mut v)?;
+    let mut regs = BackdoorRegs { rax, rbx: v[0].low, rcx: v[1].low, rdx: v[2].low, rsi: v[3].low, rdi: v[4].low };
+    if !exits.backdoor(&mut regs) {
+        return Ok(false);
+    }
+    p.set_registers(
+        vp,
+        &[reg::RAX, reg::RBX, reg::RCX, reg::RDX, reg::RSI, reg::RDI, reg::RIP],
+        &[
+            RegisterValue::u64(regs.rax),
+            RegisterValue::u64(regs.rbx),
+            RegisterValue::u64(regs.rcx),
+            RegisterValue::u64(regs.rdx),
+            RegisterValue::u64(regs.rsi),
+            RegisterValue::u64(regs.rdi),
+            RegisterValue::u64(rip),
+        ],
+    )?;
+    Ok(true)
+}
+
+/// A #GP exit: an `IN` from user mode to the backdoor port is executed as
+/// VMware does; everything else goes back to the guest.
+fn handle_exception(p: &Partition, vp: u32, exits: &dyn ExitHandler, exit: &RunVpExitContext) -> Result<()> {
+    let e = exit.exception();
+    if e.exception_type == sys::VECTOR_GP {
+        let bytes = &e.instruction_bytes[..(e.instruction_byte_count as usize).min(16)];
+        // Operand/address size and REX prefixes, then IN EAX, DX.
+        let prefixes = bytes.iter().take_while(|&&b| b == 0x66 || b == 0x67 || b & 0xF0 == 0x40).count();
+        if bytes.get(prefixes) == Some(&0xED) {
+            let mut v = [RegisterValue::default(); 2];
+            p.get_registers(vp, &[reg::RAX, reg::RDX], &mut v)?;
+            if v[0].low & 0xFFFF_FFFF == VMWARE_MAGIC
+                && v[1].low as u16 == VMWARE_BACKDOOR_PORT
+                && backdoor(p, vp, exits, v[0].low, exit.vp_context.rip + prefixes as u64 + 1)?
+            {
+                return Ok(());
+            }
+        }
+    }
+    let error_code = (e.exception_info & 1 != 0).then_some(e.error_code);
+    p.set_register(vp, reg::PENDING_INTERRUPTION, sys::pending_exception(e.exception_type, error_code))
+}
+
+fn handle_cpuid(p: &Partition, vp: u32, patches: &[CpuidPatch], exit: &RunVpExitContext) -> Result<()> {
+    let c = *exit.cpuid();
+    let host = [c.default_result_rax, c.default_result_rbx, c.default_result_rcx, c.default_result_rdx].map(|v| v as u32);
+    let result = match patches.iter().find(|patch| patch.leaf == c.rax as u32) {
+        Some(patch) => patch.change.apply(host),
+        None => host,
+    };
+    p.set_registers(
+        vp,
+        &[reg::RAX, reg::RBX, reg::RCX, reg::RDX, reg::RIP],
+        &[
+            RegisterValue::u64(result[0] as u64),
+            RegisterValue::u64(result[1] as u64),
+            RegisterValue::u64(result[2] as u64),
+            RegisterValue::u64(result[3] as u64),
+            RegisterValue::u64(next_rip(exit)),
+        ],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Instruction emulation (WinHvEmulation.dll)
+// ---------------------------------------------------------------------------
+
+struct Emulator {
+    handle: sys::Handle,
+    api: &'static sys::Api,
+}
+
+// SAFETY: the emulator handle is only used by the vCPU thread that owns it.
+unsafe impl Send for Emulator {}
+
+impl Emulator {
+    fn new(api: &'static sys::Api) -> Result<Self> {
+        let callbacks = sys::EmulatorCallbacks {
+            size: std::mem::size_of::<sys::EmulatorCallbacks>() as u32,
+            reserved: 0,
+            io_port: emu_io_port,
+            memory: emu_memory,
+            get_registers: emu_get_registers,
+            set_registers: emu_set_registers,
+            translate_gva_page: emu_translate_gva,
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: valid callback table and out pointer.
+        sys::check(unsafe { (api.emulator_create)(&callbacks, &mut handle) }, "WHvEmulatorCreateEmulator")?;
+        Ok(Emulator { handle, api })
+    }
+}
+
+impl Drop for Emulator {
+    fn drop(&mut self) {
+        // SAFETY: handle created by WHvEmulatorCreateEmulator.
+        unsafe { (self.api.emulator_destroy)(self.handle) };
+    }
+}
+
+/// What the emulator callbacks reach (passed through as `void*`).
+struct EmuContext<'a> {
+    partition: &'a Partition,
+    vp: u32,
+    exits: &'a dyn ExitHandler,
+}
+
+fn emulate(emulator: &Emulator, ctx: &mut EmuContext, exit: &RunVpExitContext, io: bool) -> Result<()> {
+    let mut status = 0u32;
+    let ctx_ptr = ctx as *mut EmuContext as *mut c_void;
+    // SAFETY: exit payload matches the exit reason; ctx outlives the call.
+    let hr = unsafe {
+        if io {
+            (emulator.api.emulator_try_io)(emulator.handle, ctx_ptr, &exit.vp_context, exit.io_port(), &mut status)
+        } else {
+            (emulator.api.emulator_try_mmio)(
+                emulator.handle,
+                ctx_ptr,
+                &exit.vp_context,
+                exit.memory_access(),
+                &mut status,
+            )
+        }
+    };
+    sys::check(hr, "WHvEmulatorTry*Emulation")?;
+    if status & sys::EMULATOR_STATUS_SUCCESS == 0 {
+        let gpa = if io { 0 } else { exit.memory_access().gpa };
+        anyhow::bail!(
+            "instruction emulation failed (status {status:#x}, RIP {:#x}, GPA {gpa:#x})",
+            exit.vp_context.rip
+        );
+    }
+    Ok(())
+}
+
+const S_OK: Hresult = 0;
+const E_FAIL: Hresult = 0x8000_4005u32 as i32;
+
+unsafe extern "system" fn emu_io_port(ctx: *mut c_void, io: *mut sys::EmulatorIoAccessInfo) -> Hresult {
+    let ctx = &*(ctx as *const EmuContext);
+    let io = &mut *io;
+    let size = (io.access_size as usize).clamp(1, 4);
+    if io.direction == 0 {
+        let mut buf = [0xFFu8; 4];
+        ctx.exits.pio_read(io.port, &mut buf[..size]);
+        io.data = u32::from_le_bytes(buf);
+    } else {
+        ctx.exits.pio_write(io.port, &io.data.to_le_bytes()[..size]);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn emu_memory(ctx: *mut c_void, access: *mut sys::EmulatorMemoryAccessInfo) -> Hresult {
+    let ctx = &*(ctx as *const EmuContext);
+    let m = &mut *access;
+    let size = (m.access_size as usize).min(8);
+    let ok = if m.direction == 0 {
+        ctx.exits.mmio_read(m.gpa, &mut m.data[..size])
+    } else {
+        ctx.exits.mmio_write(m.gpa, &m.data[..size])
+    };
+    if ok {
+        S_OK
+    } else {
+        E_FAIL
+    }
+}
+
+unsafe extern "system" fn emu_get_registers(
+    ctx: *mut c_void,
+    names: *const u32,
+    count: u32,
+    values: *mut RegisterValue,
+) -> Hresult {
+    let ctx = &*(ctx as *const EmuContext);
+    let names = std::slice::from_raw_parts(names, count as usize);
+    let values = std::slice::from_raw_parts_mut(values, count as usize);
+    match ctx.partition.get_registers(ctx.vp, names, values) {
+        Ok(()) => S_OK,
+        Err(_) => E_FAIL,
+    }
+}
+
+unsafe extern "system" fn emu_set_registers(
+    ctx: *mut c_void,
+    names: *const u32,
+    count: u32,
+    values: *const RegisterValue,
+) -> Hresult {
+    let ctx = &*(ctx as *const EmuContext);
+    let names = std::slice::from_raw_parts(names, count as usize);
+    let values = std::slice::from_raw_parts(values, count as usize);
+    match ctx.partition.set_registers(ctx.vp, names, values) {
+        Ok(()) => S_OK,
+        Err(_) => E_FAIL,
+    }
+}
+
+unsafe extern "system" fn emu_translate_gva(
+    ctx: *mut c_void,
+    gva: u64,
+    flags: u32,
+    result: *mut u32,
+    gpa: *mut u64,
+) -> Hresult {
+    let ctx = &*(ctx as *const EmuContext);
+    match ctx.partition.translate_gva(ctx.vp, gva, flags) {
+        Ok((code, addr)) => {
+            *result = code;
+            *gpa = addr;
+            S_OK
+        }
+        Err(_) => E_FAIL,
+    }
+}

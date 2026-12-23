@@ -4,91 +4,74 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use vc_core::{Backend, BackendKind, DiskFormat, GpuMode, Library, StartOptions, VmBundle};
+use vc_core::{Backend, BackendKind, DiskFormat, GpuMode, VmBundle};
 use vc_hyperv::HyperVBackend;
-use vc_qemu::QemuBackend;
-use vc_whpx::NativeBackend;
+use vc_vmm::NativeBackend;
 
 pub use vc_hyperv::hyperv_notes;
 #[cfg(windows)]
 pub use vc_hyperv::grant_hyperv_access;
-pub use vc_whpx::backend::native_notes;
+pub use vc_vmm::backend::native_notes;
 #[cfg(windows)]
-pub use vc_whpx::bridge::{list_adapters as bridge_adapters, npcap_installed, BridgeAdapter, NPCAP_URL};
+pub use vc_vmm::bridge::{list_adapters as bridge_adapters, npcap_installed, BridgeAdapter, NPCAP_URL};
 
 pub struct Backends {
     pub native: Arc<NativeBackend>,
-    pub qemu: Arc<QemuBackend>,
     pub hyperv: Arc<HyperVBackend>,
 }
 
+impl Default for Backends {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backends {
-    pub fn new(library: &Library) -> Self {
-        Backends {
-            native: Arc::new(NativeBackend::new()),
-            qemu: Arc::new(QemuBackend::new(library.config.qemu_dir.as_deref())),
-            hyperv: Arc::new(HyperVBackend::new()),
-        }
+    pub fn new() -> Self {
+        Backends { native: Arc::new(NativeBackend::new()), hyperv: Arc::new(HyperVBackend::new()) }
     }
 
     pub fn all(&self) -> Vec<Arc<dyn Backend>> {
-        vec![self.native.clone(), self.qemu.clone(), self.hyperv.clone()]
+        vec![self.native.clone(), self.hyperv.clone()]
     }
 
-    pub fn get(&self, kind: BackendKind) -> Option<Arc<dyn Backend>> {
+    pub fn get(&self, kind: BackendKind) -> Arc<dyn Backend> {
         match kind {
-            BackendKind::Native => Some(self.native.clone()),
-            BackendKind::Qemu => Some(self.qemu.clone()),
-            BackendKind::HyperV => Some(self.hyperv.clone()),
-            BackendKind::Auto => None,
+            BackendKind::Auto | BackendKind::Native => self.native.clone(),
+            BackendKind::HyperV => self.hyperv.clone(),
         }
     }
 
-    /// Picks the backend for a VM: the configured one, or for `Auto` the
-    /// native backend if it can run the VM, otherwise QEMU. GPU partitioning
-    /// always means Hyper-V.
+    /// Picks the backend for a VM: the configured one; `Auto` is the native
+    /// VMM, except that GPU partitioning always means Hyper-V.
     pub fn select(&self, vm: &VmBundle) -> Result<Arc<dyn Backend>> {
+        let gpu_partition = vm.config.hardware.gpu == GpuMode::Partition;
         let kind = match vm.config.backend.kind {
-            BackendKind::Auto if vm.config.hardware.gpu == GpuMode::Partition => BackendKind::HyperV,
+            BackendKind::Auto if gpu_partition => BackendKind::HyperV,
             k => k,
         };
-        if let Some(b) = self.get(kind) {
-            let mut problems = b.check(vm);
-            if vm.config.hardware.gpu == GpuMode::Partition && kind != BackendKind::HyperV {
-                problems.push("GPU partitioning is only available with the Hyper-V backend".into());
-            }
-            if !problems.is_empty() {
-                bail!("{}", problems.join("\n"));
-            }
-            return Ok(b);
+        let backend = self.get(kind);
+        let mut problems = backend.check(vm);
+        if gpu_partition && kind != BackendKind::HyperV {
+            problems.push("GPU partitioning is only available with the Hyper-V backend".into());
         }
-        let mut reasons = Vec::new();
-        let candidates: [Arc<dyn Backend>; 2] = [self.native.clone(), self.qemu.clone()];
-        for b in candidates {
-            let problems = b.check(vm);
-            if problems.is_empty() {
-                return Ok(b);
-            }
-            reasons.push(format!("{}: {}", b.info().name, problems.join("; ")));
+        if !problems.is_empty() {
+            bail!("{}", problems.join("\n"));
         }
-        bail!("No backend can start this VM:\n{}", reasons.join("\n"))
+        Ok(backend)
     }
 
-    pub fn start(&self, vm: &VmBundle, opts: &StartOptions) -> Result<BackendKind> {
-        self.start_noted(vm, opts).map(|(kind, _)| kind)
-    }
-
-    /// Like [`Self::start`]; also returns a warning if the automatic
-    /// "before start" snapshot (see `vc_core::autosnap`) could not be taken
-    /// (the VM is started anyway).
-    pub fn start_noted(&self, vm: &VmBundle, opts: &StartOptions) -> Result<(BackendKind, Option<String>)> {
+    /// Starts the VM on the backend [`Self::select`] picks; also returns a
+    /// warning if the automatic "before start" snapshot (see
+    /// `vc_core::autosnap`) could not be taken (the VM is started anyway).
+    pub fn start_noted(&self, vm: &VmBundle) -> Result<(BackendKind, Option<String>)> {
         let problems = vm.validate();
         if !problems.is_empty() {
             bail!("{}", problems.join("\n"));
         }
         let backend = self.select(vm)?;
         let warning = vc_core::autosnap::before_start(vm);
-        backend.start(vm, opts)?;
+        backend.start(vm)?;
         Ok((backend.kind(), warning))
     }
 
@@ -101,14 +84,14 @@ impl Backends {
         }
     }
 
-    /// Creates a disk image: VHDX/RAW natively, other formats via qemu-img.
+    /// Creates an empty disk image (VHDX or RAW).
     pub fn create_disk(&self, path: &Path, format: DiskFormat, size: u64) -> Result<()> {
+        let Some(native) = vc_vmm::native_disk_format(format) else {
+            bail!("disk images in {} format cannot be created – use VHDX or RAW", format.label());
+        };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match vc_whpx::native_disk_format(format) {
-            Some(native) => vc_disk::create(path, native, size),
-            None => self.qemu.create_disk(path, format, size),
-        }
+        vc_disk::create(path, native, size)
     }
 }

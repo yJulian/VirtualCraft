@@ -1,0 +1,253 @@
+//! Live snapshots of the native VM: saving the complete machine state of a
+//! paused VM (devices, processors, memory) and restoring it into a freshly
+//! built VM of the same configuration before it starts.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use vc_disk::DiskImage;
+
+use crate::bus::MmioDevice;
+use crate::devices::ioapic::IOAPIC_BASE;
+use crate::state::{StateReader, StateWriter};
+use crate::vm::Vm;
+
+/// A disk image the VMM can close and reopen while the VM is paused: a
+/// live snapshot renames the file underneath.
+#[derive(Clone)]
+pub(crate) struct DiskSlot {
+    image: Arc<Mutex<Option<Box<dyn DiskImage>>>>,
+    size: u64,
+    read_only: bool,
+}
+
+impl DiskSlot {
+    pub fn new(image: Box<dyn DiskImage>) -> Self {
+        DiskSlot { size: image.size(), read_only: image.is_read_only(), image: Arc::new(Mutex::new(Some(image))) }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut dyn DiskImage) -> Result<T>) -> Result<T> {
+        match self.image.lock().unwrap().as_mut() {
+            Some(d) => f(d.as_mut()),
+            None => bail!("disk is detached for a snapshot"),
+        }
+    }
+}
+
+impl DiskImage for DiskSlot {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.with(|d| d.read_at(offset, buf))
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.with(|d| d.write_at(offset, data))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.with(|d| d.flush())
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+}
+
+impl Vm {
+    /// Description of the machine a state belongs to: CPUs, memory layout
+    /// and the device state sections.
+    fn machine(&self) -> Value {
+        let s = &self.shared;
+        let mut devices: Vec<String> = Vec::new();
+        for (base, d) in s.bus.pio_devices() {
+            if d.lock().unwrap().save_state().is_some() {
+                devices.push(format!("pio:{base:x}"));
+            }
+        }
+        for (base, d) in s.bus.mmio_devices().filter(|(b, _)| *b != IOAPIC_BASE) {
+            if d.lock().unwrap().save_state().is_some() {
+                devices.push(format!("mmio:{base:x}"));
+            }
+        }
+        if let Some(pci) = s.bus.pci() {
+            devices.extend(pci.slots().iter().map(|slot| format!("pci:{:x}", slot.devfn)));
+        }
+        let ram: Vec<(u64, u64)> = s.mem.regions().map(|(gpa, size, _)| (gpa, size)).collect();
+        // Processor state is in the hypervisor's own format.
+        json!({ "hypervisor": s.hv.hypervisor(), "cpus": s.cpus, "ram": ram, "devices": devices })
+    }
+
+    /// Writes devices, processors and memory to `path`. The VM must be
+    /// paused with [`Vm::pause_sync`].
+    pub fn save_state(&self, path: &Path) -> Result<()> {
+        let s = &self.shared;
+        if let Some(f) = &self.flash {
+            f.lock().unwrap().persist();
+        }
+        let machine = self.machine();
+        // Holding every device lock (the IOAPIC last, as interrupt sources
+        // lock it after their own) stops timers and the network thread
+        // from changing device state or guest memory meanwhile.
+        let pio: Vec<_> = s.bus.pio_devices().map(|(base, d)| (base, d.lock().unwrap())).collect();
+        let mmio: Vec<_> =
+            s.bus.mmio_devices().filter(|(b, _)| *b != IOAPIC_BASE).map(|(base, d)| (base, d.lock().unwrap())).collect();
+        let pci: Vec<_> = match s.bus.pci() {
+            Some(p) => p.slots().iter().map(|slot| (slot.devfn, slot.dev.lock().unwrap())).collect(),
+            None => Vec::new(),
+        };
+        let ioapic = s.ioapic.lock().unwrap();
+
+        let mut w = StateWriter::create(path)?;
+        w.json("machine", &machine)?;
+        for (base, d) in &pio {
+            if let Some(state) = d.save_state() {
+                w.json(&format!("pio:{base:x}"), &state)?;
+            }
+        }
+        for (base, d) in &mmio {
+            if let Some(state) = d.save_state() {
+                w.json(&format!("mmio:{base:x}"), &state)?;
+            }
+            if let Some(blob) = d.save_blob() {
+                w.bytes(&format!("mmio:{base:x}:data"), &blob)?;
+            }
+        }
+        for (devfn, d) in &pci {
+            w.json(&format!("pci:{devfn:x}"), &d.save_state())?;
+            if let Some(blob) = d.save_blob() {
+                w.bytes(&format!("pci:{devfn:x}:data"), &blob)?;
+            }
+        }
+        w.json("ioapic", &ioapic.save_state().expect("IOAPIC state"))?;
+        for vp in 0..s.cpus {
+            s.hv.save_cpu(vp, &mut w).with_context(|| format!("vCPU {vp}"))?;
+        }
+        for (gpa, size, _) in s.mem.regions() {
+            w.pages(&format!("ram:{gpa:x}"), size, |off, buf| s.mem.read(gpa + off, buf))?;
+        }
+        w.finish()
+    }
+
+    /// Loads a state saved by [`Vm::save_state`] into this VM, which must be
+    /// built from the same configuration and not started yet.
+    pub fn restore_state(&self, path: &Path) -> Result<()> {
+        let s = &self.shared;
+        let mut r = StateReader::open(path)?;
+        // A balloon added after the snapshot was taken is harmless: the guest
+        // never saw it. The other way round is a hardware change.
+        let mut now = self.machine();
+        let balloon = format!("pci:{:x}", crate::vm::SLOT_BALLOON << 3);
+        let mut saved = r.json("machine")?;
+        if saved.get("hypervisor").is_none() {
+            // States from before the hypervisor abstraction are all WHPX.
+            saved["hypervisor"] = json!("WHPX");
+        }
+        if saved["hypervisor"] != now["hypervisor"] {
+            bail!(
+                "the saved state was made on {}, this VM runs on {}",
+                saved["hypervisor"].as_str().unwrap_or("?"),
+                s.hv.hypervisor()
+            );
+        }
+        if let Some(devices) = now["devices"].as_array_mut() {
+            if saved["devices"].as_array().is_some_and(|d| !d.iter().any(|n| n == &balloon)) {
+                devices.retain(|n| n != &balloon);
+            }
+        }
+        if saved != now {
+            bail!("the saved state belongs to a different hardware configuration");
+        }
+        for (gpa, size, _) in s.mem.regions() {
+            r.pages(
+                &format!("ram:{gpa:x}"),
+                size,
+                |off, buf| s.mem.read(gpa + off, buf),
+                |off, data| s.mem.write(gpa + off, data),
+            )?;
+        }
+        for (base, d) in s.bus.pio_devices() {
+            let name = format!("pio:{base:x}");
+            if r.has(&name) {
+                d.lock().unwrap().restore_state(&r.json(&name)?).with_context(|| name.clone())?;
+            }
+        }
+        for (base, d) in s.bus.mmio_devices().filter(|(b, _)| *b != IOAPIC_BASE) {
+            let name = format!("mmio:{base:x}");
+            let mut d = d.lock().unwrap();
+            if r.has(&format!("{name}:data")) {
+                d.restore_blob(&r.bytes(&format!("{name}:data"))?).with_context(|| name.clone())?;
+            }
+            if r.has(&name) {
+                d.restore_state(&r.json(&name)?).with_context(|| name.clone())?;
+            }
+        }
+        if let Some(pci) = s.bus.pci() {
+            for slot in pci.slots() {
+                let name = format!("pci:{:x}", slot.devfn);
+                if !r.has(&name) {
+                    continue; // balloon added since the snapshot
+                }
+                let mut d = slot.dev.lock().unwrap();
+                if r.has(&format!("{name}:data")) {
+                    d.restore_blob(&r.bytes(&format!("{name}:data"))?).with_context(|| name.clone())?;
+                }
+                d.restore_state(&r.json(&name)?).with_context(|| name.clone())?;
+            }
+            pci.refresh_windows();
+        }
+        // Devices may have raised interrupt lines while restoring; the
+        // IOAPIC and the local APICs get their exact saved state last.
+        s.ioapic.lock().unwrap().restore_state(&r.json("ioapic")?).context("IOAPIC")?;
+        for vp in 0..s.cpus {
+            s.hv.restore_cpu(vp, &mut r).with_context(|| format!("vCPU {vp}"))?;
+        }
+        Ok(())
+    }
+
+    /// Debugging aid: RIP, RFLAGS, TSC, TSC deadline and activity state of
+    /// every vCPU (pauses the VM briefly).
+    pub fn debug_cpus(&self) -> String {
+        let was_running = self.pause_sync().unwrap_or(false);
+        let mut out = String::new();
+        for vp in 0..self.shared.cpus {
+            out += &format!("vCPU {vp}: {}\n", self.shared.hv.debug_cpu(vp));
+        }
+        if was_running {
+            self.resume();
+        }
+        out
+    }
+
+    /// Flushes and closes the writable disk images (the VM must be paused).
+    pub fn release_disks(&self) -> Result<()> {
+        for (spec, slot) in &self.disks {
+            let mut image = slot.image.lock().unwrap();
+            if let Some(d) = image.as_mut() {
+                d.flush().with_context(|| format!("flush {}", spec.path.display()))?;
+            }
+            *image = None;
+        }
+        Ok(())
+    }
+
+    /// Reopens disks closed by [`Vm::release_disks`] from their paths.
+    pub fn reopen_disks(&self) -> Result<()> {
+        for (spec, slot) in &self.disks {
+            let mut image = slot.image.lock().unwrap();
+            if image.is_none() {
+                let d = vc_disk::open(&spec.path, spec.format, spec.read_only)
+                    .with_context(|| format!("reopen disk {}", spec.path.display()))?;
+                if d.size() != slot.size {
+                    bail!("{} changed its size", spec.path.display());
+                }
+                *image = Some(d);
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,7 +1,7 @@
 # Shared folders (virtio-fs)
 
 The native VMM shares host directories with the guest through virtio-fs (one PCI device per share, FUSE
-protocol 7.31 served from `crates/vc-whpx/src/virtio/fs.rs`). Settings, "Shared folders", or `vm.toml`:
+protocol 7.31 served from `crates/vc-vmm/src/virtio/fs.rs`). Settings, "Shared folders", or `vm.toml`:
 
 ```toml
 [[share]]

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use vc_core::runtime::{self, Launch, Ports};
 use vc_core::{
     AcceleratorStatus, Backend, BackendInfo, BackendKind, DiskFormat, Firmware, GpuMode, NetworkMode, OsType,
-    StartOptions, VmBundle,
+    VmBundle,
 };
 
 pub const VMM_BINARY: &str = "virtualcraft-vmm";
@@ -135,7 +135,7 @@ impl Backend for HyperVBackend {
         problems
     }
 
-    fn start(&self, vm: &VmBundle, _opts: &StartOptions) -> Result<()> {
+    fn start(&self, vm: &VmBundle) -> Result<()> {
         let problems = self.check(vm);
         if !problems.is_empty() {
             anyhow::bail!("{}", problems.join("\n"));
@@ -151,8 +151,8 @@ impl Backend for HyperVBackend {
             "--hyperv".into(),
             "--bundle".into(),
             std::path::absolute(&vm.root)?.into_os_string(),
-            "--qmp-port".into(),
-            ports.qmp.to_string().into(),
+            "--monitor-port".into(),
+            ports.monitor.to_string().into(),
             "--session-port".into(),
             ports.session.to_string().into(),
             "--serial-port".into(),

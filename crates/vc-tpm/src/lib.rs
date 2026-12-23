@@ -1,6 +1,6 @@
 //! TPM 2.0 emulation for VirtualCraft VMs, independent of the hypervisor:
 //! [`Tpm::execute`] takes a command buffer and returns the response. The
-//! native VMM exposes it through a CRB interface (`vc-whpx`), a KVM backend
+//! native VMM exposes it through a CRB interface (`vc-vmm`), a KVM backend
 //! can reuse it unchanged.
 //!
 //! Implemented:

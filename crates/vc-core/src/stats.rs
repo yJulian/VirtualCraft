@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::config::BackendKind;
-use crate::qmp::Qmp;
+use crate::monitor::Monitor;
 use crate::runtime::RuntimeInfo;
 
 /// Five minutes at one sample per second.
@@ -230,8 +230,8 @@ impl VmCounters {
     }
 
     /// Asks the VMM over an open monitor connection.
-    pub fn query(qmp: &mut Qmp) -> Result<Self> {
-        Self::from_json(&qmp.execute("vc-stats", None)?)
+    pub fn query(monitor: &mut Monitor) -> Result<Self> {
+        Self::from_json(&monitor.execute("vc-stats", None)?)
     }
 }
 
@@ -341,14 +341,14 @@ pub struct Sampler {
     pub from_vmm: bool,
     /// Latest balloon figures (native backend with a balloon device).
     pub balloon: Option<BalloonInfo>,
-    qmp: Option<Qmp>,
+    monitor: Option<Monitor>,
     prev: Option<Raw>,
     pid: u32,
 }
 
 impl Default for Sampler {
     fn default() -> Self {
-        Sampler { history: Ring::new(HISTORY), net_available: false, from_vmm: false, balloon: None, qmp: None, prev: None, pid: 0 }
+        Sampler { history: Ring::new(HISTORY), net_available: false, from_vmm: false, balloon: None, monitor: None, prev: None, pid: 0 }
     }
 }
 
@@ -359,7 +359,7 @@ impl Sampler {
             // Another VM process (restart): start the history over.
             *self = Sampler { pid: info.pid, ..Default::default() };
         }
-        let vm = (info.backend == BackendKind::Native).then(|| self.query_vmm(info.qmp_port)).flatten();
+        let vm = (info.backend == BackendKind::Native).then(|| self.query_vmm(info.monitor_port)).flatten();
         self.from_vmm = vm.is_some();
         self.net_available = vm.is_some();
         self.balloon = vm.as_ref().and_then(|v| v.balloon.clone());
@@ -374,13 +374,13 @@ impl Sampler {
     }
 
     fn query_vmm(&mut self, port: u16) -> Option<VmCounters> {
-        if self.qmp.is_none() {
-            self.qmp = Qmp::connect(port, Duration::from_millis(400)).ok();
+        if self.monitor.is_none() {
+            self.monitor = Monitor::connect(port, Duration::from_millis(400)).ok();
         }
-        match VmCounters::query(self.qmp.as_mut()?) {
+        match VmCounters::query(self.monitor.as_mut()?) {
             Ok(c) => Some(c),
             Err(_) => {
-                self.qmp = None;
+                self.monitor = None;
                 None
             }
         }

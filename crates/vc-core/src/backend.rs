@@ -3,7 +3,7 @@
 //! Every backend runs a VM as a separate host process that outlives the GUI
 //! or CLI that started it. The process exposes
 //!
-//! * a QMP-compatible JSON monitor (two TCP ports: one for short-lived
+//! * a JSON monitor ([`crate::monitor`], two TCP ports: one for short-lived
 //!   control connections, one for a long-lived display session),
 //! * the guest's serial console on a TCP port.
 //!
@@ -65,12 +65,6 @@ pub struct BackendInfo {
     pub accelerators: Vec<AcceleratorStatus>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct StartOptions {
-    /// Open the backend's own display window (QEMU only).
-    pub window: bool,
-}
-
 /// A captured display frame.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -89,7 +83,7 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
-    pub fn qmp_name(self) -> &'static str {
+    pub fn wire_name(self) -> &'static str {
         match self {
             MouseButton::Left => "left",
             MouseButton::Middle => "middle",
@@ -100,7 +94,7 @@ impl MouseButton {
     }
 }
 
-/// Input for the guest display. Keys use QEMU "qcode" names (`a`, `ret`,
+/// Input for the guest display. Keys use "qcode" names (`a`, `ret`,
 /// `shift`, `ctrl`, `f1`, ...), which name physical key positions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
@@ -158,5 +152,5 @@ pub trait Backend: Send + Sync {
     fn check(&self, vm: &VmBundle) -> Vec<String>;
 
     /// Launches the VM process and waits until its monitor is reachable.
-    fn start(&self, vm: &VmBundle, opts: &StartOptions) -> Result<()>;
+    fn start(&self, vm: &VmBundle) -> Result<()>;
 }

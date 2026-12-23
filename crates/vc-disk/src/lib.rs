@@ -1,4 +1,4 @@
-//! Disk image formats in pure Rust, usable without QEMU.
+//! Disk image formats in pure Rust (VHDX with differencing disks, RAW).
 //!
 //! * [`raw::RawDisk`] – flat images (`.img`, `.raw`)
 //! * [`vhdx::VhdxDisk`] – Hyper-V VHDX (fixed, dynamic and differencing disks)

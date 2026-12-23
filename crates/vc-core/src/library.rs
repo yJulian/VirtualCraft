@@ -19,9 +19,7 @@ const LIBRARY_FILE: &str = "library.toml";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Directory with `qemu-system-*` binaries (optional QEMU backend).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qemu_dir: Option<PathBuf>,
+    // Older files may also hold `qemu_dir` (removed QEMU backend), ignored.
     /// Where new VMs are created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_dir: Option<PathBuf>,

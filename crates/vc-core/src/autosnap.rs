@@ -4,7 +4,7 @@
 //! * "Before each start" runs in the start path shared by GUI and CLI
 //!   (`vc_backends::Backends::start`), while the VM is still stopped.
 //! * "Every N hours while running" is driven by the VM process (native
-//!   backend, `vc-whpx/src/autosnap.rs`), so it keeps working with the GUI
+//!   backend, `vc-vmm/src/autosnap.rs`), so it keeps working with the GUI
 //!   closed. It takes live snapshots; the policy is re-read from `vm.toml`,
 //!   so changes apply to a running VM.
 //! * Retention: only snapshots marked `auto` are pruned, the oldest beyond

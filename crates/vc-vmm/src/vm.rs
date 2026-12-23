@@ -1,0 +1,1371 @@
+//! The native virtual machine: hypervisor VM + memory + devices + vCPU threads.
+//!
+//! Two boot modes share one PC-like platform (i440FX/PIIX PCI, IOAPIC,
+//! UART, i8042, RTC, ACPI PM, virtio-pci devices):
+//!
+//! * **Linux direct boot** – the VMM acts as firmware: it writes ACPI/MP
+//!   tables, assigns PCI resources and enters the kernel in 64-bit mode.
+//! * **UEFI** – OVMF runs from emulated flash at the top of 4 GiB and gets
+//!   memory map, ACPI tables and boot order through `fw_cfg`.
+//! * **BIOS** – SeaBIOS runs from ROM (aliased at 0xE0000) with the same
+//!   `fw_cfg` interface; the platform adds what real-mode software needs:
+//!   the 8259 PIC, a PIIX3 IDE controller and a legacy VGA.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result};
+
+use crate::acpi::{self, AcpiTables};
+use crate::ahci::{self, Ahci};
+use crate::nvme::Nvme;
+use crate::tpm::{TpmCrb, TPM_CRB_BASE, TPM_CRB_SIZE};
+use crate::ata::{AtaDrive, DriveKind};
+use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
+use crate::bus::{Bus, IrqLine};
+use crate::devices::i8042::{self, I8042};
+use crate::devices::ioapic::{IoApic, IOAPIC_BASE, IOAPIC_SIZE};
+use crate::devices::legacy::{AcpiPm, ApmPorts, DebugCon, Pic, APM_PORT, DEBUGCON_PORT};
+use crate::devices::pic::{DualPic, PicPort, PicPortKind, ELCR_PORT, MASTER_PORT, SLAVE_PORT};
+use crate::devices::pit::{Pit, SpeakerPort, PIT_PORT, SPEAKER_PORT};
+use crate::devices::rtc::{Rtc, RTC_IRQ, RTC_PORT};
+use crate::e1000::E1000;
+use crate::hda::Hda;
+use crate::ide::{self, Ide, IdePort};
+use crate::smbios;
+use crate::usb::{self, Uhci};
+use crate::xhci::{UsbDevice, Xhci};
+use crate::devices::serial::{Serial, SerialSink, COM1_BASE, COM1_IRQ};
+use crate::flash::Flash;
+use crate::fw_cfg::{FwCfg, FW_CFG_PORT, FW_CFG_PORT_COUNT};
+use crate::memory::{GuestMemory, HostBuffer};
+use crate::mptable;
+use crate::nat::{self, NatConfig};
+use crate::stats::{CountingDisk, Stats};
+use crate::hv::{self, BackdoorRegs, CpuidChange, CpuidPatch, ExitHandler, HvVm, MapFlags, Reg, RegValue, Segment, VcpuExit, VmOptions};
+use crate::pci::{self, PciBus, PciConfigPorts, PciDevice, PciSlot};
+use crate::screen::Screen;
+use crate::guest_rpc::{self, GuestRpc};
+use crate::svga::{RamFb, SharedRamFb, VmwareSvga};
+use crate::vga::{self, DispiPorts, LegacyVga, StdVga, VgaPorts, VgaWindow};
+use vc_core::Rect;
+use crate::vmstate::DiskSlot;
+use crate::virtio::balloon::{Balloon, BalloonHandle};
+use crate::virtio::blk::Block;
+use crate::virtio::fs::Fs;
+use crate::virtio::net::{Net, RxQueue};
+use crate::virtio::VirtioPci;
+
+/// Framebuffer location for direct kernel boot (mapped as RAM).
+const FRAMEBUFFER_BASE: u64 = 0xE000_0000;
+/// PCI resources assigned by the VMM for direct kernel boot.
+const PCI_MMIO_BASE: u64 = 0xC000_0000;
+const PCI_IO_BASE: u64 = 0xC000;
+
+/// PCI device numbers on bus 0.
+const SLOT_VGA: u8 = 2;
+const SLOT_NET: u8 = 3;
+const SLOT_FIRST_DISK: u8 = 4;
+/// Intel HD Audio (above the virtio-blk slots, below the NVMe controllers).
+const SLOT_AUDIO: u8 = 0x17;
+
+/// Kernel parameters every directly booted guest needs.
+pub const BASE_CMDLINE: &str = "console=ttyS0 reboot=k panic=-1 no_timer_check tsc=reliable \
+     i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd";
+
+pub enum BootSpec {
+    Linux {
+        kernel: Vec<u8>,
+        initrd: Option<Vec<u8>>,
+        /// Additional kernel parameters (appended to [`BASE_CMDLINE`]).
+        cmdline: String,
+    },
+    Uefi {
+        /// OVMF code volume (`OVMF_CODE.fd`).
+        code: Vec<u8>,
+        /// Current variable store contents.
+        vars: Vec<u8>,
+        /// Where variable changes are persisted.
+        vars_path: PathBuf,
+    },
+    /// Legacy BIOS (SeaBIOS).
+    Bios {
+        /// BIOS image (128 or 256 KiB), mapped to the top of 4 GiB.
+        bios: Vec<u8>,
+        /// Option ROM of the VGA adapter (SeaVGABIOS).
+        vga_rom: Vec<u8>,
+    },
+}
+
+/// Emulated display adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoModel {
+    /// Bochs/QEMU stdvga (VBE).
+    #[default]
+    Std,
+    /// VMware SVGA II (Linux `vmwgfx`).
+    Svga,
+}
+
+pub struct VmSpec {
+    pub uuid: [u8; 16],
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub boot: BootSpec,
+    /// Graphical output: simple framebuffer (Linux) or a display adapter (firmware boots).
+    pub graphics: bool,
+    /// Display adapter for firmware boots.
+    pub video: VideoModel,
+    /// SVGA3D on the host GPU (VMware SVGA adapter only).
+    pub accel3d: bool,
+    pub serial_sink: SerialSink,
+    /// Disks and CD/DVD drives in boot order.
+    pub disks: Vec<DiskSpec>,
+    pub network: Option<NetSpec>,
+    /// Seconds the guest's RTC runs ahead of UTC (Windows expects local time).
+    pub rtc_utc_offset: i64,
+    /// Also send Ctrl+Alt+Del on a graceful shutdown request (for Linux
+    /// guests without ACPI button handling; Windows would show its
+    /// security screen).
+    pub shutdown_ctrl_alt_del: bool,
+    /// USB tablet (absolute pointer) on a UHCI controller.
+    pub usb_tablet: bool,
+    /// Intel HD Audio with host output through WASAPI.
+    pub audio: bool,
+    /// Host microphone as the HDA codec's input (needs `audio`).
+    pub audio_input: bool,
+    /// xHCI controller for USB passthrough devices.
+    pub usb_xhci: bool,
+    /// The guest is Windows (resolution requests need no Linux desktop workarounds).
+    pub windows_guest: bool,
+    /// TPM 2.0 on the CRB interface.
+    pub tpm: Option<TpmSpec>,
+    /// Shared host folders (one virtio-fs device each).
+    pub shares: Vec<ShareSpec>,
+    /// virtio-balloon; the flag turns free page reporting on.
+    pub balloon: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShareSpec {
+    pub tag: String,
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TpmSpec {
+    /// File with the TPM's persistent state (`None`: forgotten at power-off).
+    pub state: Option<PathBuf>,
+    /// Directory of the CA that certifies the EK (`vc_tpm::EkCa`, created
+    /// there if needed); `None`: no EK certificates.
+    pub ek_ca: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiskBus {
+    /// virtio-blk (fast, needs drivers on Windows)
+    #[default]
+    Virtio,
+    /// SATA port on the AHCI controller (drivers everywhere)
+    Sata,
+    /// NVMe controller with one namespace (own PCI function per disk)
+    Nvme,
+    /// Legacy IDE channel of the PIIX3 (for guests without AHCI drivers)
+    Ide,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskSpec {
+    pub path: PathBuf,
+    pub format: vc_disk::NativeFormat,
+    pub read_only: bool,
+    pub bus: DiskBus,
+    /// ATAPI CD/DVD drive with an ISO image (SATA only).
+    pub cdrom: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NicModel {
+    #[default]
+    VirtioNet,
+    /// Intel 82540EM, supported by Windows out of the box
+    E1000,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetSpec {
+    pub mac: [u8; 6],
+    /// TCP port forwards: host port → guest port.
+    pub tcp_forwards: Vec<(u16, u16)>,
+    /// UDP port forwards: host port → guest port.
+    pub udp_forwards: Vec<(u16, u16)>,
+    pub backend: NetBackend,
+    pub model: NicModel,
+}
+
+/// How the NIC model reaches the outside world.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetBackend {
+    /// User-mode NAT (`nat.rs`), port forwards apply.
+    Nat,
+    /// Npcap bridge to the named host adapter (`bridge.rs`); the flag forces
+    /// MAC address translation on or off (None: on for Wi-Fi adapters).
+    Bridged(String, Option<bool>),
+}
+
+const MAX_DISKS: usize = 16;
+/// AHCI controller position (like the ICH9 SATA function on real boards).
+const SLOT_AHCI: u8 = 0x1F;
+/// xHCI controller (above the virtio disk slots, below the NVMe functions).
+const SLOT_XHCI: u8 = 0x16;
+/// virtio-balloon, just below the xHCI controller.
+pub(crate) const SLOT_BALLOON: u8 = 0x15;
+/// NVMe controllers occupy the slots below the AHCI function.
+const SLOT_FIRST_NVME: u8 = 0x18;
+const MAX_NVME: usize = (SLOT_AHCI - SLOT_FIRST_NVME) as usize;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    /// Guest powered off (or halted with interrupts disabled).
+    PowerOff,
+    /// Guest requested a reboot (keyboard controller reset / triple fault).
+    Reboot,
+    /// Host asked to quit.
+    HostQuit,
+    /// Unrecoverable error.
+    Crash(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    Running,
+    Paused,
+    Stopping,
+}
+
+struct ControlState {
+    run: RunState,
+    reason: Option<StopReason>,
+    /// vCPU threads still running, and how many of them wait while paused.
+    alive: u32,
+    parked: u32,
+}
+
+struct Control {
+    state: Mutex<ControlState>,
+    cv: Condvar,
+}
+
+pub(crate) struct Shared {
+    // Field order matters for drop: devices (holding references to the
+    // hypervisor VM) first, then the VM itself, then guest memory.
+    pub(crate) bus: Bus,
+    pub(crate) ioapic: Arc<Mutex<IoApic>>,
+    /// 8259 PIC of a BIOS-booted VM, injected into vCPU 0 as ExtINT.
+    pic: Option<Arc<Mutex<DualPic>>>,
+    pub(crate) hv: Arc<dyn HvVm>,
+    /// BIOS ROM mapped below 4 GiB (dropped after the hypervisor VM).
+    _rom: Option<HostBuffer>,
+    control: Control,
+    pub(crate) cpus: u32,
+    tsc_hz: u64,
+    apic_hz: u64,
+    /// Set once the host asked for a graceful shutdown: the guest's
+    /// Ctrl+Alt+Del reboot then counts as power off.
+    shutdown_requested: AtomicBool,
+    /// open-vm-tools message channels (backdoor port).
+    guest_rpc: Mutex<GuestRpc>,
+    pub(crate) mem: Arc<GuestMemory>,
+    /// Usage counters for `vc-stats`.
+    pub(crate) stats: Arc<Stats>,
+}
+
+enum Display {
+    None,
+    Linear(FramebufferInfo),
+    Vga(Arc<Mutex<StdVga>>),
+    Svga(Arc<Mutex<VmwareSvga>>),
+}
+
+pub struct Vm {
+    // Dropped first: closing the channel ends the NAT thread.
+    _net: Option<NetHandle>,
+    pub(crate) shared: Arc<Shared>,
+    /// Writable disks, which a live snapshot closes and reopens.
+    pub(crate) disks: Vec<(DiskSpec, DiskSlot)>,
+    serial: Arc<Mutex<Serial>>,
+    i8042: Arc<Mutex<I8042>>,
+    pm: Arc<Mutex<AcpiPm>>,
+    display: Display,
+    pub(crate) flash: Option<Arc<Mutex<Flash>>>,
+    usb: Option<Arc<Mutex<Uhci>>>,
+    xhci: Option<Arc<Mutex<Xhci>>>,
+    shutdown_ctrl_alt_del: bool,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Media slots of the CD/DVD drives (see `change_media`).
+    cd_media: Vec<crate::ata::MediaSlot>,
+    balloon: Option<BalloonHandle>,
+    mic: Option<crate::audio_in::MicControl>,
+}
+
+struct NetHandle {
+    _thread: JoinHandle<()>,
+}
+
+type StopFn = Box<dyn Fn() + Send>;
+
+impl Vm {
+    pub fn new(spec: &VmSpec) -> Result<Arc<Vm>> {
+        let probe = crate::probe();
+        if !probe.available {
+            anyhow::bail!("{}", probe.detail);
+        }
+        if spec.disks.len() > MAX_DISKS {
+            anyhow::bail!("at most {MAX_DISKS} disks are supported");
+        }
+        let stats = Stats::new(spec.cpus, spec.memory_mib << 20);
+        let tsc_hz = probe.tsc_frequency_hz.unwrap_or(2_000_000_000);
+        let apic_hz = probe.apic_frequency_hz.unwrap_or(100_000_000);
+        let uefi = matches!(spec.boot, BootSpec::Uefi { .. });
+        let bios = matches!(spec.boot, BootSpec::Bios { .. });
+
+        let hv = hv::host().create_vm(&VmOptions { cpus: spec.cpus, cpuid: cpuid_patches(tsc_hz, apic_hz) })?;
+
+        let layout = MemoryLayout::for_size(spec.memory_mib << 20);
+        let mut ranges = layout.ranges();
+        if bios {
+            // The legacy VGA window 0xA0000-0xBFFFF is not RAM.
+            let vga_end = vga::VGA_WINDOW + vga::VGA_WINDOW_SIZE;
+            if layout.low_end < 2 << 20 {
+                anyhow::bail!("BIOS boot needs at least 2 MiB of memory");
+            }
+            ranges[0] = (0, vga::VGA_WINDOW);
+            ranges.insert(1, (vga_end, layout.low_end - vga_end));
+        }
+        let linear_fb = (!uefi && spec.graphics).then_some(FramebufferInfo {
+            base: FRAMEBUFFER_BASE,
+            width: 1024,
+            height: 768,
+        });
+        if let Some(fb) = linear_fb {
+            ranges.push((fb.base, (fb.size() + 0xFFF) & !0xFFF));
+        }
+        let mem = Arc::new(GuestMemory::new(&ranges)?);
+        for (gpa, size, host) in mem.regions() {
+            // SAFETY: the region is a live allocation that outlives the VM
+            // (`Shared` drops the hypervisor VM before guest memory).
+            unsafe { hv.map(host, gpa, size, MapFlags::RAM)? };
+        }
+
+        // Devices signal power events before `Shared` exists, so they go
+        // through a late-bound weak reference.
+        let shared_slot: Arc<Mutex<Option<std::sync::Weak<Shared>>>> = Arc::new(Mutex::new(None));
+        let stopper = |reason: StopReason| -> StopFn {
+            let slot = shared_slot.clone();
+            Box::new(move || {
+                if let Some(shared) = slot.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
+                    shared.request_stop(reason.clone());
+                }
+            })
+        };
+
+        // Legacy platform devices. With a BIOS, ISA interrupts also reach
+        // the 8259 PIC, whose output vCPU 0 picks up (see `run_vcpu`).
+        let ioapic = Arc::new(Mutex::new(IoApic::new(hv.clone(), spec.cpus as u8)));
+        let pic = bios.then(|| {
+            let p = hv.clone();
+            Arc::new(Mutex::new(DualPic::new(Box::new(move || p.kick(0)))))
+        });
+        let isa_irq = |irq: u8| IrqLine::isa(ioapic.clone(), pic.clone(), irq);
+        let serial = Arc::new(Mutex::new(Serial::new(isa_irq(COM1_IRQ), spec.serial_sink.clone())));
+        let i8042 = Arc::new(Mutex::new(I8042::new(
+            isa_irq(i8042::KBD_IRQ),
+            isa_irq(i8042::MOUSE_IRQ),
+            stopper(StopReason::Reboot),
+        )));
+        let pm = Arc::new(Mutex::new(AcpiPm::new(stopper(StopReason::PowerOff), isa_irq(acpi::SCI_IRQ))));
+        let pit = Arc::new(Mutex::new(Pit::new(isa_irq(0))));
+        let mut bus = Bus::default();
+        bus.add_pio(COM1_BASE, 8, serial.clone());
+        // Port 0x61 sits inside the i8042's 0x60-0x64 range; the first
+        // registered device wins.
+        bus.add_pio(SPEAKER_PORT, 1, Arc::new(Mutex::new(SpeakerPort::new(pit.clone()))));
+        bus.add_pio(i8042::DATA_PORT, 5, i8042.clone());
+        bus.add_pio(PIT_PORT, 4, pit);
+        let mut rtc = Rtc::with_memory(layout.low_end, layout.high_size, spec.rtc_utc_offset, isa_irq(RTC_IRQ));
+        // SeaBIOS waits for this many application processors to check in.
+        rtc.set_nvram(0x5F, (spec.cpus - 1) as u8);
+        bus.add_pio(RTC_PORT, 2, Arc::new(Mutex::new(rtc)));
+        match &pic {
+            Some(p) => {
+                bus.add_pio(MASTER_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Master))));
+                bus.add_pio(SLAVE_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Slave))));
+                bus.add_pio(ELCR_PORT, 2, Arc::new(Mutex::new(PicPort::new(p.clone(), PicPortKind::Elcr))));
+                bus.add_pio(APM_PORT, 2, Arc::new(Mutex::new(ApmPorts::default())));
+            }
+            None => {
+                bus.add_pio(MASTER_PORT, 2, Arc::new(Mutex::new(Pic::default())));
+                bus.add_pio(SLAVE_PORT, 2, Arc::new(Mutex::new(Pic::default())));
+            }
+        }
+        // Firmware and driver debug output (printed with VC_BIOS_LOG set).
+        bus.add_pio(DEBUGCON_PORT, 1, Arc::new(Mutex::new(DebugCon::new())));
+        let pm_base = acpi::pm_io_base(bios);
+        bus.add_pio(pm_base, acpi::PM_PORT_COUNT, pm.clone());
+        let mut pm_function = pci::pm_function(pm_base);
+        if bios {
+            // DEVACTB.APMC_EN: SMM counts as set up, so SeaBIOS does not
+            // wait for an SMI handler (WHPX has no SMM).
+            pm_function.cfg.set_u32(0x58, 1 << 25);
+        }
+
+        // PCI
+        let mut slots: Vec<PciSlot> = vec![
+            PciSlot { devfn: 0, dev: Arc::new(Mutex::new(pci::host_bridge())) },
+            PciSlot { devfn: 1 << 3, dev: Arc::new(Mutex::new(pci::isa_bridge())) },
+            PciSlot { devfn: (1 << 3) | 3, dev: Arc::new(Mutex::new(pm_function)) },
+        ];
+        // USB tablet on the PIIX3 UHCI function (00:01.2, INTD).
+        let usb = spec.usb_tablet.then(|| {
+            let uhci = Uhci::new(mem.clone(), ioapic.clone(), pci::intx_gsi(1, 3));
+            slots.push(PciSlot { devfn: (1 << 3) | 2, dev: uhci.clone() });
+            uhci
+        });
+        let mut mic = None;
+        if spec.audio {
+            let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_AUDIO, 0));
+            let sink = Box::new(crate::audio_out::AudioOut::new());
+            let source = spec.audio_input.then(|| {
+                let input = crate::audio_in::AudioIn::new();
+                mic = Some(input.control());
+                Box::new(input) as Box<dyn crate::hda::PcmSource>
+            });
+            let hda = Hda::new(mem.clone(), Box::new(move |level| irq.set_level(level)), Some(sink), source);
+            slots.push(PciSlot { devfn: SLOT_AUDIO << 3, dev: hda });
+        }
+        let xhci = spec.usb_xhci.then(|| {
+            let x = Xhci::new(mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(SLOT_XHCI, 0));
+            slots.push(PciSlot { devfn: SLOT_XHCI << 3, dev: x.clone() });
+            x
+        });
+        let mut display = linear_fb.map_or(Display::None, Display::Linear);
+        // Firmware framebuffer of the VMware adapter under OVMF (see svga.rs).
+        let ramfb: SharedRamFb = Arc::new(Mutex::new(None));
+        if (uefi || bios) && spec.graphics {
+            let legacy: Arc<Mutex<dyn LegacyVga>> = match spec.video {
+                VideoModel::Std => {
+                    let vga = Arc::new(Mutex::new(StdVga::new(hv.clone(), bios)?));
+                    slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: vga.clone() });
+                    display = Display::Vga(vga.clone());
+                    vga
+                }
+                VideoModel::Svga => {
+                    let irq = IrqLine::new(ioapic.clone(), pci::intx_gsi(SLOT_VGA, 0));
+                    let svga = VmwareSvga::new(hv.clone(), mem.clone(), bios, irq, ramfb.clone(), spec.accel3d)?;
+                    let svga = Arc::new(Mutex::new(svga));
+                    slots.push(PciSlot { devfn: SLOT_VGA << 3, dev: svga.clone() });
+                    display = Display::Svga(svga.clone());
+                    svga
+                }
+            };
+            if bios {
+                bus.add_pio(vga::VGA_PORTS, vga::VGA_PORT_COUNT, Arc::new(Mutex::new(VgaPorts(legacy.clone()))));
+                bus.add_pio(vga::DISPI_PORTS, vga::DISPI_PORT_COUNT, Arc::new(Mutex::new(DispiPorts(legacy.clone()))));
+                bus.add_mmio(vga::VGA_WINDOW, vga::VGA_WINDOW_SIZE, Arc::new(Mutex::new(VgaWindow(legacy))));
+            }
+        }
+        let mut net_parts = None;
+        if let Some(n) = &spec.network {
+            let (to_backend, from_guest) = mpsc::channel();
+            let gsi = pci::intx_gsi(SLOT_NET, 0);
+            let sink = match n.model {
+                NicModel::VirtioNet => {
+                    let (dev, rx) = Net::new(n.mac, to_backend);
+                    let transport = Arc::new(Mutex::new(VirtioPci::new(
+                        Box::new(dev),
+                        mem.clone(),
+                        hv.clone(),
+                        Some((ioapic.clone(), gsi)),
+                    )));
+                    slots.push(PciSlot { devfn: SLOT_NET << 3, dev: transport.clone() });
+                    virtio_frame_sink(transport, rx)
+                }
+                NicModel::E1000 => {
+                    let (dev, rx) = E1000::new(n.mac, mem.clone(), ioapic.clone(), gsi, to_backend);
+                    let dev = Arc::new(Mutex::new(dev));
+                    slots.push(PciSlot { devfn: SLOT_NET << 3, dev: dev.clone() });
+                    e1000_frame_sink(dev, rx)
+                }
+            };
+            let counted = stats.clone();
+            let sink: nat::FrameSink = Box::new(move |f| {
+                counted.net_rx(f.len());
+                sink(f)
+            });
+            net_parts = Some((sink, from_guest, n.clone()));
+        }
+
+        // Disks: virtio-blk functions from SLOT_FIRST_DISK, SATA drives on
+        // the ports of one AHCI controller. Boot order follows `spec.disks`.
+        let mut boot_order = String::new();
+        let mut writable_disks = Vec::new();
+        let mut sata = Vec::new();
+        let mut cd_media = Vec::new();
+        // IDE: primary master/slave, secondary master/slave
+        let mut ide_drives: [Option<AtaDrive>; 4] = Default::default();
+        let mut virtio_slot = SLOT_FIRST_DISK;
+        let mut nvme_count = 0;
+        for (i, d) in spec.disks.iter().enumerate() {
+            let mut image = vc_disk::open(&d.path, d.format, d.read_only || d.cdrom)
+                .with_context(|| format!("open disk {}", d.path.display()))?;
+            if !d.read_only && !d.cdrom {
+                let slot = DiskSlot::new(image);
+                writable_disks.push((d.clone(), slot.clone()));
+                image = Box::new(slot);
+            }
+            let image = CountingDisk::wrap(image, stats.clone());
+            if d.bus == DiskBus::Ide {
+                // Disks from the primary master on, CD/DVD drives from the
+                // secondary master on (where Windows setup expects them).
+                let order = if d.cdrom { [2, 3, 0, 1] } else { [0, 1, 2, 3] };
+                let pos = order
+                    .into_iter()
+                    .find(|&p| ide_drives[p].is_none())
+                    .context("at most 4 IDE drives are supported")?;
+                let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
+                let drive = AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]));
+                if d.cdrom {
+                    cd_media.push(drive.media_slot());
+                }
+                ide_drives[pos] = Some(drive);
+                boot_order.push_str(&format!("/pci@i0cf8/ide@1,1/drive@{:x}/disk@{:x}\n", pos / 2, pos % 2));
+            } else if d.bus == DiskBus::Sata || d.cdrom {
+                let port = sata.len();
+                if port >= ahci::MAX_PORTS {
+                    anyhow::bail!("at most {} SATA drives are supported", ahci::MAX_PORTS);
+                }
+                let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
+                let drive = AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]));
+                if d.cdrom {
+                    cd_media.push(drive.media_slot());
+                }
+                sata.push(drive);
+                boot_order.push_str(&format!("/pci@i0cf8/pci8086,2922@{SLOT_AHCI:x}/drive@{port:x}/disk@0\n"));
+            } else if d.bus == DiskBus::Nvme {
+                if nvme_count >= MAX_NVME {
+                    anyhow::bail!("at most {MAX_NVME} NVMe disks are supported");
+                }
+                let slot = SLOT_FIRST_NVME + nvme_count as u8;
+                nvme_count += 1;
+                let serial = format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]);
+                let nvme = Nvme::new(image, serial, mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(slot, 0));
+                slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(nvme)) });
+                boot_order.push_str(&format!("/pci@i0cf8/pci1b36,10@{slot:x}/namespace@1,0\n"));
+            } else {
+                let slot = virtio_slot;
+                virtio_slot += 1;
+                let transport = VirtioPci::new(
+                    Box::new(Block::new(image, format!("vcraft-disk{i}"))),
+                    mem.clone(),
+                    hv.clone(),
+                    Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
+                );
+                slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
+                boot_order.push_str(&format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
+            }
+        }
+        for share in &spec.shares {
+            let slot = virtio_slot;
+            virtio_slot += 1;
+            anyhow::ensure!(slot < SLOT_BALLOON, "too many PCI devices for the shared folders");
+            let fs = Fs::new(&share.tag, &share.path, share.read_only)
+                .with_context(|| format!("shared folder {}", share.path.display()))?;
+            let transport = VirtioPci::new(
+                Box::new(fs),
+                mem.clone(),
+                hv.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
+            );
+            slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
+        }
+        let balloon = spec.balloon.map(|reporting| {
+            let (dev, shared) = Balloon::new(spec.memory_mib << 20, reporting, mem.clone());
+            let transport = Arc::new(Mutex::new(VirtioPci::new(
+                Box::new(dev),
+                mem.clone(),
+                hv.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(SLOT_BALLOON, 0))),
+            )));
+            slots.push(PciSlot { devfn: SLOT_BALLOON << 3, dev: transport.clone() });
+            BalloonHandle::new(shared, transport)
+        });
+        if !sata.is_empty() || uefi {
+            // Firmware boots always find a SATA controller (like real boards),
+            // even without drives.
+            let ahci = Ahci::new(sata, mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(SLOT_AHCI, 0));
+            slots.push(PciSlot { devfn: SLOT_AHCI << 3, dev: Arc::new(Mutex::new(ahci)) });
+        }
+        if bios || ide_drives.iter().any(Option::is_some) {
+            // The PIIX3's IDE function (00:01.1) at the legacy ports.
+            let irqs = [isa_irq(ide::PRIMARY_IRQ), isa_irq(ide::SECONDARY_IRQ)];
+            let ide = Arc::new(Mutex::new(Ide::new(ide_drives, mem.clone(), irqs)));
+            for (channel, cmd, ctl) in [(0, ide::PRIMARY_CMD, ide::PRIMARY_CTL), (1, ide::SECONDARY_CMD, ide::SECONDARY_CTL)] {
+                bus.add_pio(cmd, 8, Arc::new(Mutex::new(IdePort::new(ide.clone(), channel, false))));
+                bus.add_pio(ctl, 1, Arc::new(Mutex::new(IdePort::new(ide.clone(), channel, true))));
+            }
+            slots.push(PciSlot { devfn: (1 << 3) | 1, dev: ide });
+        }
+        let pci_bus = PciBus::new(slots);
+        bus.add_pio(pci::CONFIG_ADDRESS_PORT, 8, Arc::new(Mutex::new(PciConfigPorts::new(
+            pci_bus.clone(),
+            stopper(StopReason::Reboot),
+        ))));
+        bus.set_pci(pci_bus.clone());
+        bus.add_mmio(IOAPIC_BASE, IOAPIC_SIZE, ioapic.clone());
+        if let Some(t) = &spec.tpm {
+            let crb = TpmCrb::new(t.state.as_deref(), t.ek_ca.as_deref()).context("TPM state")?;
+            bus.add_mmio(TPM_CRB_BASE, TPM_CRB_SIZE, Arc::new(Mutex::new(crb)));
+        }
+
+        let acpi_tables = AcpiTables::build(spec.cpus, layout.low_end as u32, spec.tpm.is_some(), bios);
+        let mut flash = None;
+        let mut rom = None;
+        // fw_cfg contents shared by OVMF and SeaBIOS.
+        let firmware_config = |boot_order: String| {
+            let mut fw = FwCfg::new(spec.cpus as u16, spec.memory_mib << 20, spec.uuid);
+            let mut e820 = Vec::new();
+            for (addr, size) in [(0, layout.low_end), (HIGH_MEM_START, layout.high_size)] {
+                if size > 0 {
+                    e820.extend_from_slice(&addr.to_le_bytes());
+                    e820.extend_from_slice(&size.to_le_bytes());
+                    e820.extend_from_slice(&1u32.to_le_bytes());
+                }
+            }
+            fw.add_file("etc/e820", e820);
+            fw.add_file("bootorder", boot_order.into_bytes());
+            smbios::add_to_fw_cfg(
+                &mut fw,
+                spec.uuid,
+                spec.cpus,
+                &[(0, layout.low_end), (HIGH_MEM_START, layout.high_size)],
+            );
+            acpi_tables.add_to_fw_cfg(&mut fw);
+            fw
+        };
+        // Architectural reset state: CS = F000 with base FFFF0000, so
+        // execution starts at 0xFFFFFFF0 inside the firmware (hypervisors
+        // differ in the CS base they reset to, WHPX uses the legacy 0xF0000).
+        let reset_vector = |hv: &dyn HvVm| {
+            hv.set_registers(
+                0,
+                &[
+                    (Reg::Cs, RegValue::Segment(Segment { base: 0xFFFF_0000, limit: 0xFFFF, selector: 0xF000, attributes: 0x9B })),
+                    (Reg::Rip, RegValue::U64(0xFFF0)),
+                ],
+            )
+        };
+        match &spec.boot {
+            BootSpec::Linux { kernel, initrd, cmdline } => {
+                pci_bus.assign_resources(PCI_MMIO_BASE, PCI_IO_BASE);
+                mptable::write(&mem, spec.cpus)?;
+                acpi_tables.write_to_memory(&mem, acpi::ACPI_BASE, acpi::ACPI_BASE + 0x40)?;
+                let mut full = BASE_CMDLINE.to_string();
+                if linear_fb.is_none() {
+                    full.push_str(" nomodeset");
+                }
+                if !cmdline.trim().is_empty() {
+                    full.push(' ');
+                    full.push_str(cmdline.trim());
+                }
+                let boot_state = boot::load_linux(
+                    &mem,
+                    &layout,
+                    &BootImage {
+                        kernel,
+                        initrd: initrd.as_deref(),
+                        cmdline: &full,
+                        framebuffer: linear_fb,
+                    },
+                )?;
+                boot::setup_boot_cpu(&*hv, 0, &boot_state)?;
+            }
+            BootSpec::Uefi { code, vars, vars_path } => {
+                let f = Flash::new(hv.clone(), code, vars.clone(), vars_path.clone())?;
+                let (base, len) = (f.base(), f.len());
+                let f = Arc::new(Mutex::new(f));
+                bus.add_mmio(base, len, f.clone());
+                flash = Some(f);
+                let mut fw = firmware_config(boot_order);
+                if spec.graphics && spec.video == VideoModel::Svga {
+                    // OVMF has no driver for the VMware adapter: QemuRamfbDxe
+                    // provides the GOP in RAM and reports it here (needs DMA).
+                    let ramfb = ramfb.clone();
+                    fw.add_writable_file(
+                        "etc/ramfb",
+                        vec![0; 28],
+                        Box::new(move |cfg| *ramfb.lock().unwrap() = RamFb::parse(cfg)),
+                    );
+                    fw.enable_dma(mem.clone());
+                    bus.add_pio(FW_CFG_PORT, FW_CFG_PORT_COUNT, Arc::new(Mutex::new(fw)));
+                } else {
+                    bus.add_pio(FW_CFG_PORT, 2, Arc::new(Mutex::new(fw)));
+                }
+                reset_vector(&*hv)?;
+            }
+            BootSpec::Bios { bios: image, vga_rom } => {
+                let size = image.len();
+                if size == 0 || size % 0x1_0000 != 0 || size > 16 << 20 {
+                    anyhow::bail!("invalid BIOS image size ({size} bytes)");
+                }
+                // ROM at the top of 4 GiB (reset vector); its last 128 KiB
+                // also appear at 0xE0000-0xFFFFF. Real chipsets shadow that
+                // alias into RAM on request (PAM registers); here it is RAM
+                // from the start, holding the same contents.
+                let buf = HostBuffer::new(size)?;
+                buf.write(0, image);
+                // SAFETY: the buffer lives in `Shared` after the hypervisor VM.
+                unsafe { hv.map(buf.as_ptr(), 0x1_0000_0000 - size as u64, size as u64, MapFlags::ROM)? };
+                rom = Some(buf);
+                let low = size.min(0x2_0000);
+                mem.write(0x10_0000 - low as u64, &image[size - low..])?;
+
+                let mut fw = firmware_config(boot_order);
+                if spec.graphics {
+                    // SeaBIOS runs "pciVVVV,DDDD.rom" as the device's option ROM.
+                    let name = match spec.video {
+                        VideoModel::Std => "pci1234,1111.rom",
+                        VideoModel::Svga => "pci15ad,0405.rom",
+                    };
+                    fw.add_file(name, vga_rom.clone());
+                } else {
+                    // No display: SeaBIOS mirrors its text screen to COM1.
+                    fw.add_file("etc/sercon-port", (COM1_BASE as u64).to_le_bytes().to_vec());
+                }
+                fw.enable_dma(mem.clone());
+                bus.add_pio(FW_CFG_PORT, FW_CFG_PORT_COUNT, Arc::new(Mutex::new(fw)));
+                reset_vector(&*hv)?;
+            }
+        }
+
+        let shared = Arc::new(Shared {
+            bus,
+            ioapic,
+            pic,
+            _rom: rom,
+            hv,
+            control: Control {
+                state: Mutex::new(ControlState { run: RunState::Running, reason: None, alive: 0, parked: 0 }),
+                cv: Condvar::new(),
+            },
+            cpus: spec.cpus,
+            tsc_hz,
+            apic_hz,
+            shutdown_requested: AtomicBool::new(false),
+            guest_rpc: Mutex::new(GuestRpc::new(!spec.windows_guest)),
+            mem,
+            stats,
+        });
+        *shared_slot.lock().unwrap() = Some(Arc::downgrade(&shared));
+
+        let net = match net_parts {
+            Some((sink, from_guest, cfg)) => {
+                let thread = match &cfg.backend {
+                    NetBackend::Nat => nat::spawn(
+                        NatConfig {
+                            tcp_forwards: cfg.tcp_forwards,
+                            udp_forwards: cfg.udp_forwards,
+                            stats: Some(shared.stats.clone()),
+                        },
+                        from_guest,
+                        sink,
+                    )
+                    .context("start network (NAT) – forwarding port already in use?")?,
+                    NetBackend::Bridged(adapter, translate) => {
+                        crate::bridge::spawn(adapter, cfg.mac, *translate, from_guest, sink).context("start bridged network")?
+                    }
+                };
+                Some(NetHandle { _thread: thread })
+            }
+            None => None,
+        };
+
+        Ok(Arc::new(Vm {
+            _net: net,
+            shared,
+            disks: writable_disks,
+            serial,
+            i8042,
+            pm,
+            display,
+            flash,
+            usb,
+            xhci,
+            shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,
+            threads: Mutex::new(Vec::new()),
+            cd_media,
+            balloon,
+            mic,
+        }))
+    }
+
+    /// The virtio-balloon of this VM (`None`: disabled in the configuration).
+    pub fn balloon(&self) -> Option<&BalloonHandle> {
+        self.balloon.as_ref()
+    }
+
+    /// Mute control of the host microphone (None: no audio input in this VM).
+    pub fn mic(&self) -> Option<&crate::audio_in::MicControl> {
+        self.mic.as_ref()
+    }
+
+    /// The VM has an xHCI controller that takes passthrough devices.
+    pub fn has_xhci(&self) -> bool {
+        self.xhci.is_some()
+    }
+
+    /// Plugs a device into the xHCI root hub; returns its port number.
+    pub fn usb_attach(&self, device: Box<dyn UsbDevice>, tag: &str) -> Result<usize> {
+        let x = self.xhci.as_ref().context("the VM has no USB 3 (xHCI) controller – enable it in the VM settings and restart")?;
+        let port = x.lock().unwrap().attach(device, tag);
+        port
+    }
+
+    /// Unplugs the device attached under `tag`.
+    pub fn usb_detach(&self, tag: &str) -> bool {
+        self.xhci.as_ref().is_some_and(|x| x.lock().unwrap().detach(tag))
+    }
+
+    /// Tags and ports of the attached devices.
+    pub fn usb_attached(&self) -> Vec<(String, usize)> {
+        self.xhci.as_ref().map(|x| x.lock().unwrap().attached()).unwrap_or_default()
+    }
+
+    /// Inserts an ISO into CD/DVD drive `drive` (in disk order), or ejects
+    /// with `None`. The guest sees the change on its next command.
+    pub fn change_media(&self, drive: usize, path: Option<&Path>) -> Result<()> {
+        let slot = self.cd_media.get(drive).context("the VM has no such CD/DVD drive")?;
+        let image = path
+            .map(|p| vc_disk::open(p, vc_disk::NativeFormat::Raw, true).with_context(|| format!("open {}", p.display())))
+            .transpose()?;
+        *slot.lock().unwrap() = Some(image);
+        Ok(())
+    }
+
+    /// Starts all vCPU threads.
+    pub fn start(&self) -> Result<()> {
+        let mut threads = self.threads.lock().unwrap();
+        self.shared.control.state.lock().unwrap().alive = self.shared.cpus;
+        for vp in 0..self.shared.cpus {
+            let shared = self.shared.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("vcpu{vp}"))
+                .spawn(move || {
+                    if let Err(e) = run_vcpu(&shared, vp) {
+                        shared.request_stop(StopReason::Crash(format!("vCPU {vp}: {e:#}")));
+                    }
+                    shared.control.state.lock().unwrap().alive -= 1;
+                    shared.control.cv.notify_all();
+                })
+                .context("start vCPU thread")?;
+            threads.push(handle);
+        }
+        Ok(())
+    }
+
+    /// Blocks until the VM stopped and returns why.
+    pub fn wait(&self) -> StopReason {
+        let threads: Vec<_> = std::mem::take(&mut *self.threads.lock().unwrap());
+        for t in threads {
+            let _ = t.join();
+        }
+        if let Some(f) = &self.flash {
+            f.lock().unwrap().persist();
+        }
+        self.shared
+            .control
+            .state
+            .lock()
+            .unwrap()
+            .reason
+            .clone()
+            .unwrap_or(StopReason::PowerOff)
+    }
+
+    pub fn state(&self) -> RunState {
+        self.shared.control.state.lock().unwrap().run
+    }
+
+    pub fn pause(&self) {
+        let mut st = self.shared.control.state.lock().unwrap();
+        if st.run == RunState::Running {
+            st.run = RunState::Paused;
+            drop(st);
+            self.shared.kick_all();
+        }
+    }
+
+    /// Pauses and waits until every vCPU has left the hypervisor (needed
+    /// before reading processor state). Returns whether the VM was running.
+    pub fn pause_sync(&self) -> Result<bool> {
+        let was_running = self.state() == RunState::Running;
+        self.pause();
+        let mut st = self.shared.control.state.lock().unwrap();
+        loop {
+            match st.run {
+                RunState::Stopping => anyhow::bail!("the VM is shutting down"),
+                RunState::Paused if st.parked >= st.alive => return Ok(was_running),
+                RunState::Running => anyhow::bail!("the VM was resumed meanwhile"),
+                RunState::Paused => {
+                    st = self.shared.control.cv.wait_timeout(st, std::time::Duration::from_millis(100)).unwrap().0;
+                    self.shared.kick_all();
+                }
+            }
+        }
+    }
+
+    pub fn resume(&self) {
+        let mut st = self.shared.control.state.lock().unwrap();
+        if st.run == RunState::Paused {
+            st.run = RunState::Running;
+            self.shared.control.cv.notify_all();
+        }
+    }
+
+    pub fn stop(&self, reason: StopReason) {
+        self.shared.request_stop(reason);
+    }
+
+    /// Graceful shutdown: ACPI power button (systemd, Windows) plus, if
+    /// enabled, Ctrl+Alt+Del (minimal Linux inits); a resulting reboot
+    /// counts as power off.
+    pub fn request_shutdown(&self) {
+        self.shared.shutdown_requested.store(true, Ordering::SeqCst);
+        self.pm.lock().unwrap().press_power_button();
+        if self.shutdown_ctrl_alt_del {
+            self.ctrl_alt_del();
+        }
+    }
+
+    /// Sends Ctrl+Alt+Del to the guest.
+    pub fn ctrl_alt_del(&self) {
+        self.i8042.lock().unwrap().ctrl_alt_del();
+    }
+
+    /// Injects PS/2 scancodes (set 1).
+    pub fn send_scancodes(&self, codes: &[u8]) {
+        self.i8042.lock().unwrap().inject_scancodes(codes);
+    }
+
+    /// Relative PS/2 mouse input (`dy` > 0 = down, `dz` > 0 = wheel down);
+    /// `buttons`: bit 0 left, bit 1 right, bit 2 middle.
+    /// True once the guest has configured the USB tablet; absolute pointer
+    /// input should then go to [`Vm::send_tablet`].
+    pub fn tablet_active(&self) -> bool {
+        self.usb.as_ref().is_some_and(|u| u.lock().unwrap().tablet_active())
+    }
+
+    /// Absolute pointer input: `x`, `y` in 0.0..=1.0, wheel steps
+    /// (positive = up), buttons as for [`Vm::send_mouse`].
+    pub fn send_tablet(&self, x: f64, y: f64, wheel: i32, buttons: u8) {
+        if let Some(u) = &self.usb {
+            let scale = |v: f64| (v.clamp(0.0, 1.0) * usb::TABLET_MAX as f64).round() as u16;
+            u.lock().unwrap().tablet_input(scale(x), scale(y), buttons, wheel);
+        }
+    }
+
+    pub fn send_mouse(&self, dx: i32, dy: i32, dz: i32, buttons: u8) {
+        self.i8042.lock().unwrap().inject_mouse(dx, dy, dz, buttons);
+    }
+
+    /// Sends bytes to the guest's serial console.
+    pub fn serial_input(&self, bytes: &[u8]) {
+        self.serial.lock().unwrap().push_input(bytes);
+    }
+
+    /// Current display resolution.
+    pub fn screen_size(&self) -> Option<(u32, u32)> {
+        match &self.display {
+            Display::None => None,
+            Display::Vga(vga) => vga.lock().unwrap().resolution(),
+            Display::Svga(svga) => svga.lock().unwrap().resolution(),
+            Display::Linear(fb) => Some((fb.width, fb.height)),
+        }
+    }
+
+    pub fn has_display(&self) -> bool {
+        !matches!(self.display, Display::None)
+    }
+
+    /// Copies the current picture as RGBA.
+    pub fn framebuffer_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.framebuffer_rgba_with_cursor(true)
+    }
+
+    /// [`Vm::framebuffer_rgba`], the SVGA hardware cursor drawn in or not.
+    pub fn framebuffer_rgba_with_cursor(&self, cursor: bool) -> Option<(u32, u32, Vec<u8>)> {
+        match &self.display {
+            Display::None => None,
+            Display::Vga(vga) => vga.lock().unwrap().snapshot(),
+            Display::Svga(svga) => svga.lock().unwrap().snapshot_with_cursor(cursor),
+            Display::Linear(fb) => {
+                let mut data = vec![0u8; fb.size() as usize];
+                self.shared.mem.read(fb.base, &mut data).ok()?;
+                for px in data.chunks_exact_mut(4) {
+                    px.swap(0, 2); // BGRX -> RGBX
+                    px[3] = 0xFF;
+                }
+                Some((fb.width, fb.height, data))
+            }
+        }
+    }
+
+    /// Whether the display can publish frames as a shared GPU texture.
+    pub fn gpu_presentable(&self) -> bool {
+        matches!(&self.display, Display::Svga(svga) if svga.lock().unwrap().gpu_presentable())
+    }
+
+    /// Updates the shared GPU texture (see `VmwareSvga::present_gpu`); the
+    /// cursor is then left to the viewer.
+    pub fn present_gpu(&self, screen: &mut Screen) -> Option<crate::svga::GpuPresent> {
+        match &self.display {
+            Display::Svga(svga) => {
+                let mut s = svga.lock().unwrap();
+                s.set_cursor_in_picture(false);
+                s.present_gpu(screen)
+            }
+            _ => None,
+        }
+    }
+
+    /// The hardware cursor while the viewer draws it.
+    pub fn cursor_state(&self) -> Option<vc_core::CursorState> {
+        match &self.display {
+            Display::Svga(svga) => Some(svga.lock().unwrap().cursor_state()),
+            _ => None,
+        }
+    }
+
+    /// Brings `screen` up to date with the guest picture; returns the
+    /// rectangle that changed. `with_cursor`: draw the hardware cursor into
+    /// it (`false` when the viewer draws it).
+    pub fn update_screen(&self, screen: &mut Screen, with_cursor: bool) -> Option<Rect> {
+        match &self.display {
+            Display::None => None,
+            Display::Vga(vga) => vga.lock().unwrap().update_screen(screen),
+            Display::Svga(svga) => {
+                let mut s = svga.lock().unwrap();
+                s.set_cursor_in_picture(with_cursor);
+                s.update_screen(screen)
+            }
+            Display::Linear(_) => {
+                let (w, h, rgba) = self.framebuffer_rgba()?;
+                screen.replace(w, h, &rgba)
+            }
+        }
+    }
+
+    pub fn cpus(&self) -> u32 {
+        self.shared.cpus
+    }
+
+    /// Asks the guest (open-vm-tools on a VMware SVGA adapter) to use this
+    /// display resolution; returns whether a guest component takes such requests.
+    pub fn request_resolution(&self, width: u32, height: u32) -> bool {
+        let mut rpc = self.shared.guest_rpc.lock().unwrap();
+        rpc.request_resolution(width, height);
+        rpc.resolution_supported()
+    }
+
+    /// The guest clipboard text with a counter of guest-side changes.
+    pub fn clipboard_get(&self) -> (u64, String, bool) {
+        let rpc = self.shared.guest_rpc.lock().unwrap();
+        let (serial, text) = rpc.clipboard_get();
+        (serial, text.to_string(), rpc.clipboard_supported())
+    }
+
+    /// Whether the guest reported the end of the unattended installation
+    /// since the last call.
+    pub fn take_setup_done(&self) -> bool {
+        self.shared.guest_rpc.lock().unwrap().take_setup_done()
+    }
+
+    /// Counts the guest-side clipboard changes (cheap, no text copy).
+    pub fn clipboard_serial(&self) -> u64 {
+        self.shared.guest_rpc.lock().unwrap().clipboard_get().0
+    }
+
+    /// Whether the guest copied an image last (cheap, no PNG copy).
+    pub fn clipboard_image_latest(&self) -> bool {
+        self.shared.guest_rpc.lock().unwrap().clipboard_image().0
+    }
+
+    /// Puts text on the guest clipboard; false if no guest agent takes it.
+    pub fn clipboard_set(&self, text: &str) -> bool {
+        self.shared.guest_rpc.lock().unwrap().clipboard_set(text)
+    }
+
+    /// The guest clipboard image (a PNG file) and whether it is the latest
+    /// thing the guest copied.
+    pub fn clipboard_image_get(&self) -> (bool, Vec<u8>) {
+        let rpc = self.shared.guest_rpc.lock().unwrap();
+        let (latest, png) = rpc.clipboard_image();
+        (latest, png.to_vec())
+    }
+
+    /// Puts an image (a PNG file) on the guest clipboard; false if nothing takes it.
+    pub fn clipboard_set_image(&self, png: &[u8]) -> bool {
+        self.shared.guest_rpc.lock().unwrap().clipboard_set_image(png)
+    }
+
+    /// Drops host files into the guest (agent in Windows guests, the clipboard
+    /// of open-vm-tools in Linux guests). Returns what was started; the
+    /// progress is in [`Vm::drop_status`].
+    pub fn drop_files(&self, paths: &[PathBuf]) -> Result<crate::guest_rpc::DropStatus> {
+        use crate::guest_rpc::DropMethod;
+        let method = self
+            .shared
+            .guest_rpc
+            .lock()
+            .unwrap()
+            .drop_method()
+            .context("The guest cannot take files: it needs the VirtualCraft agent (Windows) or open-vm-tools with a desktop session (Linux)")?;
+        let plan = crate::filedrop::collect(paths)?;
+        match method {
+            DropMethod::Agent => {
+                plan.check_size(crate::filedrop::MAX_BYTES_AGENT, "")?;
+                self.shared.guest_rpc.lock().unwrap().drop_to_agent(plan.clone()).map_err(anyhow::Error::msg)?;
+            }
+            DropMethod::VmTools => {
+                let contents = crate::filedrop::file_contents(&plan)?;
+                self.shared.guest_rpc.lock().unwrap().drop_to_vmtools(&contents, plan.files, plan.bytes).map_err(anyhow::Error::msg)?;
+            }
+        }
+        Ok(self.drop_status())
+    }
+
+    /// Progress of the latest file drop.
+    pub fn drop_status(&self) -> crate::guest_rpc::DropStatus {
+        self.shared.guest_rpc.lock().unwrap().drop_status()
+    }
+}
+
+// The NAT thread only holds weak references to the NIC: the NIC owns the
+// channel sender, so once the VM drops it, the channel closes and the NAT
+// thread ends (a strong reference would keep the whole VM – hypervisor VM and
+// guest memory – alive across reboots).
+
+/// Delivers frames from the NAT thread into the virtio-net RX queue.
+fn virtio_frame_sink(transport: Arc<Mutex<VirtioPci>>, rx: RxQueue) -> nat::FrameSink {
+    let transport = Arc::downgrade(&transport);
+    Box::new(move |frame| {
+        if let Some(t) = transport.upgrade() {
+            Net::queue_frame(&rx, frame);
+            t.lock().unwrap().kick(0);
+        }
+    })
+}
+
+/// Delivers frames from the NAT thread into the e1000 receive ring.
+fn e1000_frame_sink(dev: Arc<Mutex<E1000>>, rx: crate::e1000::RxQueue) -> nat::FrameSink {
+    let dev = Arc::downgrade(&dev);
+    Box::new(move |frame| {
+        if let Some(d) = dev.upgrade() {
+            E1000::queue_frame(&rx, frame);
+            d.lock().unwrap().poll_rx();
+        }
+    })
+}
+
+#[allow(dead_code)]
+fn _assert_pci_device(_: &dyn PciDevice) {}
+
+impl Shared {
+    fn request_stop(&self, reason: StopReason) {
+        let reason = match reason {
+            StopReason::Reboot if self.shutdown_requested.load(Ordering::SeqCst) => {
+                StopReason::PowerOff
+            }
+            r => r,
+        };
+        let mut st = self.control.state.lock().unwrap();
+        if st.run != RunState::Stopping {
+            st.run = RunState::Stopping;
+            st.reason = Some(reason);
+        }
+        self.control.cv.notify_all();
+        drop(st);
+        self.kick_all();
+    }
+
+    fn kick_all(&self) {
+        for vp in 0..self.cpus {
+            self.hv.kick(vp);
+        }
+    }
+
+    /// Waits while paused; returns false once the VM is stopping.
+    fn wait_runnable(&self) -> bool {
+        let mut st = self.control.state.lock().unwrap();
+        loop {
+            match st.run {
+                RunState::Running => return true,
+                RunState::Stopping => return false,
+                RunState::Paused => {
+                    st.parked += 1;
+                    self.control.cv.notify_all();
+                    st = self.control.cv.wait(st).unwrap();
+                    st.parked -= 1;
+                }
+            }
+        }
+    }
+
+    fn is_ram(&self, gpa: u64, len: usize) -> bool {
+        self.mem.is_ram(gpa, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// vCPU loop
+// ---------------------------------------------------------------------------
+
+const VMWARE_MAGIC: u64 = 0x564D_5868;
+
+fn run_vcpu(shared: &Shared, vp: u32) -> Result<()> {
+    let mut vcpu = shared.hv.vcpu(vp)?;
+    let exits = VcpuExits { shared, vp };
+    while shared.wait_runnable() {
+        match vcpu.run(&exits)? {
+            VcpuExit::Continue => {}
+            VcpuExit::Halted => {
+                // Only the boot CPU halting for good means power off;
+                // application processors just end their thread.
+                if vp == 0 {
+                    shared.request_stop(StopReason::PowerOff);
+                } else {
+                    return Ok(());
+                }
+            }
+            VcpuExit::Shutdown => shared.request_stop(StopReason::Reboot),
+        }
+    }
+    Ok(())
+}
+
+/// The device model as seen from vCPU `vp`.
+struct VcpuExits<'a> {
+    shared: &'a Shared,
+    vp: u32,
+}
+
+impl ExitHandler for VcpuExits<'_> {
+    fn pio_read(&self, port: u16, data: &mut [u8]) {
+        self.shared.bus.pio_read(port, data);
+    }
+
+    fn pio_write(&self, port: u16, data: &[u8]) {
+        self.shared.bus.pio_write(port, data);
+    }
+
+    fn mmio_read(&self, gpa: u64, data: &mut [u8]) -> bool {
+        let s = self.shared;
+        if s.is_ram(gpa, data.len()) {
+            s.mem.read(gpa, data).is_ok()
+        } else {
+            s.bus.mmio_read(gpa, data);
+            true
+        }
+    }
+
+    fn mmio_write(&self, gpa: u64, data: &[u8]) -> bool {
+        let s = self.shared;
+        if s.is_ram(gpa, data.len()) {
+            s.mem.write(gpa, data).is_ok()
+        } else {
+            s.bus.mmio_write(gpa, data);
+            true
+        }
+    }
+
+    /// VMware "backdoor" I/O port: open-vm-tools' message channels, and
+    /// Linux (as VMware guest) learns the TSC and local APIC timer
+    /// frequencies here, so it never needs a PIT.
+    fn backdoor(&self, r: &mut BackdoorRegs) -> bool {
+        if r.rax & 0xFFFF_FFFF != VMWARE_MAGIC {
+            return false;
+        }
+        let s = self.shared;
+        if r.rcx as u32 & 0xFFFF == guest_rpc::CMD_MESSAGE {
+            let out = s.guest_rpc.lock().unwrap().message(guest_rpc::Regs {
+                ebx: r.rbx as u32,
+                ecx: r.rcx as u32,
+                edx: r.rdx as u32,
+                esi: r.rsi as u32,
+                edi: r.rdi as u32,
+            });
+            r.rbx = out.ebx as u64;
+            r.rcx = out.ecx as u64;
+            r.rdx = out.edx as u64;
+            r.rsi = out.esi as u64;
+            r.rdi = out.edi as u64;
+            return true;
+        }
+        const UNSUPPORTED: u64 = 0xFFFF_FFFF;
+        (r.rax, r.rbx, r.rcx, r.rdx) = match r.rcx & 0xFFFF {
+            // GETVERSION
+            10 => (6, VMWARE_MAGIC, 2, 0),
+            // GETHZ: TSC frequency in ebx:eax, APIC bus frequency in ecx.
+            45 => (s.tsc_hz & 0xFFFF_FFFF, s.tsc_hz >> 32, s.apic_hz.min(u32::MAX as u64), 0),
+            _ => (UNSUPPORTED, UNSUPPORTED, UNSUPPORTED, 0),
+        };
+        true
+    }
+
+    fn eoi(&self, vector: u8) {
+        self.shared.ioapic.lock().unwrap().eoi(vector);
+    }
+
+    fn ext_int_pending(&self) -> bool {
+        self.vp == 0 && self.shared.pic.as_ref().is_some_and(|p| p.lock().unwrap().has_interrupt())
+    }
+
+    fn ext_int_acknowledge(&self) -> u8 {
+        match &self.shared.pic {
+            Some(p) => p.lock().unwrap().acknowledge(),
+            None => 0,
+        }
+    }
+
+    fn guest_time(&self, nanos: u64) {
+        self.shared.stats.add_vcpu_run(self.vp, nanos);
+    }
+}
+
+/// How the guest's CPUID differs from the host's.
+fn cpuid_patches(tsc_hz: u64, apic_hz: u64) -> Vec<CpuidPatch> {
+    let sig = |s: &[u8; 4]| u32::from_le_bytes(*s);
+    let mut patches = vec![
+        CpuidPatch {
+            leaf: 0x1,
+            change: CpuidChange::Modify {
+                set: [0, 0, 1 << 31, 0],  // hypervisor present
+                clear: [0, 0, 1 << 21, 0], // no x2APIC: the xAPIC emulation runs
+            },
+        },
+        // Present ourselves as VMware-compatible platform (see the backdoor).
+        CpuidPatch {
+            leaf: 0x4000_0000,
+            change: CpuidChange::Replace([0x4000_0010, sig(b"VMwa"), sig(b"reVM"), sig(b"ware")]),
+        },
+        // VMware's timing leaf: TSC and APIC bus frequency in kHz.
+        CpuidPatch {
+            leaf: 0x4000_0010,
+            change: CpuidChange::Replace([(tsc_hz / 1000) as u32, (apic_hz / 1000) as u32, 0, 0]),
+        },
+    ];
+    patches.extend((0x4000_0001..=0x4000_000F).map(|leaf| CpuidPatch { leaf, change: CpuidChange::Replace([0; 4]) }));
+    patches
+}

@@ -13,8 +13,8 @@ use vc_core::package::{self, PackOptions};
 use vc_core::snapshot;
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
-    runtime, Accelerator, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, HostShutdown, Library, VideoAdapter,
-    NetworkMode, OsType, StartOptions, VmBundle, VmConfig, VmState,
+    runtime, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, HostShutdown, Library, VideoAdapter,
+    NetworkMode, OsType, VmBundle, VmConfig, VmState,
 };
 
 #[derive(Parser)]
@@ -71,9 +71,6 @@ enum Command {
     /// Starts a VM
     Start {
         vm: String,
-        /// Open a separate display window (QEMU backend only)
-        #[arg(long)]
-        window: bool,
         /// Connect to the serial console right afterwards
         #[arg(long, short)]
         console: bool,
@@ -246,7 +243,7 @@ struct CreateArgs {
     /// GPU acceleration: none or partition (GPU-P, runs on Hyper-V)
     #[arg(long)]
     gpu: Option<GpuMode>,
-    /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx); QEMU also virtio and cirrus
+    /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx)
     #[arg(long)]
     video: Option<VideoAdapter>,
     /// 3D acceleration on the host GPU (native backend, --video vmware; experimental)
@@ -309,14 +306,12 @@ struct SetArgs {
     /// GPU acceleration: none or partition (GPU-P, Hyper-V)
     #[arg(long)]
     gpu: Option<GpuMode>,
-    /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx); QEMU also virtio and cirrus
+    /// Graphics adapter: std or vmware (VMware SVGA, Linux vmwgfx)
     #[arg(long)]
     video: Option<VideoAdapter>,
     /// 3D acceleration on the host GPU on or off (native backend, VMware SVGA; experimental)
     #[arg(long)]
     accel3d: Option<bool>,
-    #[arg(long)]
-    accelerator: Option<Accelerator>,
     /// TPM 2.0 on or off
     #[arg(long)]
     tpm: Option<bool>,
@@ -397,7 +392,6 @@ impl SetArgs {
             && self.gpu.is_none()
             && self.video.is_none()
             && self.accel3d.is_none()
-            && self.accelerator.is_none()
             && self.tpm.is_none()
             && self.audio_input.is_none()
             && self.secure_boot.is_none()
@@ -665,7 +659,7 @@ fn run(cli: Cli) -> Result<()> {
         std::env::set_var("VIRTUALCRAFT_HOME", absolute(home)?);
     }
     let mut lib = Library::open_default()?;
-    let backends = Backends::new(&lib);
+    let backends = Backends::new();
 
     match cli.command {
         Command::Host => {
@@ -797,7 +791,7 @@ fn run(cli: Cli) -> Result<()> {
                     continue;
                 }
                 // One VM failing must not keep the others from starting.
-                match backends.start_noted(&b, &StartOptions::default()) {
+                match backends.start_noted(&b) {
                     Ok((kind, warning)) => {
                         println!("“{}” started ({}).", b.config.name, kind.label());
                         if let Some(w) = warning {
@@ -1034,9 +1028,6 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(k) = a.backend {
                 c.backend.kind = k;
             }
-            if let Some(acc) = a.accelerator {
-                c.backend.accelerator = acc;
-            }
             if let Some(g) = a.gpu {
                 c.hardware.gpu = g;
             }
@@ -1110,9 +1101,9 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Command::Start { vm, window, console } => {
+        Command::Start { vm, console } => {
             let b = lib.find(&vm)?;
-            let (kind, warning) = backends.start_noted(&b, &StartOptions { window })?;
+            let (kind, warning) = backends.start_noted(&b)?;
             if let Some(w) = warning {
                 eprintln!("{w}");
             }
@@ -1395,7 +1386,7 @@ fn run(cli: Cli) -> Result<()> {
                 b
             };
             if runtime::state(&bundle) == VmState::Stopped {
-                let (kind, warning) = backends.start_noted(&bundle, &StartOptions::default())?;
+                let (kind, warning) = backends.start_noted(&bundle)?;
                 if let Some(w) = warning {
                     eprintln!("{w}");
                 }

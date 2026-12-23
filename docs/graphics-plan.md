@@ -7,7 +7,7 @@ independent, so it carries over to KVM later).
 
 ## Starting point
 
-* `crates/vc-whpx/src/vga.rs`: Bochs stdvga (1234:1111), 16 MiB VRAM, DISPI, up to 2560×1600, legacy VGA.
+* `crates/vc-vmm/src/vga.rs`: Bochs stdvga (1234:1111), 16 MiB VRAM, DISPI, up to 2560×1600, legacy VGA.
 * The GUI fetches every frame via QMP `screendump` into a file (`vc-core/src/runtime.rs`) and polls about every
   66 ms (`apps/virtualcraft/src/display.rs`). This is the bottleneck even for 2D.
 * virtio transport with MSI-X exists (`virtio/mod.rs`); there is no guest↔host agent channel yet.
@@ -36,7 +36,7 @@ Mesa (MIT). The register interface headers (`svga_reg.h`, `svga3d_*.h`) are MIT-
 
 ## Phase 1 – 2D and automatic resolution
 
-Host (`vc-whpx/src/svga.rs`):
+Host (`vc-vmm/src/svga.rs`):
 * PCI 15AD:0405, BAR0 I/O index/value, BAR1 VRAM, BAR2 FIFO; legacy VGA reused from `StdVga`
   (`SVGA_REG_ENABLE = 0` → VGA mode).
 * FIFO commands `UPDATE`, `RECT_COPY`, `DEFINE_CURSOR`/`DEFINE_ALPHA_CURSOR` (hardware cursor drawn as host
@@ -96,7 +96,7 @@ Windows guest, stage 2:
 
 ## Status
 
-- [x] Phase 0 – shared-memory display (`vc-core/src/framebuffer.rs`, `vc-whpx/src/screen.rs`, `vc-display`
+- [x] Phase 0 – shared-memory display (`vc-core/src/framebuffer.rs`, `vc-vmm/src/screen.rs`, `vc-display`
   command, WHPX dirty tracking for the stdvga VRAM, partial texture uploads in the GUI). Resize back channel:
   see the SVGA items below.
 - [x] Shared D3D11 display texture (with 3D): the renderer keeps a named shared texture (NT handle, keyed mutex)
@@ -106,7 +106,7 @@ Windows guest, stage 2:
   texture on its own D3D11 device, copies it into a local texture under the keyed mutex (drivers refuse
   keyed-mutex textures for GL interop) and draws that through `WGL_NV_DX_interop2` in a paint callback. A GUI
   that cannot (no interop, other GPU) reports so and gets pixels as before. Tested with Fedora 45 in the GUI.
-- [x] SVGA II 2D device (`vc-whpx/src/svga.rs`; `--video vmware`): VGA/VBE core for firmware, FIFO, fences, IRQ,
+- [x] SVGA II 2D device (`vc-vmm/src/svga.rs`; `--video vmware`): VGA/VBE core for firmware, FIFO, fences, IRQ,
   hardware cursor composited on the host, guest-backed objects (`svga_gb.rs`: MOBs, surfaces, screen targets –
   without them current `vmwgfx` never shows the cursor plane), snapshots. Tested with Fedora 44 (UEFI and BIOS).
 - [x] Linux resize, differently than planned: instead of virtio-console + an own agent, the host speaks VMware's

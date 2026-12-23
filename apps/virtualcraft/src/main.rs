@@ -33,7 +33,7 @@ use vc_backends::Backends;
 use vc_core::package::{self, PackOptions, PACKAGE_EXTENSION};
 use vc_core::snapshot;
 use vc_core::units::format_size;
-use vc_core::{runtime, BackendKind, Library, StartOptions, VmBundle, VmState};
+use vc_core::{runtime, Library, VmBundle, VmState};
 
 use clone_dialog::CloneDialog;
 use console::ConsoleView;
@@ -174,7 +174,7 @@ impl App {
             let dir = std::env::temp_dir().join("VirtualCraft");
             Library::open_at(dir, false).expect("fallback library")
         });
-        let backends = Arc::new(Backends::new(&lib));
+        let backends = Arc::new(Backends::new());
         let mut app = App {
             lib,
             backends,
@@ -336,11 +336,11 @@ impl App {
 
     // ---------------------------------------------------------------- actions
 
-    fn start_vm(&mut self, ctx: &egui::Context, vm: VmBundle, window: bool) {
+    fn start_vm(&mut self, ctx: &egui::Context, vm: VmBundle) {
         let backends = self.backends.clone();
         let name = vm.config.name.clone();
         self.spawn(ctx, format!("Start “{name}”"), move |_| {
-            let (kind, warning) = backends.start_noted(&vm, &StartOptions { window })?;
+            let (kind, warning) = backends.start_noted(&vm)?;
             Ok(JobDone::Message(match warning {
                 Some(w) => format!("“{name}” started ({}). {w}", kind.label()),
                 None => format!("“{name}” started ({})", kind.label()),
@@ -783,7 +783,7 @@ impl App {
             }
             ListAction::Start(vm) => {
                 self.select(vm.root.clone());
-                self.start_vm(ctx, vm, false);
+                self.start_vm(ctx, vm);
             }
             ListAction::Shutdown(vm) => self.simple_action(ctx, vm, "Shut down", runtime::shutdown, "shutdown requested"),
             ListAction::PowerOff(vm) => self.confirm = Some(Confirm::PowerOff { root: vm.root.clone(), name: vm.config.name.clone() }),
@@ -893,12 +893,7 @@ impl App {
                     .on_hover_text("Start the VM (double-click in the list does the same)")
                     .clicked()
                 {
-                    self.start_vm(ctx, vm.clone(), false);
-                }
-                if self.backends.select(vm).is_ok_and(|b| b.kind() == BackendKind::Qemu)
-                    && ui.button("Start with window").on_hover_text("Also open the QEMU display window").clicked()
-                {
-                    self.start_vm(ctx, vm.clone(), true);
+                    self.start_vm(ctx, vm.clone());
                 }
             } else {
                 if ui.add_enabled(running, egui::Button::new("🔌  Shut down")).on_hover_text("Ask the guest to shut down cleanly").clicked() {
@@ -1258,7 +1253,7 @@ impl App {
                             ui.label(RichText::new("Its screen appears here once it runs.").color(chrome::Palette::WEAK));
                             ui.add_space(10.0);
                             if chrome::glow_button(ui, "▶  Start", egui::vec2(120.0, 34.0)).clicked() {
-                                self.start_vm(ctx, vm.clone(), false);
+                                self.start_vm(ctx, vm.clone());
                             }
                         });
                     } else {

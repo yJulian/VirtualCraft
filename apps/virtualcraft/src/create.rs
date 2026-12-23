@@ -23,7 +23,7 @@ use crate::jobs::{CancelFlag, Progress};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BootMode {
-    /// Linux kernel + initrd, runs natively on WHPX without QEMU.
+    /// Linux kernel + initrd, booted directly by the native VMM.
     Kernel,
     /// UEFI/BIOS boot from ISO or an existing disk.
     Firmware,
@@ -117,7 +117,7 @@ impl Template {
             Template::Linux => "Install from an ISO image",
             Template::LinuxKernel => "Direct boot, native, console",
             Template::Other => "Any system from an ISO",
-            Template::ExistingDisk => "VHDX, QCOW2, VMDK, VDI …",
+            Template::ExistingDisk => "VHDX, RAW or VHD",
         }
     }
 
@@ -294,7 +294,7 @@ const NAV_WIDTH_COMPACT: f32 = 64.0;
 const ERROR: Color32 = Color32::from_rgb(235, 110, 100);
 const GOOD: Color32 = Color32::from_rgb(110, 190, 120);
 const WEAK: Color32 = Color32::from_gray(140);
-const DISK_IMAGES: &[&str] = &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi"];
+const DISK_IMAGES: &[&str] = &["vhdx", "vhd", "img", "raw"];
 
 impl CreateDialog {
     pub fn new(vm_dir: &Path, existing_names: Vec<String>, iso_dir: PathBuf) -> Self {
@@ -884,7 +884,7 @@ impl CreateDialog {
             Step::System => ("What do you want to run?", "Pick a starting point – everything can still be changed in the next steps."),
             Step::Media => match self.template {
                 Some(Template::LinuxKernel) => {
-                    ("Kernel and initrd", "The kernel boots directly on the Windows Hypervisor Platform – no firmware, no QEMU.")
+                    ("Kernel and initrd", "The kernel boots directly on the native VMM – no firmware needed.")
                 }
                 Some(Template::ExistingDisk) => ("Disk image", "Boot a system that is already installed on a disk image."),
                 _ => ("Installation medium", "The ISO image is attached as a DVD drive and booted first."),
@@ -1002,7 +1002,7 @@ impl CreateDialog {
             Template::ExistingDisk => {
                 card(ui, Icon::Drive, |ui| {
                     field_label(ui, "Disk image");
-                    file_field(ui, &mut r.existing, Some(("Disk images", DISK_IMAGES)), "VHDX, QCOW2, RAW, VMDK, VDI or VHD");
+                    file_field(ui, &mut r.existing, Some(("Disk images", DISK_IMAGES)), "VHDX, RAW or VHD (Hyper-V)");
                     ui.add_space(4.0);
                     ui.checkbox(&mut r.copy_existing, "Copy the image into the VM (portable; the original stays untouched)");
                 });
@@ -1182,7 +1182,7 @@ impl CreateDialog {
         });
         if r.network == NetworkMode::Bridged {
             crate::bridge_ui::adapter_picker(ui, "create-bridge", &mut r.bridge_adapter);
-            if r.backend == BackendKind::Qemu || r.backend == BackendKind::HyperV {
+            if r.backend == BackendKind::HyperV {
                 ui.label(RichText::new("Bridged networking needs the native backend.").small().color(WEAK));
             }
         }
@@ -1197,7 +1197,7 @@ impl CreateDialog {
                     }
                 });
             });
-            ui.label(RichText::new("Automatic runs the VM natively on WHPX whenever it can.").small().color(WEAK));
+            ui.label(RichText::new("Automatic runs the VM on the native VMM (Hyper-V for GPU partitioning).").small().color(WEAK));
             if r.mode == BootMode::Firmware {
                 ui.add_space(4.0);
                 let mut gpu = r.gpu == GpuMode::Partition;
@@ -1251,7 +1251,7 @@ impl CreateDialog {
                 section(ui, "Format");
                 ui.add_enabled_ui(r.gpu != GpuMode::Partition, |ui| {
                     egui::ComboBox::from_id_salt("create-fmt").selected_text(r.disk_format.label()).show_ui(ui, |ui| {
-                        for f in DiskFormat::ALL {
+                        for f in &[DiskFormat::Vhdx, DiskFormat::Raw] {
                             ui.selectable_value(&mut r.disk_format, *f, f.label());
                         }
                     });
@@ -1260,7 +1260,7 @@ impl CreateDialog {
             }
             DiskChoice::Existing => {
                 section(ui, "Disk image");
-                file_field(ui, &mut r.existing, Some(("Disk images", DISK_IMAGES)), "VHDX, QCOW2, RAW, VMDK, VDI or VHD");
+                file_field(ui, &mut r.existing, Some(("Disk images", DISK_IMAGES)), "VHDX, RAW or VHD (Hyper-V)");
                 ui.checkbox(&mut r.copy_existing, "Copy the image into the VM (portable; the original stays untouched)");
             }
             DiskChoice::None => {

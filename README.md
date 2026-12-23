@@ -1,6 +1,6 @@
 # VirtualCraft
 
-VM management in Rust – with its **own hypervisor backend directly on the Windows Hypervisor Platform (WHPX)**, without QEMU: **Windows and Linux guests** via **UEFI or BIOS from installation ISOs** (OVMF and SeaBIOS are built in, BIOS-era systems such as Windows XP included) or Linux via direct kernel boot, with SATA/AHCI, IDE, virtio and **NAT networking**. QEMU can optionally serve as a second backend (later also KVM/HVF on Linux/macOS).
+VM management in Rust – with its **own VMM directly on the host hypervisor** (the Windows Hypervisor Platform, WHPX, today; KVM on Linux is next), no QEMU involved: **Windows and Linux guests** via **UEFI or BIOS from installation ISOs** (OVMF and SeaBIOS are built in, BIOS-era systems such as Windows XP included) or Linux via direct kernel boot, with SATA/AHCI, IDE, virtio and **NAT networking**. Hyper-V serves as a second backend for GPU partitioning.
 
 * `virtualcraft` – GUI with its own title bar (borderless window, dark design): VM list with live status, live preview with mouse/keyboard input, integrated serial console for CLI-only VMs, creation wizard, settings, import/export (also via drag & drop)
 * `virtualcraft-cli` – the same features on the command line, including an interactive console
@@ -84,11 +84,10 @@ apps/
   virtualcraft-vmm/    native VM process
 crates/
   vc-core/             VM model (vm.toml), bundles, library, .vcraft packages,
-                       backend trait, process/monitor control (QMP client)
-  vc-whpx/             native VMM on WHPX: FFI, guest memory, vCPUs, devices, Linux boot,
-                       ACPI tables, monitor server
+                       backend trait, process control (JSON monitor client)
+  vc-vmm/              native VMM: hypervisor layer (`hv`: traits + WHPX), guest memory, vCPUs,
+                       devices, Linux boot, ACPI tables, monitor server
   vc-disk/             disk images in pure Rust: VHDX (read/write/create, differencing chains), RAW
-  vc-qemu/             optional QEMU backend (WHPX/KVM/HVF/TCG)
   vc-hyperv/           Hyper-V backend (generation 2, GPU partitioning, Secure Boot/TPM)
   vc-tpm/              TPM 2.0 emulation (platform independent, used by the native VMM)
   vc-svga3d/           SVGA3D for the VMware adapter: guest-backed objects, DX contexts,
@@ -96,26 +95,26 @@ crates/
   vc-backends/         backend selection for GUI/CLI
 ```
 
-**Every running VM is its own process** that outlives the GUI and CLI. It offers a QMP-compatible JSON monitor
+**Every running VM is its own process** that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
 on `127.0.0.1` (status, pause, shutdown, screenshot, input) and the serial console over TCP. The credentials are
-stored in `<bundle>/.runtime/runtime.json`. This lets the GUI and CLI control native and QEMU VMs with the same
-code. A new backend (e.g. Hyper-V/WMI or libvirt) only has to implement `vc_core::Backend::start`.
+stored in `<bundle>/.runtime/runtime.json`. This lets the GUI and CLI control native and Hyper-V VMs with the same
+code. A new backend only has to implement `vc_core::Backend::start`.
 
-### Native VMM (vc-whpx)
+### Native VMM (vc-vmm)
 
 | Area | Implementation |
 |---|---|
-| Hypervisor | `WinHvPlatform.dll` / `WinHvEmulation.dll` (loaded dynamically), partition, memory mapping, vCPU threads |
-| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP via WHPX's APIC emulation, CPUID/MSR exits |
-| Timers | TSC/APIC frequency from WHPX (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time) |
-| Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT; for BIOS boots two cascaded 8259 PICs (with ELCR) whose output is injected into the boot CPU as ExtINT through WHPX's pending-event register and interrupt-window exits |
+| Hypervisor | `hv` traits (see below); WHPX: `WinHvPlatform.dll` / `WinHvEmulation.dll` (loaded dynamically), partition, memory mapping, vCPU threads |
+| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP via the hypervisor's local APIC emulation, CPUID changes (`hv::CpuidPatch`), MSR exits |
+| Timers | TSC/APIC frequency from the hypervisor (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time) |
+| Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT; for BIOS boots two cascaded 8259 PICs (with ELCR) whose output is injected into the boot CPU as ExtINT (WHPX: pending-event register and interrupt-window exits) |
 | ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects, `\_S5`, fixed power button – own AML generator; for BIOS guests ACPI 2.0 style tables (RSDP 1.0 + RSDT, FADT revision 3, `Processor` objects in `\_PR`) as Windows XP/2003 expect; SMBIOS 3.0 (system, chassis, CPUs, memory) |
 | Firmware | UEFI: OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`). BIOS: SeaBIOS from ROM below 4 GiB, aliased at 0xE0000, SeaVGABIOS as the VGA option ROM. Both get memory map, boot order, ACPI table loader and SMBIOS through `fw_cfg` (BIOS: with the DMA interface) |
 | Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window) or VMware SVGA II (`--video vmware`: Linux `vmwgfx` with screen targets and hardware cursor; the open-vm-tools of Fedora/Ubuntu adapt the guest resolution to the window via GuestRPC; Windows gets the same with the Guest Additions in `guest/windows`: display driver `vcdisp` + agent `vc-agent`; under UEFI the firmware screen is a ramfb; experimental `--accel3d`: SVGA3D DX10 contexts rendered with Direct3D 11 on the host GPU, see `docs/graphics-plan.md`), shared-memory display with dirty tracking, linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
-| Network | built-in NAT like QEMU's “user” network: DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
+| Network | built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP port forwards |
 | TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json` |
-| Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC via `WHvGetVirtualProcessorState`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
+| Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC – in the hypervisor's own format, see `HvVm::save_cpu`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
 
 ISO images are attached natively to an ATAPI DVD drive on the AHCI controller (BIOS: on the secondary IDE
@@ -126,14 +125,35 @@ guest. Graphical VMs have a USB tablet: the mouse pointer in the guest sits exac
 (Windows, Linux and OVMF ship the drivers). Until the guest has loaded its USB driver, a PS/2 mouse serves as a
 fallback.
 
-**Not native yet:** e1000e/RTL8139 (emulated as e1000), SMM, floppy drives,
+**Not native yet:** SMM, floppy drives,
 Secure Boot (the bundled OVMF has no Secure Boot; WHPX cannot run the SMM build),
-USB devices other than the tablet, UDP port forwards. Use the QEMU backend for these.
+USB devices other than the tablet, UDP port forwards.
+
+Older `vm.toml` files with options of the removed QEMU backend still load:
+the backend `qemu` becomes `auto`, the e1000e/RTL8139 cards an e1000, the Cirrus/VirtIO GPU adapters the standard VGA.
+QCOW2, VMDK and VDI images are no longer supported (convert them to VHDX or RAW first).
+
+### Hypervisor layer (`vc_vmm::hv`)
+
+The device model and the VM logic reach the host's virtualization API only through three traits, so a
+second hypervisor slots in without touching the devices:
+
+| Trait | Role |
+|---|---|
+| `Hypervisor` | one per host API: `probe()` (availability, TSC/APIC frequency), `create_vm(&VmOptions)` (vCPU count, CPUID changes) |
+| `HvVm` | one per VM, usable from any thread: map/unmap guest memory (`MapFlags`: RAM, ROM, dirty-tracked), query dirty pages, send interrupts to the local APICs (`Interrupt`, also from MSI messages), kick a vCPU, set registers (`Reg`/`RegValue`), save/restore a vCPU's complete state, hand out vCPU runners |
+| `HvVcpu` | one per vCPU thread: `run(&dyn ExitHandler)` runs the guest until the VM loop has to act (`VcpuExit::Continue`, `Halted`, `Shutdown`) |
+
+The VMM implements `ExitHandler`: port and MMIO accesses, the VMware backdoor, IOAPIC EOIs, the 8259 PIC's
+ExtINT and guest-time statistics. Each backend decodes its own exits – WHPX (`hv/whpx/`) runs MMIO and
+string I/O through `WinHvEmulation.dll`, KVM will get them pre-decoded from `kvm_run`. `hv::host()` picks the
+backend of the host. Saved VM states record the hypervisor and are only restored on the same one.
+`cargo run -p vc-vmm --example hello_guest` is a hypervisor-neutral smoke test.
 
 ### Hyper-V backend (GPU partitioning)
 
 With `backend = "hyperv"` (or `--backend hyperv`, or automatically with `--gpu partition`) a bundle runs as a
-generation 2 Hyper-V VM. This provides what WHPX does not:
+generation 2 Hyper-V VM. This provides what the native VMM does not:
 
 * **GPU-P** – a share of the host GPU for the guest (`Get-VMHostPartitionableGpu` must list the GPU). For
   Windows guests, VirtualCraft copies the host graphics driver into the guest before each start if needed
@@ -191,7 +211,7 @@ disks/disk0.vhdx            current state – changes since "Updated"
 Snapshots form a tree: restoring an older one and taking a new snapshot starts a branch. Deleting
 a snapshot merges its data into everything that builds on it, so no other state changes. The
 differencing disks are regular Windows VHDX files (parent locator with relative path), which the
-native backend and Hyper-V open directly; QEMU cannot run VMs with snapshots. Snapshots need VHDX
+native backend and Hyper-V open directly. Snapshots need VHDX
 disks inside the bundle.
 
 Snapshots of a **running** VM (native backend) are live: the VM pauses for about a second per GiB of used
@@ -232,10 +252,10 @@ the environment variable `VIRTUALCRAFT_HOME`.
 ```powershell
 cargo test --workspace
 # Test the native VMM directly (serial console on stdout):
-cargo run -p vc-whpx --example boot_linux -- <bzImage> <initrd> <seconds> "rdinit=/bin/sh"
+cargo run -p vc-vmm --example boot_linux -- <bzImage> <initrd> <seconds> "rdinit=/bin/sh"
 #   Environment variables: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2"
-cargo run -p vc-whpx --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.png [disk.vhdx|install.iso ...]
-cargo run -p vc-whpx --example boot_uefi -- bios - <seconds> shot.png [disk.vhdx|install.iso ...]   # SeaBIOS
+cargo run -p vc-vmm --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.png [disk.vhdx|install.iso ...]
+cargo run -p vc-vmm --example boot_uefi -- bios - <seconds> shot.png [disk.vhdx|install.iso ...]   # SeaBIOS
 #   .iso = DVD drive; VC_SATA, VC_NVME, VC_IDE, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (screenshot every n s),
 #   VC_BIOS_LOG shows SeaBIOS' debug console (port 0x402),
 #   VC_KEYS="5:spc;30:ret" (keys on a schedule), VC_KEYS_AFTER=<text> (schedule starts after serial output)
@@ -253,4 +273,4 @@ cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX int
 
 1. USB passthrough / more USB devices
 2. Secure Boot (OVMF build with Secure Boot, without SMM)
-3. KVM backend for Linux hosts (same device model as vc-whpx)
+3. KVM backend for Linux hosts: a second implementation of the `hv` traits (see “Hypervisor layer”)
