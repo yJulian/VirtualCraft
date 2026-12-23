@@ -2,8 +2,10 @@
 //!
 //! Windows ships `storahci.sys`, OVMF `AtaAtapiPassThruDxe` and Linux
 //! `ahci`, so this is the storage path for guests without virtio drivers.
-//! Commands are executed synchronously when the guest sets `PxCI`; data
-//! moves through the command table's PRDT. No NCQ, no port multipliers.
+//! Setting `PxCI` hands the command (FIS, PRDT) to the drive's I/O thread
+//! ([`crate::blkio`]), which executes it, moves the data through the PRDT
+//! and queues the completion; FIS, `PxCI` and the interrupt are updated
+//! under the controller's lock. No NCQ, no port multipliers.
 
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +13,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use crate::ata::{AtaCommand, AtaDrive, DriveKind, STATUS_ERR, STATUS_OK};
+use crate::blkio::{self, IoQueue, Quiesce};
 use crate::bus::{read_le, write_le, IrqLine};
 use crate::devices::ioapic::IoApic;
 use crate::memory::GuestMemory;
@@ -50,9 +53,33 @@ const FIS_PIO_SETUP: u8 = 0x5F;
 /// Upper bound for one command's transfer (PRDT allows 4 MiB per entry).
 const MAX_TRANSFER: usize = 32 << 20;
 
+/// A command handed to a port's I/O thread.
+struct SlotJob {
+    slot: u32,
+    header: u64,
+    cmd: AtaCommand,
+    acmd: [u8; 16],
+    prdt: Vec<(u64, usize)>,
+}
+
+/// What the I/O thread reports back for a command slot.
+struct SlotDone {
+    slot: u32,
+    status: u8,
+    error: u8,
+    lba: u64,
+    count: u16,
+    pio: bool,
+    transferred: usize,
+}
+
 #[derive(Default)]
 struct Port {
-    drive: Option<AtaDrive>,
+    drive: Option<Arc<Mutex<AtaDrive>>>,
+    io: Option<IoQueue<SlotJob, SlotDone>>,
+    /// Slots handed to the I/O thread and not completed yet (always 0 in
+    /// a saved state: pausing drains the thread).
+    busy: u32,
     clb: u64,
     fb: u64,
     is: u32,
@@ -77,11 +104,22 @@ impl Port {
         }
     }
 
+    /// Waits for the commands in flight and drops their completions (the
+    /// port is being stopped or reset).
+    fn abandon_commands(&mut self) {
+        if let Some(io) = &self.io {
+            io.wait_idle();
+            io.take_done();
+        }
+        self.busy = 0;
+    }
+
     /// COMRESET / power-on: device reports its signature again.
     fn reset_device(&mut self) {
+        self.abandon_commands();
         match &self.drive {
             Some(d) => {
-                self.sig = d.signature();
+                self.sig = d.lock().unwrap().signature();
                 self.tfd = STATUS_OK as u32;
                 self.sig_fis_pending = true;
             }
@@ -121,10 +159,13 @@ impl Ahci {
         cfg.add_bar(ABAR, BarSpec { kind: BarKind::Mem32, size: ABAR_SIZE, prefetchable: false });
         let msi_cap = cfg.add_msi_capability();
         let mut ports: Vec<Port> = (0..MAX_PORTS).map(|_| Port::default()).collect();
-        for (port, drive) in ports.iter_mut().zip(drives) {
+        for (i, (port, drive)) in ports.iter_mut().zip(drives).enumerate() {
             if drive.kind() == DriveKind::Cdrom {
                 port.cmd |= CMD_ATAPI;
             }
+            let drive = Arc::new(Mutex::new(drive));
+            let (d, mem) = (drive.clone(), mem.clone());
+            port.io = Some(IoQueue::spawn(&format!("ahci-p{i}"), move |job: SlotJob| run_slot(&d, &mem, i, job)));
             port.drive = Some(drive);
         }
         for p in &mut ports {
@@ -194,10 +235,66 @@ impl Ahci {
     fn reset_hba(&mut self) {
         self.ghc = GHC_AE;
         for p in &mut self.ports {
+            p.abandon_commands();
             let atapi = p.cmd & CMD_ATAPI;
-            let drive = p.drive.take();
-            *p = Port { drive, cmd: atapi, ..Port::default() };
+            let (drive, io) = (p.drive.take(), p.io.take());
+            *p = Port { drive, io, cmd: atapi, ..Port::default() };
             p.reset_device();
+        }
+        self.update_irq();
+    }
+
+    /// Lets the ports' I/O threads deliver completions into the shared
+    /// controller.
+    pub fn bind(dev: &Arc<Mutex<Ahci>>) {
+        let ahci = dev.lock().unwrap();
+        for (i, p) in ahci.ports.iter().enumerate() {
+            if let Some(io) = &p.io {
+                let weak = Arc::downgrade(dev);
+                io.set_hook(move |block| blkio::deliver(&weak, block, |d| d.complete(i)));
+            }
+        }
+    }
+
+    /// Drains the drives' commands when the VM pauses.
+    pub fn quiesce(&self) -> Vec<Arc<dyn Quiesce>> {
+        self.ports.iter().filter_map(|p| p.io.as_ref().map(IoQueue::quiesce)).collect()
+    }
+
+    /// Reports finished commands of `port`: FIS, task file, `PxCI`, interrupt.
+    fn complete(&mut self, port: usize) {
+        let Some(io) = &self.ports[port].io else { return };
+        let done = io.take_done();
+        if done.is_empty() {
+            return;
+        }
+        for d in done {
+            let bit = 1 << d.slot;
+            if self.ports[port].busy & bit == 0 {
+                continue; // abandoned (port stopped or reset meanwhile)
+            }
+            let mut bits = IS_DHRS;
+            if d.pio {
+                let mut f = [0u8; 20];
+                f[0] = FIS_PIO_SETUP;
+                f[1] = 0x40 | 0x20; // interrupt, device to host
+                f[2] = d.status;
+                f[3] = d.error;
+                f[15] = d.status;
+                f[16..18].copy_from_slice(&(d.transferred.min(0xFFFF) as u16).to_le_bytes());
+                self.write_fis(port, 0x20, &f);
+                bits |= IS_PSS;
+            }
+            let fis = Self::d2h_fis(d.status, d.error, d.lba, d.count, true);
+            self.write_fis(port, 0x40, &fis);
+            let p = &mut self.ports[port];
+            p.tfd = (d.error as u32) << 8 | d.status as u32;
+            if d.status & STATUS_ERR != 0 {
+                bits |= IS_TFES;
+            }
+            p.busy &= !bit;
+            p.ci &= !bit;
+            p.is |= bits;
         }
         self.update_irq();
     }
@@ -240,28 +337,42 @@ impl Ahci {
         self.raise(port, IS_DHRS);
     }
 
+    /// Hands every newly issued slot to the I/O thread (lowest slot first).
     fn process_commands(&mut self, port: usize) {
-        while self.ports[port].cmd & CMD_ST != 0 && self.ports[port].ci != 0 {
-            let slot = self.ports[port].ci.trailing_zeros();
-            self.execute_slot(port, slot);
-            self.ports[port].ci &= !(1 << slot);
+        loop {
+            let p = &self.ports[port];
+            let pending = p.ci & !p.busy;
+            if p.cmd & CMD_ST == 0 || pending == 0 {
+                return;
+            }
+            let slot = pending.trailing_zeros();
+            match self.prepare_slot(port, slot) {
+                Some(job) => {
+                    let p = &mut self.ports[port];
+                    p.busy |= 1 << slot;
+                    p.io.as_ref().expect("port with a drive has an I/O thread").submit(job);
+                }
+                // Nothing to run (or done already): the slot is free again.
+                None => self.ports[port].ci &= !(1 << slot),
+            }
         }
     }
 
-    fn execute_slot(&mut self, port: usize, slot: u32) {
-        let mem = self.mem.clone();
+    /// Reads the command header, FIS and PRDT of `slot`. Returns the job for
+    /// the I/O thread; `None` for malformed slots and device control FISes
+    /// (handled here).
+    fn prepare_slot(&mut self, port: usize, slot: u32) -> Option<SlotJob> {
+        let mem = &self.mem;
         let header = self.ports[port].clb + slot as u64 * 32;
         let mut h = [0u8; 16];
-        if mem.read(header, &mut h).is_err() {
-            return;
-        }
+        mem.read(header, &mut h).ok()?;
         let dw0 = u32::from_le_bytes(h[0..4].try_into().unwrap());
         let prdtl = (dw0 >> 16) as usize;
         let ctba = u64::from_le_bytes(h[8..16].try_into().unwrap()) & !0x7F;
         let mut cfis = [0u8; 64];
         let mut acmd = [0u8; 16];
         if mem.read(ctba, &mut cfis).is_err() || mem.read(ctba + 0x40, &mut acmd).is_err() {
-            return;
+            return None;
         }
         let mut prdt = Vec::with_capacity(prdtl);
         for i in 0..prdtl {
@@ -275,7 +386,7 @@ impl Ahci {
         }
 
         if cfis[0] != FIS_REG_H2D {
-            return;
+            return None;
         }
         if cfis[1] & 0x80 == 0 {
             // Device control update: releasing SRST makes the device send
@@ -284,8 +395,9 @@ impl Ahci {
                 self.ports[port].reset_device();
                 self.send_signature(port);
             }
-            return;
+            return None;
         }
+        self.ports[port].drive.as_ref()?;
         let cmd = AtaCommand {
             command: cfis[2],
             features: cfis[3] as u16 | (cfis[11] as u16) << 8,
@@ -298,52 +410,7 @@ impl Ahci {
             device: cfis[7],
             count: cfis[12] as u16 | (cfis[13] as u16) << 8,
         };
-        let Some(drive) = self.ports[port].drive.as_mut() else { return };
-        let mut fetch = |len: usize| gather(&mem, &prdt, len.min(MAX_TRANSFER));
-        let result = drive.execute(&cmd, &acmd, &mut fetch);
-        if trace_enabled() {
-            eprintln!(
-                "[ahci] {:>9.3} p{port} s{slot} cmd {:#04x} feat {:#x} lba {} cnt {} pkt {:02x?} -> st {:#x} err {:#x} len {} prd {}",
-                trace_clock(),
-                cmd.command,
-                cmd.features,
-                cmd.lba,
-                cmd.count,
-                &acmd[..if cmd.command == 0xA0 { 12 } else { 0 }],
-                result.status,
-                result.error,
-                result.data.len(),
-                prdt.iter().map(|e| e.1).sum::<usize>()
-            );
-        }
-
-        let transferred = if result.data.is_empty() {
-            // writes report the PRDT size they consumed
-            if result.status & STATUS_ERR == 0 { prdt.iter().map(|e| e.1).sum::<usize>() } else { 0 }
-        } else {
-            scatter(&mem, &prdt, &result.data)
-        };
-        let _ = mem.write_u32(header + 4, transferred as u32);
-
-        let mut bits = IS_DHRS;
-        if result.pio {
-            let mut f = [0u8; 20];
-            f[0] = FIS_PIO_SETUP;
-            f[1] = 0x40 | 0x20; // interrupt, device to host
-            f[2] = result.status;
-            f[3] = result.error;
-            f[15] = result.status;
-            f[16..18].copy_from_slice(&(transferred.min(0xFFFF) as u16).to_le_bytes());
-            self.write_fis(port, 0x20, &f);
-            bits |= IS_PSS;
-        }
-        let fis = Self::d2h_fis(result.status, result.error, result.lba, result.count, true);
-        self.write_fis(port, 0x40, &fis);
-        self.ports[port].tfd = (result.error as u32) << 8 | result.status as u32;
-        if result.status & STATUS_ERR != 0 {
-            bits |= IS_TFES;
-        }
-        self.raise(port, bits);
+        Some(SlotJob { slot, header, cmd, acmd, prdt })
     }
 
     fn port_read(&self, port: usize, off: u64) -> u32 {
@@ -401,6 +468,7 @@ impl Ahci {
                     p.tfd &= !0x88; // clear BSY and DRQ
                 }
                 if old & CMD_ST != 0 && p.cmd & CMD_ST == 0 {
+                    p.abandon_commands();
                     p.ci = 0;
                     p.sact = 0;
                 }
@@ -486,6 +554,45 @@ fn trace_clock() -> f64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
+/// Executes one command on the I/O thread of `port`: the drive does the
+/// image I/O, the data moves through the PRDT, PRDBC is updated.
+fn run_slot(drive: &Mutex<AtaDrive>, mem: &GuestMemory, port: usize, job: SlotJob) -> SlotDone {
+    let SlotJob { slot, header, cmd, acmd, prdt } = job;
+    let mut fetch = |len: usize| gather(mem, &prdt, len.min(MAX_TRANSFER));
+    let result = drive.lock().unwrap().execute(&cmd, &acmd, &mut fetch);
+    if trace_enabled() {
+        eprintln!(
+            "[ahci] {:>9.3} p{port} s{slot} cmd {:#04x} feat {:#x} lba {} cnt {} pkt {:02x?} -> st {:#x} err {:#x} len {} prd {}",
+            trace_clock(),
+            cmd.command,
+            cmd.features,
+            cmd.lba,
+            cmd.count,
+            &acmd[..if cmd.command == 0xA0 { 12 } else { 0 }],
+            result.status,
+            result.error,
+            result.data.len(),
+            prdt.iter().map(|e| e.1).sum::<usize>()
+        );
+    }
+    let transferred = if result.data.is_empty() {
+        // writes report the PRDT size they consumed
+        if result.status & STATUS_ERR == 0 { prdt.iter().map(|e| e.1).sum::<usize>() } else { 0 }
+    } else {
+        scatter(mem, &prdt, &result.data)
+    };
+    let _ = mem.write_u32(header + 4, transferred as u32);
+    SlotDone {
+        slot,
+        status: result.status,
+        error: result.error,
+        lba: result.lba,
+        count: result.count,
+        pio: result.pio,
+        transferred,
+    }
+}
+
 /// Collects `len` bytes from the PRDT buffers.
 fn gather(mem: &GuestMemory, prdt: &[(u64, usize)], len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
@@ -534,7 +641,7 @@ impl PciDevice for Ahci {
             .iter()
             .map(|p| {
                 let mut s = save_fields!(p; clb, fb, is, ie, cmd, tfd, sig, sctl, serr, sact, ci, sig_fis_pending);
-                s["drive"] = p.drive.as_ref().map_or(Value::Null, AtaDrive::save_state);
+                s["drive"] = p.drive.as_ref().map_or(Value::Null, |d| d.lock().unwrap().save_state());
                 s
             })
             .collect();
@@ -552,7 +659,7 @@ impl PciDevice for Ahci {
         for (p, ps) in self.ports.iter_mut().zip(&ports) {
             load_fields!(p, ps; clb, fb, is, ie, cmd, tfd, sig, sctl, serr, sact, ci, sig_fis_pending);
             match (&mut p.drive, &ps["drive"]) {
-                (Some(d), v) if !v.is_null() => d.restore_state(v)?,
+                (Some(d), v) if !v.is_null() => d.lock().unwrap().restore_state(v)?,
                 (None, Value::Null) => {}
                 _ => bail!("the VM state's SATA drives do not match the VM"),
             }

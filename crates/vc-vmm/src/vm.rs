@@ -23,6 +23,7 @@ use crate::ahci::{self, Ahci};
 use crate::nvme::Nvme;
 use crate::tpm::{TpmCrb, TPM_CRB_BASE, TPM_CRB_SIZE};
 use crate::ata::{AtaDrive, DriveKind};
+use crate::blkio::Quiesce;
 use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
 use crate::bus::{Bus, IrqLine};
 use crate::devices::i8042::{self, I8042};
@@ -299,6 +300,8 @@ pub struct Vm {
     pub(crate) shared: Arc<Shared>,
     /// Writable disks, which a live snapshot closes and reopens.
     pub(crate) disks: Vec<(DiskSpec, DiskSlot)>,
+    /// Disk I/O threads (AHCI ports, NVMe, virtio-blk).
+    disk_io: Vec<Arc<dyn Quiesce>>,
     serial: Arc<Mutex<Serial>>,
     i8042: Arc<Mutex<I8042>>,
     pm: Arc<Mutex<AcpiPm>>,
@@ -517,6 +520,8 @@ impl Vm {
         // the ports of one AHCI controller. Boot order follows `spec.disks`.
         let mut boot_order = String::new();
         let mut writable_disks = Vec::new();
+        // I/O threads of the disk controllers, drained when the VM pauses.
+        let mut disk_io: Vec<Arc<dyn Quiesce>> = Vec::new();
         let mut sata = Vec::new();
         let mut cd_media = Vec::new();
         // IDE: primary master/slave, secondary master/slave
@@ -567,18 +572,25 @@ impl Vm {
                 nvme_count += 1;
                 let serial = format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]);
                 let nvme = Nvme::new(image, serial, mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(slot, 0));
-                slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(nvme)) });
+                disk_io.push(nvme.quiesce());
+                let nvme = Arc::new(Mutex::new(nvme));
+                Nvme::bind(&nvme);
+                slots.push(PciSlot { devfn: slot << 3, dev: nvme });
                 boot_order.push_str(&format!("/pci@i0cf8/pci1b36,10@{slot:x}/namespace@1,0\n"));
             } else {
                 let slot = virtio_slot;
                 virtio_slot += 1;
-                let transport = VirtioPci::new(
-                    Box::new(Block::new(image, format!("vcraft-disk{i}"))),
+                let block = Block::new(image, format!("vcraft-disk{i}"), mem.clone());
+                let binder = block.binder();
+                disk_io.push(block.quiesce());
+                let transport = Arc::new(Mutex::new(VirtioPci::new(
+                    Box::new(block),
                     mem.clone(),
                     hv.clone(),
                     Some((ioapic.clone(), pci::intx_gsi(slot, 0))),
-                );
-                slots.push(PciSlot { devfn: slot << 3, dev: Arc::new(Mutex::new(transport)) });
+                )));
+                binder.bind(&transport);
+                slots.push(PciSlot { devfn: slot << 3, dev: transport });
                 boot_order.push_str(&format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
             }
         }
@@ -611,7 +623,10 @@ impl Vm {
             // Firmware boots always find a SATA controller (like real boards),
             // even without drives.
             let ahci = Ahci::new(sata, mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(SLOT_AHCI, 0));
-            slots.push(PciSlot { devfn: SLOT_AHCI << 3, dev: Arc::new(Mutex::new(ahci)) });
+            disk_io.extend(ahci.quiesce());
+            let ahci = Arc::new(Mutex::new(ahci));
+            Ahci::bind(&ahci);
+            slots.push(PciSlot { devfn: SLOT_AHCI << 3, dev: ahci });
         }
         if bios || ide_drives.iter().any(Option::is_some) {
             // The PIIX3's IDE function (00:01.1) at the legacy ports.
@@ -814,6 +829,7 @@ impl Vm {
             _net: net,
             shared,
             disks: writable_disks,
+            disk_io,
             serial,
             i8042,
             pm,
@@ -899,6 +915,8 @@ impl Vm {
         for t in threads {
             let _ = t.join();
         }
+        // Writes the guest issued before it stopped reach the images.
+        self.drain_disks();
         if let Some(f) = &self.flash {
             f.lock().unwrap().persist();
         }
@@ -925,8 +943,17 @@ impl Vm {
         }
     }
 
+    /// Finishes every disk request in flight and delivers its completion,
+    /// so device state, guest memory and disk files agree (snapshots).
+    pub(crate) fn drain_disks(&self) {
+        for q in &self.disk_io {
+            q.drain();
+        }
+    }
+
     /// Pauses and waits until every vCPU has left the hypervisor (needed
-    /// before reading processor state). Returns whether the VM was running.
+    /// before reading processor state) and the disks are idle. Returns
+    /// whether the VM was running.
     pub fn pause_sync(&self) -> Result<bool> {
         let was_running = self.state() == RunState::Running;
         self.pause();
@@ -934,7 +961,11 @@ impl Vm {
         loop {
             match st.run {
                 RunState::Stopping => anyhow::bail!("the VM is shutting down"),
-                RunState::Paused if st.parked >= st.alive => return Ok(was_running),
+                RunState::Paused if st.parked >= st.alive => {
+                    drop(st);
+                    self.drain_disks();
+                    return Ok(was_running);
+                }
                 RunState::Running => anyhow::bail!("the VM was resumed meanwhile"),
                 RunState::Paused => {
                     st = self.shared.control.cv.wait_timeout(st, std::time::Duration::from_millis(100)).unwrap().0;

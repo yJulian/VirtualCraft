@@ -261,6 +261,13 @@ pub struct VhdxDisk {
     file_guid_refreshed: bool,
     data_guid_refreshed: bool,
     file_end: u64,
+    /// Fixed disk (`LeaveBlocksAllocated`): discards only write zeros.
+    leave_allocated: bool,
+    /// Payload space of discarded blocks. It becomes reusable once the BAT
+    /// change that released it is on disk (next flush): before that, a crash
+    /// could leave the old entry pointing at another block's new data.
+    freed: Vec<u64>,
+    reusable: Vec<u64>,
 }
 
 /// Information about a VHDX file (for `info` style output).
@@ -361,6 +368,7 @@ impl VhdxDisk {
         let params = item(&items, FILE_PARAMETERS_GUID).context("VHDX: FileParameters missing")?;
         let block_size = le32(params, 0) as u64;
         let has_parent = le32(params, 4) & HAS_PARENT != 0;
+        let leave_allocated = le32(params, 4) & 1 != 0;
         let virtual_size = le64(item(&items, VIRTUAL_DISK_SIZE_GUID).context("VHDX: size missing")?, 0);
         let logical_sector_size = le32(item(&items, LOGICAL_SECTOR_GUID).context("VHDX: sector size missing")?, 0);
         let physical_sector_size = item(&items, PHYSICAL_SECTOR_GUID).map_or(4096, |d| le32(d, 0));
@@ -435,6 +443,9 @@ impl VhdxDisk {
             file_guid_refreshed: false,
             data_guid_refreshed: false,
             file_end,
+            leave_allocated,
+            freed: Vec::new(),
+            reusable: Vec::new(),
         })
     }
 
@@ -513,12 +524,54 @@ impl VhdxDisk {
         Ok(())
     }
 
-    /// Reserves space for one payload block at the end of the file.
-    fn allocate_space(&mut self) -> Result<u64> {
+    /// Reserves space for one payload block: released space of discarded
+    /// blocks first, else at the end of the file. Returns the offset and
+    /// whether the space is fresh (reads as zeros); reused space still holds
+    /// old data that the caller must overwrite.
+    fn allocate_space(&mut self) -> Result<(u64, bool)> {
+        if let Some(offset) = self.reusable.pop() {
+            return Ok((offset, false));
+        }
         let offset = self.file_end;
         self.file.set_len(offset + self.block_size)?;
         self.file_end = offset + self.block_size;
-        Ok(offset)
+        Ok((offset, true))
+    }
+
+    /// Writes zeros into the file (filling reused payload space).
+    fn zero_file_range(&mut self, offset: u64, len: u64) -> Result<()> {
+        let zeros = vec![0u8; len.min(MB) as usize];
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(MB) as usize;
+            write_all_at(&mut self.file, offset + done, &zeros[..n])?;
+            done += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Releases the payload of a whole block: it reads as zeros from now on
+    /// (`PAYLOAD_BLOCK_ZERO`, which also hides the parent's data in a
+    /// differencing disk); its file space is reused after the next flush.
+    fn release_block(&mut self, block: u64) -> Result<()> {
+        let (state, file_off) = self.payload_state(block);
+        let idx = self.bat_index(block);
+        write_all_at(&mut self.file, self.bat_offset + idx as u64 * 8, &PAYLOAD_ZERO.to_le_bytes())?;
+        self.bat[idx] = PAYLOAD_ZERO;
+        if matches!(state, PAYLOAD_FULLY_PRESENT | PAYLOAD_PARTIALLY_PRESENT) && file_off != 0 {
+            self.freed.push(file_off);
+        }
+        Ok(())
+    }
+
+    /// The block reads as zeros without consulting anything below.
+    fn block_reads_zero(&self, block: u64) -> bool {
+        match self.payload_state(block).0 {
+            PAYLOAD_ZERO => true,
+            PAYLOAD_FULLY_PRESENT | PAYLOAD_PARTIALLY_PRESENT => false,
+            // Not present / undefined / unmapped: whatever is below.
+            _ => self.parent.is_none(),
+        }
     }
 
     /// Marks `block` as fully present at `offset` (after its data is written).
@@ -536,8 +589,8 @@ impl VhdxDisk {
         let (start, len) = self.block_range(block);
         let mut view = vec![0u8; len as usize];
         self.read_at(start, &mut view)?;
-        let offset = self.allocate_space()?;
-        if view.iter().any(|&b| b != 0) {
+        let (offset, fresh) = self.allocate_space()?;
+        if !fresh || view.iter().any(|&b| b != 0) {
             write_all_at(&mut self.file, offset, &view)?;
         }
         self.commit_block(block, offset)?;
@@ -659,7 +712,7 @@ impl DiskImage for VhdxDisk {
                 (PAYLOAD_FULLY_PRESENT, off) => off,
                 (state, _) => {
                     let below_is_zero = self.parent.is_none() && state != PAYLOAD_PARTIALLY_PRESENT;
-                    if below_is_zero && data[..n].iter().all(|&b| b == 0) {
+                    if self.block_reads_zero(block) && data[..n].iter().all(|&b| b == 0) {
                         // Writing zeros into a block that reads as zeros: nothing to do.
                         data = &data[n..];
                         offset += n as u64;
@@ -668,7 +721,12 @@ impl DiskImage for VhdxDisk {
                     let whole_block = in_block == 0 && n as u64 == self.block_range(block).1;
                     if below_is_zero || whole_block || state == PAYLOAD_ZERO {
                         // New space reads as zeros; the write fills in the rest.
-                        let off = self.allocate_space()?;
+                        let (off, fresh) = self.allocate_space()?;
+                        if !fresh {
+                            let len = self.block_range(block).1;
+                            self.zero_file_range(off, in_block)?;
+                            self.zero_file_range(off + in_block + n as u64, len - in_block - n as u64)?;
+                        }
                         write_all_at(&mut self.file, off + in_block, &data[..n])?;
                         self.commit_block(block, off)?;
                         data = &data[n..];
@@ -688,11 +746,47 @@ impl DiskImage for VhdxDisk {
 
     fn flush(&mut self) -> Result<()> {
         self.file.sync_data()?;
+        // The BAT entries that released this space are durable now.
+        self.reusable.append(&mut self.freed);
         Ok(())
     }
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Whole blocks become `PAYLOAD_BLOCK_ZERO` (their space is reused for
+    /// later allocations); parts of blocks are zeroed, unless they read as
+    /// zeros already. Fixed disks keep every block and are zeroed.
+    fn discard(&mut self, mut offset: u64, len: u64) -> Result<()> {
+        if self.read_only {
+            bail!("disk is read-only");
+        }
+        self.check_range(offset, len.try_into().unwrap_or(usize::MAX))?;
+        let end = offset + len;
+        while offset < end {
+            let block = offset / self.block_size;
+            let (start, block_len) = self.block_range(block);
+            let n = (start + block_len).min(end) - offset;
+            if self.block_reads_zero(block) {
+                // nothing to do
+            } else if self.leave_allocated || n < block_len {
+                self.write_zeroes(offset, n)?;
+            } else {
+                self.refresh_headers(true)?;
+                self.release_block(block)?;
+            }
+            offset += n;
+        }
+        Ok(())
+    }
+
+    fn discard_granularity(&self) -> u64 {
+        if self.leave_allocated {
+            4096
+        } else {
+            self.block_size
+        }
     }
 
     /// False only when the range certainly reads as zeros (not allocated in
@@ -1133,6 +1227,80 @@ mod tests {
         create_differencing(&child, &base).unwrap();
         write(&base, 0, b"changed");
         assert!(VhdxDisk::open(&child, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discard_releases_blocks_and_reuses_space() {
+        let dir = temp_dir();
+        let path = dir.join("d.vhdx");
+        create_dynamic(&path, 100 * MB, DEFAULT_BLOCK_SIZE).unwrap();
+        let file_len = |p: &Path| std::fs::metadata(p).unwrap().len();
+        {
+            let mut d = VhdxDisk::open(&path, false).unwrap();
+            d.write_at(0, &pattern(70 * MB as usize, 7)).unwrap(); // blocks 0, 1, 2
+            d.flush().unwrap();
+            assert_eq!(d.info().allocated_blocks, 3);
+            // Block 1 whole, plus a piece of block 2.
+            d.discard(32 * MB, 33 * MB).unwrap();
+            assert_eq!(d.info().allocated_blocks, 2);
+            let mut buf = vec![0xFFu8; 34 * MB as usize];
+            d.read_at(32 * MB, &mut buf).unwrap();
+            assert!(buf[..33 * MB as usize].iter().all(|&b| b == 0));
+            assert_eq!(&buf[33 * MB as usize..], &pattern(70 * MB as usize, 7)[65 * MB as usize..66 * MB as usize]);
+            // Discarding what reads as zeros already changes nothing.
+            d.discard(90 * MB, 10 * MB).unwrap();
+            assert_eq!(d.info().allocated_blocks, 2);
+            d.flush().unwrap();
+        }
+        // Persistent; the freed space is reused (the file does not grow) and
+        // a partial write into it does not expose the old data.
+        assert!(read(&path, 32 * MB, 32 * MB as usize).iter().all(|&b| b == 0));
+        let before = file_len(&path);
+        {
+            let mut d = VhdxDisk::open(&path, false).unwrap();
+            d.discard(0, 32 * MB).unwrap();
+            d.flush().unwrap();
+            d.write_at(96 * MB + 512, &pattern(512, 3)).unwrap();
+            d.flush().unwrap();
+        }
+        assert_eq!(file_len(&path), before);
+        let got = read(&path, 96 * MB, 4 * MB as usize);
+        let mut expected = vec![0u8; 4 * MB as usize];
+        expected[512..1024].copy_from_slice(&pattern(512, 3));
+        assert_eq!(got, expected);
+        assert!(read(&path, 0, 32 * MB as usize).iter().all(|&b| b == 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discard_in_child_hides_parent() {
+        let dir = temp_dir();
+        let (base, child) = (dir.join("base.vhdx"), dir.join("child.vhdx"));
+        create_dynamic(&base, 16 * MB, DEFAULT_BLOCK_SIZE).unwrap();
+        let data = pattern(16 * MB as usize, 1);
+        write(&base, 0, &data);
+        create_differencing(&child, &base).unwrap();
+        {
+            let mut d = VhdxDisk::open(&child, false).unwrap();
+            // Whole 2 MiB blocks 1 and 2 (never written in the child), a piece
+            // of block 5 and an already copied block 6.
+            d.write_at(12 * MB, &pattern(4096, 2)).unwrap();
+            d.discard(2 * MB, 4 * MB).unwrap();
+            d.discard(10 * MB + 4096, 8192).unwrap();
+            d.discard(12 * MB, 2 * MB).unwrap();
+            d.flush().unwrap();
+        }
+        let mut expected = data.clone();
+        expected[2 * MB as usize..6 * MB as usize].fill(0);
+        expected[10 * MB as usize + 4096..10 * MB as usize + 12288].fill(0);
+        expected[12 * MB as usize..14 * MB as usize].fill(0);
+        assert_eq!(read(&child, 0, 16 * MB as usize), expected);
+        assert_eq!(read(&base, 0, 16 * MB as usize), data, "parent unchanged");
+        // Merging the parent in keeps the discarded ranges zero.
+        merge_parent_into(&child).unwrap();
+        std::fs::remove_file(&base).unwrap();
+        assert_eq!(read(&child, 0, 16 * MB as usize), expected);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

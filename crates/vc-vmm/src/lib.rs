@@ -36,6 +36,7 @@ mod acpi;
 mod ahci;
 mod aml;
 mod balloon_auto;
+mod blkio;
 mod ata;
 #[cfg(windows)]
 mod audio_in;

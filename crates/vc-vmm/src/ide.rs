@@ -255,8 +255,8 @@ impl Channel {
                 self.set_status(ST_READY | ST_DRQ, 0);
                 self.xfer = Transfer::Packet { cmd, packet: Vec::with_capacity(12) };
             }
-            // DMA reads and writes
-            (DriveKind::Disk, 0xC8 | 0xC9 | 0x25 | 0xCA | 0xCB | 0x35) => {
+            // DMA reads and writes, DATA SET MANAGEMENT (TRIM ranges by DMA)
+            (DriveKind::Disk, 0xC8 | 0xC9 | 0x25 | 0xCA | 0xCB | 0x35 | 0x06) => {
                 // Runs once the bus master is started (see `IdePort`).
                 self.set_status(ST_READY | ST_DRQ, 0);
                 self.xfer = Transfer::Dma { cmd, packet: Vec::new() };
@@ -566,7 +566,7 @@ impl Ide {
         if cmd.command == 0xA0 {
             c.tf.nsector = IREASON_IO | IREASON_COD;
         }
-        let ext = matches!(cmd.command, 0x25 | 0x35);
+        let ext = matches!(cmd.command, 0x25 | 0x35 | 0x06);
         c.finish(&result, ext);
     }
 

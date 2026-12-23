@@ -21,11 +21,17 @@ pub(crate) struct DiskSlot {
     image: Arc<Mutex<Option<Box<dyn DiskImage>>>>,
     size: u64,
     read_only: bool,
+    granularity: u64,
 }
 
 impl DiskSlot {
     pub fn new(image: Box<dyn DiskImage>) -> Self {
-        DiskSlot { size: image.size(), read_only: image.is_read_only(), image: Arc::new(Mutex::new(Some(image))) }
+        DiskSlot {
+            size: image.size(),
+            read_only: image.is_read_only(),
+            granularity: image.discard_granularity(),
+            image: Arc::new(Mutex::new(Some(image))),
+        }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut dyn DiskImage) -> Result<T>) -> Result<T> {
@@ -56,6 +62,18 @@ impl DiskImage for DiskSlot {
     fn is_read_only(&self) -> bool {
         self.read_only
     }
+
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.with(|d| d.discard(offset, len))
+    }
+
+    fn write_zeroes(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.with(|d| d.write_zeroes(offset, len))
+    }
+
+    fn discard_granularity(&self) -> u64 {
+        self.granularity
+    }
 }
 
 impl Vm {
@@ -85,6 +103,9 @@ impl Vm {
     /// Writes devices, processors and memory to `path`. The VM must be
     /// paused with [`Vm::pause_sync`].
     pub fn save_state(&self, path: &Path) -> Result<()> {
+        // Normally drained by pause_sync already; no request may be in
+        // flight while the device locks are held below.
+        self.drain_disks();
         let s = &self.shared;
         if let Some(f) = &self.flash {
             f.lock().unwrap().persist();
@@ -225,6 +246,7 @@ impl Vm {
 
     /// Flushes and closes the writable disk images (the VM must be paused).
     pub fn release_disks(&self) -> Result<()> {
+        self.drain_disks();
         for (spec, slot) in &self.disks {
             let mut image = slot.image.lock().unwrap();
             if let Some(d) = image.as_mut() {
