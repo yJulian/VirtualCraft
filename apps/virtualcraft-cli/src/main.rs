@@ -112,6 +112,9 @@ enum Command {
         vm: String,
         #[arg(short, long)]
         output: PathBuf,
+        /// Monitor to capture (1 = the first)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4))]
+        monitor: u32,
     },
     /// Shows the logs of a VM
     Log {
@@ -1206,8 +1209,8 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Console { vm } => console::attach(&lib.find(&vm)?)?,
-        Command::Screenshot { vm, output } => {
-            runtime::screenshot(&lib.find(&vm)?, &output)?;
+        Command::Screenshot { vm, output, monitor } => {
+            runtime::screenshot_screen(&lib.find(&vm)?, monitor as usize - 1, &output)?;
             println!("Saved: {}", output.display());
         }
         Command::Log { vm, serial } => {
