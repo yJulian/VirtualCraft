@@ -15,6 +15,8 @@
 //!   An I/O exit is only complete once KVM_RUN is entered again, so
 //!   [`HvVcpu::run`] re-enters right away after one; a kick then makes that
 //!   KVM_RUN finish the instruction and return before running the guest.
+//! * `CLI; HLT` never leaves KVM_RUN (in-kernel local APIC); a once-a-second
+//!   kick of vCPU 0 finds it and reports [`VcpuExit::Halted`] like WHPX.
 //! * User-mode calls of the VMware backdoor (guest tools) are an `IN` from
 //!   ring 3, which faults before KVM sees it unless the module parameter
 //!   `kvm.enable_vmware_backdoor=1` is set; kernel-mode calls always work.
@@ -62,8 +64,34 @@ impl Hypervisor for Kvm {
     }
 
     fn create_vm(&self, opts: &VmOptions) -> Result<Arc<dyn HvVm>> {
-        Ok(Arc::new(KvmVm { inner: Arc::new(Inner::create(opts)?) }))
+        let inner = Arc::new(Inner::create(opts)?);
+        spawn_halt_watch(Arc::downgrade(&inner));
+        Ok(Arc::new(KvmVm { inner }))
     }
+}
+
+/// How often vCPU 0 is kicked to look for a final halt.
+const HALT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// With the in-kernel local APIC, a `CLI; HLT` blocks inside `KVM_RUN` for
+/// good (no exit). WHPX reports it, and the VM loop powers off. To match,
+/// vCPU 0 is kicked once a second; [`HvVcpu::run`] then checks whether it
+/// sits halted with interrupts off. Ends with the VM.
+fn spawn_halt_watch(inner: std::sync::Weak<Inner>) {
+    let _ = std::thread::Builder::new().name("kvm-halt-watch".into()).spawn(move || loop {
+        std::thread::sleep(HALT_WATCH_INTERVAL);
+        let Some(vm) = inner.upgrade() else { return };
+        let Some(v) = vm.vcpus.first() else { return };
+        // Under the lock the thread cannot leave run() and end meanwhile.
+        let thread = v.thread.lock().unwrap();
+        if let Some(thread) = *thread {
+            // A plain signal, no immediate_exit: a running guest only loses
+            // one exit's worth of time; a halted one returns EINTR.
+            // SAFETY: the thread is alive while it is registered.
+            unsafe { libc::pthread_kill(thread, KICK_SIGNAL) };
+        }
+        drop(thread);
+    });
 }
 
 fn open_kvm() -> std::io::Result<File> {
@@ -917,6 +945,9 @@ impl HvVcpu for KvmVcpu {
                     // wait-for-SIPI
                     Some(libc::EINTR) | Some(libc::EAGAIN) => {
                         v.immediate_exit().store(0, Ordering::SeqCst);
+                        if self.vp == 0 && halted_for_good(v) {
+                            return Ok(VcpuExit::Halted);
+                        }
                         Ok(VcpuExit::Continue)
                     }
                     _ => Err(anyhow!("KVM_RUN on vCPU {}: {e}", self.vp)),
@@ -928,6 +959,14 @@ impl HvVcpu for KvmVcpu {
             }
         }
     }
+}
+
+/// HLT with interrupts disabled: only an NMI or INIT could wake the vCPU,
+/// which the device model never sends to the boot CPU (see
+/// [`spawn_halt_watch`]).
+fn halted_for_good(v: &VcpuFd) -> bool {
+    const RFLAGS_IF: u64 = 1 << 9;
+    v.mp_state().is_ok_and(|s| s == sys::MP_STATE_HALTED) && v.regs().is_ok_and(|r| r.rflags & RFLAGS_IF == 0)
 }
 
 impl KvmVcpu {

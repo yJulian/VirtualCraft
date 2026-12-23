@@ -2,7 +2,7 @@
 //! real-mode guest that prints "Hi VMM" to the COM1 port. Uses
 //! only the hypervisor-neutral traits, so it runs on any `hv` backend.
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 fn main() -> anyhow::Result<()> {
     use std::cell::{Cell, RefCell};
 
@@ -13,6 +13,9 @@ fn main() -> anyhow::Result<()> {
     struct Console {
         text: RefCell<String>,
         done: Cell<bool>,
+        /// Kicked once done: KVM completes an I/O exit by entering the guest
+        /// again, so its `run` only returns when asked to.
+        vm: std::sync::Arc<dyn hv::HvVm>,
     }
 
     impl ExitHandler for Console {
@@ -22,7 +25,10 @@ fn main() -> anyhow::Result<()> {
         fn pio_write(&self, port: u16, data: &[u8]) {
             if port == 0x3F8 {
                 match data[0] {
-                    0 => self.done.set(true),
+                    0 => {
+                        self.done.set(true);
+                        self.vm.kick(0);
+                    }
                     c => self.text.borrow_mut().push(c as char),
                 }
             }
@@ -88,7 +94,7 @@ fn main() -> anyhow::Result<()> {
         ],
     )?;
 
-    let console = Console { text: RefCell::new(String::new()), done: Cell::new(false) };
+    let console = Console { text: RefCell::new(String::new()), done: Cell::new(false), vm: vm.clone() };
     let mut vcpu = vm.vcpu(0)?;
     while !console.done.get() {
         match vcpu.run(&console)? {
@@ -104,5 +110,5 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 fn main() {}

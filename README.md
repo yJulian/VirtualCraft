@@ -148,17 +148,35 @@ The VMM implements `ExitHandler`: port and MMIO accesses, the VMware backdoor, I
 ExtINT and guest-time statistics. Each backend decodes its own exits – WHPX (`hv/whpx/`) runs MMIO and
 string I/O through `WinHvEmulation.dll`, KVM (`hv/kvm/`) gets them pre-decoded from `kvm_run`. `hv::host()`
 picks the backend of the host. Saved VM states record the hypervisor and are only restored on the same one.
-`cargo run -p vc-vmm --example hello_guest` is a hypervisor-neutral smoke test.
+`cargo run -p vc-vmm --example hello_guest` is a hypervisor-neutral smoke test. `HvVcpu::run` may handle
+several exits before it returns (KVM completes an I/O exit only by entering the guest again): an exit handler
+that needs the loop to act calls `HvVm::kick`, as the VM's stop/pause requests do.
 
 ### Linux hosts (KVM) – experimental
 
-The KVM backend (`hv/kvm/`) compiles and has unit tests, but has **not yet run a guest**. It talks to
+The KVM backend (`hv/kvm/`) talks to
 `/dev/kvm` directly (no QEMU, no libvirt) with the same division of work as on WHPX: KVM's *split* IRQ chip
 emulates the local APICs in the kernel, the IOAPIC and the 8259 PIC stay in the VMM. IOAPIC and MSI messages go
 in through `KVM_SIGNAL_MSI` (level-triggered vectors also get a GSI route so KVM reports their EOI), the PIC
 reaches vCPU 0 through `KVM_INTERRUPT` and interrupt-window exits, unknown MSRs read as zero
 (`KVM_CAP_X86_USER_SPACE_MSR`), and each vCPU gets its APIC ID and a flat core topology in CPUID. Live
-snapshots save KVM's own vCPU state (registers, XSAVE, local APIC, events, MSRs).
+snapshots save KVM's own vCPU state (registers, XSAVE, local APIC, events, MSRs). A `CLI; HLT` never leaves
+`KVM_RUN` with the in-kernel local APIC, so vCPU 0 is kicked once a second to notice it and power the VM off as on WHPX.
+
+Tested (December 2026, WSL2 with nested KVM, kernel 6.18, Intel; `virtualcraft-cli`/`virtualcraft-vmm`, no GUI):
+
+* `cargo run -p vc-vmm --example hello_guest` prints `OK (KVM)`.
+* Linux direct kernel boot (Alpine 6.12 `virt` kernel + initramfs, serial console): 2 vCPUs, IOAPIC and
+  MSI-X interrupts, shell on ttyS0, `poweroff` (ACPI S5) and `halt` power the VM off.
+* UEFI: bundled OVMF → GRUB → Alpine virt ISO (AHCI DVD) to a login on ttyS0 and the VGA console
+  (`virtualcraft-cli screenshot`), virtio-blk disk, NAT with DHCP and HTTP to the internet, the TPM
+  (OVMF measures into it; ACPI TPM2 table), 4 vCPUs. SeaBIOS (`--firmware bios`) boots the same ISO.
+* Pause/resume, `reset`, guest `reboot`, ACPI shutdown (`virtualcraft-cli stop`), forced stop.
+* Live snapshot round trip: `snapshot create` on the running VM, changes to RAM and disk, `stop --force`,
+  `snapshot restore`, `start` – the guest resumes with RAM (tmpfs file) and disk contents of the snapshot.
+
+Not tested yet: Windows guests, the GUI on Linux, SMP beyond 4 vCPUs, AMD hosts, bare-metal (non-nested)
+KVM, VMware SVGA/3D, USB/xHCI devices besides the tablet, shared folders, guest tools via the backdoor.
 
 Requirements and differences:
 
