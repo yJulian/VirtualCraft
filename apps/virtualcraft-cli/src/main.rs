@@ -205,7 +205,8 @@ struct CreateArgs {
     name: String,
     #[arg(long, default_value = "linux")]
     os: OsType,
-    #[arg(long)]
+    /// vCPUs (1 to 256; more than 255 need x2APIC)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=vc_core::config::MAX_CPUS as i64))]
     cpus: Option<u32>,
     /// Memory, e.g. 2G or 512M
     #[arg(long)]
@@ -287,7 +288,8 @@ struct SetArgs {
     vm: String,
     #[arg(long)]
     name: Option<String>,
-    #[arg(long)]
+    /// vCPUs (1 to 256; more than 255 need x2APIC)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=vc_core::config::MAX_CPUS as i64))]
     cpus: Option<u32>,
     #[arg(long)]
     memory: Option<String>,

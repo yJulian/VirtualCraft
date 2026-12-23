@@ -276,7 +276,7 @@ impl SettingsEditor {
                 ui.heading("Hardware");
                 egui::Grid::new("set-hw").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                     ui.label("CPUs");
-                    ui.add(egui::Slider::new(&mut c.hardware.cpus, 1..=64));
+                    ui.add(egui::Slider::new(&mut c.hardware.cpus, 1..=vc_core::config::MAX_CPUS).logarithmic(true));
                     ui.end_row();
                     ui.label("Memory");
                     ui.add(egui::DragValue::new(&mut c.hardware.memory_mib).range(64..=1_048_576).speed(64).suffix(" MiB"));

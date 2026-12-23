@@ -175,6 +175,9 @@ impl VmBundle {
         if self.config.hardware.cpus == 0 {
             problems.push("At least one CPU is required".into());
         }
+        if self.config.hardware.cpus > crate::config::MAX_CPUS {
+            problems.push(format!("At most {} CPUs are supported", crate::config::MAX_CPUS));
+        }
         if self.config.hardware.memory_mib < 16 {
             problems.push("Not enough memory".into());
         }

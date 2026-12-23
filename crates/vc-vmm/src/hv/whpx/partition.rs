@@ -19,8 +19,9 @@ unsafe impl Sync for Partition {}
 
 pub struct PartitionOptions {
     pub cpus: u32,
-    /// Let the hypervisor emulate the local APIC (needed for interrupts).
-    pub local_apic: bool,
+    /// `WHV_X64_LOCAL_APIC_EMULATION_MODE` of the hypervisor's local APIC
+    /// (needed for interrupts); `None` leaves the APIC to user space.
+    pub local_apic: Option<u32>,
     pub extended_exits: u64,
     /// CPUID leaves that cause a `X64Cpuid` exit (requires the CPUID exit bit).
     pub cpuid_exit_leaves: Vec<u32>,
@@ -36,11 +37,8 @@ impl Partition {
         check(unsafe { (api.create_partition)(&mut handle) }, "WHvCreatePartition")?;
         let p = Partition { handle, api };
         p.set_property(sys::property::PROCESSOR_COUNT, &opts.cpus)?;
-        if opts.local_apic {
-            p.set_property(
-                sys::property::LOCAL_APIC_EMULATION_MODE,
-                &sys::LOCAL_APIC_EMULATION_XAPIC,
-            )?;
+        if let Some(mode) = opts.local_apic {
+            p.set_property(sys::property::LOCAL_APIC_EMULATION_MODE, &mode)?;
         }
         if opts.extended_exits != 0 {
             p.set_property(sys::property::EXTENDED_VM_EXITS, &opts.extended_exits)?;

@@ -11,7 +11,7 @@
 use anyhow::Result;
 
 use crate::aml::{self, Resources};
-use crate::devices::ioapic::IOAPIC_BASE;
+use crate::devices::ioapic::{ioapic_id, IOAPIC_BASE};
 use crate::pci;
 use crate::fw_cfg::{FwCfg, TableLoader};
 use crate::memory::GuestMemory;
@@ -163,8 +163,10 @@ fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool, legacy: bool) -> Vec<u8> {
     let mut sb = aml::device("PCI0", &pci0);
     // Processor objects for every MADT entry (Windows only starts CPUs it
     // finds in the namespace).
+    // `Device (Cnnn) { _HID ACPI0007, _UID n }` covers x2APIC processors too
+    // (the UID matches the MADT's), `Processor` objects only 8-bit IDs.
     let mut pr = Vec::new();
-    for cpu in 0..cpus {
+    for cpu in 0..described_cpus(cpus, legacy) {
         if legacy {
             pr.extend(processor(cpu));
         } else {
@@ -229,16 +231,38 @@ fn fadt(pm_base: u16, legacy: bool) -> Vec<u8> {
     t
 }
 
+/// The processors the tables describe: BIOS-era guests only know 8-bit APIC
+/// IDs, so their tables stop below the xAPIC broadcast ID.
+fn described_cpus(cpus: u32, legacy: bool) -> u32 {
+    if legacy {
+        cpus.min(crate::hv::MAX_XAPIC_VCPUS)
+    } else {
+        cpus
+    }
+}
+
+/// MADT. A vCPU's APIC ID and ACPI processor UID are its index. As the ACPI
+/// spec asks, IDs below 255 get Processor Local APIC entries (type 0) and
+/// higher ones Processor Local x2APIC entries (type 9) with their own NMI
+/// entry (type 0xA); revision 1 tables for BIOS guests stay xAPIC-only.
 fn madt(cpus: u32, legacy: bool) -> Vec<u8> {
+    let cpus = described_cpus(cpus, legacy);
     let mut t = header(b"APIC", if legacy { 1 } else { 5 });
     t.extend_from_slice(&0xFEE0_0000u32.to_le_bytes()); // local APIC address
     // PCAT_COMPAT: the 8259 stand-in exists (and gets masked by the guest).
     t.extend_from_slice(&1u32.to_le_bytes());
     for cpu in 0..cpus {
-        t.extend_from_slice(&[0, 8, cpu as u8, cpu as u8]);
-        t.extend_from_slice(&1u32.to_le_bytes()); // enabled
+        if cpu < 255 {
+            t.extend_from_slice(&[0, 8, cpu as u8, cpu as u8]);
+            t.extend_from_slice(&1u32.to_le_bytes()); // enabled
+        } else {
+            t.extend_from_slice(&[9, 16, 0, 0]);
+            t.extend_from_slice(&cpu.to_le_bytes()); // x2APIC ID
+            t.extend_from_slice(&1u32.to_le_bytes()); // enabled
+            t.extend_from_slice(&cpu.to_le_bytes()); // ACPI processor UID
+        }
     }
-    t.extend_from_slice(&[1, 12, cpus as u8, 0]);
+    t.extend_from_slice(&[1, 12, ioapic_id(cpus), 0]);
     t.extend_from_slice(&(IOAPIC_BASE as u32).to_le_bytes());
     t.extend_from_slice(&0u32.to_le_bytes()); // GSI base
     // Interrupt source overrides: IRQ0 -> GSI 2; SCI (IRQ9) level/high.
@@ -250,6 +274,12 @@ fn madt(cpus: u32, legacy: bool) -> Vec<u8> {
     t.extend_from_slice(&0x000Du16.to_le_bytes());
     // Local APIC NMI on LINT1 for all processors
     t.extend_from_slice(&[4, 6, 0xFF, 0, 0, 1]);
+    if cpus > 255 {
+        // the same for the x2APIC processors (UID 0xFFFFFFFF: all of them)
+        t.extend_from_slice(&[0xA, 12, 0, 0]);
+        t.extend_from_slice(&u32::MAX.to_le_bytes());
+        t.extend_from_slice(&[1, 0, 0, 0]);
+    }
     set_len(&mut t);
     t
 }
@@ -401,5 +431,73 @@ impl AcpiTables {
         fw.add_file(RSDP_FILE, self.rsdp.clone());
         fw.add_file(TABLES_FILE, self.tables.clone());
         fw.add_file("etc/table-loader", loader.into_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MADT interrupt controller structures as `(type, bytes)`.
+    fn entries(t: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        assert_eq!(u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize, t.len());
+        let mut out = Vec::new();
+        let mut i = 44;
+        while i < t.len() {
+            let len = t[i + 1] as usize;
+            assert!(len >= 2 && i + len <= t.len(), "entry at {i} overruns the table");
+            out.push((t[i], t[i..i + len].to_vec()));
+            i += len;
+        }
+        out
+    }
+
+    fn u32_at(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn small_vms_only_have_xapic_entries() {
+        let e = entries(&madt(4, false));
+        let lapics: Vec<_> = e.iter().filter(|e| e.0 == 0).map(|e| (e.1[2], e.1[3])).collect();
+        assert_eq!(lapics, [(0, 0), (1, 1), (2, 2), (3, 3)]);
+        assert!(!e.iter().any(|e| e.0 == 9 || e.0 == 0xA));
+        let ioapic = e.iter().find(|e| e.0 == 1).unwrap();
+        assert_eq!(ioapic.1[2], 4, "IOAPIC ID follows the CPUs");
+    }
+
+    #[test]
+    fn apic_ids_from_255_get_x2apic_entries() {
+        let e = entries(&madt(300, false));
+        let lapic: Vec<u8> = e.iter().filter(|e| e.0 == 0).map(|e| e.1[3]).collect();
+        assert_eq!(lapic, (0..255).collect::<Vec<u8>>(), "type 0 for APIC IDs 0-254");
+        let x2: Vec<(u32, u32, u32)> =
+            e.iter().filter(|e| e.0 == 9).map(|e| (u32_at(&e.1, 4), u32_at(&e.1, 8), u32_at(&e.1, 12))).collect();
+        assert_eq!(x2.len(), 45);
+        assert!(x2.iter().enumerate().all(|(i, &(id, flags, uid))| id == 255 + i as u32 && flags == 1 && uid == id));
+        assert!(e.iter().filter(|e| e.0 == 9).all(|e| e.1.len() == 16));
+        let nmi: Vec<_> = e.iter().filter(|e| e.0 == 0xA).collect();
+        assert_eq!(nmi.len(), 1);
+        assert_eq!((nmi[0].1.len(), u32_at(&nmi[0].1, 4), nmi[0].1[8]), (12, u32::MAX, 1), "all processors, LINT1");
+        assert_eq!(e.iter().find(|e| e.0 == 1).unwrap().1[2], 254);
+    }
+
+    #[test]
+    fn bios_tables_stay_xapic_only() {
+        let e = entries(&madt(256, true));
+        assert_eq!(e.iter().filter(|e| e.0 == 0).count(), 255);
+        assert!(!e.iter().any(|e| e.0 == 9 || e.0 == 0xA));
+    }
+
+    #[test]
+    fn dsdt_declares_every_processor() {
+        let count = |t: &[u8], needle: &[u8]| t.windows(needle.len()).filter(|w| *w == needle).count();
+        let d = dsdt(256, 0x8000_0000, false, false);
+        assert_eq!(count(&d, b"ACPI0007"), 256);
+        assert_eq!(count(&d, b"C0FF"), 1, "the x2APIC processor has its device");
+        let legacy = dsdt(256, 0x8000_0000, false, true);
+        assert_eq!(count(&legacy, b"ACPI0007"), 0);
+        assert_eq!(count(&legacy, b"C0FE"), 1);
+        assert_eq!(count(&legacy, b"C0FF"), 0, "no Processor object for APIC ID 255");
     }
 }

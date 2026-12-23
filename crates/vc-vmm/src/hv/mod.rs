@@ -10,9 +10,11 @@
 //!   guest until it needs the device model, which it reaches through an
 //!   [`ExitHandler`].
 //!
-//! The VMM uses the local APIC emulation of the hypervisor (WHPX's xAPIC
-//! mode, KVM's in-kernel LAPIC); the IOAPIC, the 8259 PIC and every other
-//! device are emulated in user space.
+//! The VMM uses the local APIC emulation of the hypervisor (WHPX's x2APIC
+//! mode, or xAPIC where the host lacks it; KVM's in-kernel LAPIC); the
+//! IOAPIC, the 8259 PIC and every other device are emulated in user space.
+//! Each backend sets the x2APIC bit of CPUID leaf 1 to what its local APIC
+//! offers ([`HvVm::x2apic`]), not to the host's bit.
 //!
 //! Implementations: [`whpx`] (Windows Hypervisor Platform) and [`kvm`]
 //! (Linux KVM); [`host`] picks the one of the host.
@@ -94,6 +96,26 @@ impl Hypervisor for Unsupported {
     fn create_vm(&self, _opts: &VmOptions) -> Result<std::sync::Arc<dyn HvVm>> {
         anyhow::bail!("no hypervisor backend for this host yet")
     }
+}
+
+/// Most vCPUs a VM can have with x2APIC: APIC IDs 0..=255. IOAPIC and MSI
+/// interrupts carry an 8-bit destination; higher APIC IDs would need
+/// interrupt remapping or a paravirtual extended destination ID, neither of
+/// which the guest is offered (Linux then refuses CPUs above APIC ID 255).
+pub const MAX_VCPUS: u32 = vc_core::config::MAX_CPUS;
+
+/// Most vCPUs without x2APIC: APIC ID 255 is the xAPIC broadcast address.
+pub const MAX_XAPIC_VCPUS: u32 = 255;
+
+/// The CPUID change that announces x2APIC (leaf 1 ECX bit 21) or hides it.
+pub fn x2apic_cpuid(x2apic: bool) -> CpuidPatch {
+    let bit = [0, 0, 1 << 21, 0];
+    let change = if x2apic {
+        CpuidChange::Modify { set: bit, clear: [0; 4] }
+    } else {
+        CpuidChange::Modify { set: [0; 4], clear: bit }
+    };
+    CpuidPatch { leaf: 1, change }
 }
 
 /// Settings fixed when a VM is created.
@@ -210,6 +232,8 @@ pub enum Reg {
     Cr3,
     Cr4,
     Efer,
+    /// IA32_APIC_BASE (global enable and x2APIC enable bits).
+    ApicBase,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +274,9 @@ pub trait HvVm: Send + Sync {
     /// Fetches and clears the dirty bits (one per 4 KiB page) of a range
     /// mapped with [`MapFlags::track_dirty`].
     fn query_dirty(&self, gpa: u64, size: u64, bitmap: &mut [u64]) -> Result<()>;
+
+    /// The local APICs offer x2APIC mode (and CPUID says so).
+    fn x2apic(&self) -> bool;
 
     /// Sends an interrupt message to the local APICs.
     fn interrupt(&self, irq: &Interrupt) -> Result<()>;
@@ -296,6 +323,9 @@ impl HvVm for NullVm {
     }
     fn query_dirty(&self, _gpa: u64, _size: u64, _bitmap: &mut [u64]) -> Result<()> {
         anyhow::bail!("no dirty tracking")
+    }
+    fn x2apic(&self) -> bool {
+        false
     }
     fn interrupt(&self, _irq: &Interrupt) -> Result<()> {
         Ok(())
