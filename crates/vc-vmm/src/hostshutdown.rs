@@ -21,7 +21,6 @@
 //! ([`run_action`]) is also reachable from the monitor command `vc-host-shutdown`
 //! (`{"action": "save" | "shutdown"}`) for testing.
 
-use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -104,6 +103,21 @@ pub fn run_action(action: HostShutdown) -> Result<()> {
 }
 
 // ---------------------------------------------------------------- Win32
+
+#[cfg(not(windows))]
+fn message_loop() -> Result<()> {
+    anyhow::bail!("only implemented for Windows hosts so far")
+}
+
+#[cfg(windows)]
+use win::message_loop;
+
+/// The hidden window that receives the session messages.
+#[cfg(windows)]
+mod win {
+use std::ffi::c_void;
+
+use super::*;
 
 type Hwnd = isize;
 type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
@@ -204,7 +218,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
     }
 }
 
-fn message_loop() -> Result<()> {
+pub(super) fn message_loop() -> Result<()> {
     // SAFETY: plain Win32 calls; the window and its class live as long as the
     // process, the message loop runs on the thread that created the window.
     unsafe {
@@ -241,4 +255,5 @@ fn message_loop() -> Result<()> {
         }
     }
     Ok(())
+}
 }

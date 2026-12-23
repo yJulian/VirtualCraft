@@ -150,6 +150,27 @@ fn host_memory() -> Option<(u64, u64)> {
     (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some((s.avail_phys, s.total_phys))
 }
 
+/// `(available, total)` host RAM in bytes, from `/proc/meminfo`.
+#[cfg(target_os = "linux")]
+fn host_memory() -> Option<(u64, u64)> {
+    parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
+    let field = |name: &str| -> Option<u64> {
+        let line = text.lines().find(|l| l.starts_with(name))?;
+        let kib: u64 = line[name.len()..].trim().trim_end_matches("kB").trim().parse().ok()?;
+        Some(kib * 1024)
+    };
+    Some((field("MemAvailable:")?, field("MemTotal:")?))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn host_memory() -> Option<(u64, u64)> {
+    None
+}
+
 pub fn spawn(current: CurrentVm, bundle: PathBuf) {
     let _ = std::thread::Builder::new().name("balloon-auto".into()).spawn(move || {
         let mut state = Pressure::Normal;
@@ -214,6 +235,13 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn parses_proc_meminfo() {
+        let text = "MemTotal:       16303424 kB\nMemFree:         1234567 kB\nMemAvailable:    8151712 kB\n";
+        assert_eq!(parse_meminfo(text), Some((8151712 * 1024, 16303424 * 1024)));
+        assert_eq!(parse_meminfo("MemTotal: 1 kB\n"), None);
+    }
 
     fn input() -> Input {
         Input {

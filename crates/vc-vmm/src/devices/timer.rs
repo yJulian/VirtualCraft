@@ -21,6 +21,7 @@ pub struct Timer {
     inner: Arc<Inner>,
 }
 
+#[cfg(windows)]
 #[link(name = "winmm")]
 extern "system" {
     fn timeBeginPeriod(period: u32) -> u32;
@@ -28,6 +29,7 @@ extern "system" {
 
 /// Raises the host timer resolution to 1 ms for this process (the default
 /// 15.6 ms would make guest timer interrupts far too coarse).
+#[cfg(windows)]
 fn high_resolution() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: plain winmm call without pointers.
@@ -35,6 +37,10 @@ fn high_resolution() {
         timeBeginPeriod(1);
     });
 }
+
+/// Unix sleeps already have (sub-)millisecond resolution.
+#[cfg(not(windows))]
+fn high_resolution() {}
 
 impl Timer {
     pub fn new(name: &str, mut callback: impl FnMut() + Send + 'static) -> Self {

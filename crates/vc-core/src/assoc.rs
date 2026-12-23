@@ -14,6 +14,7 @@ use anyhow::Result;
 
 use crate::package::PACKAGE_EXTENSION;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 const PROG_ID: &str = "VirtualCraft.Package";
 
 /// Who handles `.vcraft` files.
@@ -29,6 +30,7 @@ pub enum Association {
     Other,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn command_for(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", exe.display())
 }
@@ -133,6 +135,7 @@ mod reg {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn extension_key() -> String {
     format!(".{PACKAGE_EXTENSION}")
 }

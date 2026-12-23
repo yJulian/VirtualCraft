@@ -36,6 +36,7 @@ pub struct HostDefaults {
 impl HostDefaults {
     pub fn detect() -> Self {
         let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut d = HostDefaults { user, locale: "en-US".into(), keyboard: "0409:00000409".into(), time_zone: "UTC".into() };
         #[cfg(windows)]
         host::fill(&mut d);
