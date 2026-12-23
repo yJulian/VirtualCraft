@@ -71,12 +71,16 @@ fn vmware_platform() -> bool {
     if leaf1.ecx & (1 << 31) == 0 {
         return false;
     }
-    let h = std::arch::x86_64::__cpuid(0x4000_0000);
-    let mut sig = Vec::new();
-    for r in [h.ebx, h.ecx, h.edx] {
-        sig.extend_from_slice(&r.to_le_bytes());
-    }
-    sig == b"VMwareVMware"
+    // 0x4000_0000 normally; 0x4000_0100 when the VM has Hyper-V
+    // enlightenments, which own the first range.
+    [0x4000_0000, 0x4000_0100].into_iter().any(|leaf| {
+        let h = std::arch::x86_64::__cpuid(leaf);
+        let mut sig = Vec::new();
+        for r in [h.ebx, h.ecx, h.edx] {
+            sig.extend_from_slice(&r.to_le_bytes());
+        }
+        sig == b"VMwareVMware"
+    })
 }
 
 struct Channel {

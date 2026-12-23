@@ -105,8 +105,8 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Area | Implementation |
 |---|---|
 | Hypervisor | `hv` traits (see below); WHPX: `WinHvPlatform.dll` / `WinHvEmulation.dll` (loaded dynamically), partition, memory mapping, vCPU threads |
-| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP via the hypervisor's local APIC emulation, CPUID changes (`hv::CpuidPatch`), MSR exits |
-| Timers | TSC/APIC frequency from the hypervisor (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time) |
+| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP via the hypervisor's local APIC emulation, CPUID changes (`hv::CpuidPatch`), MSR exits; Hyper-V enlightenments (`hardware.enlightenments`, on for new Windows VMs, `virtualcraft-cli set <vm> --enlightenments on`): APIC assist (EOI avoidance), relaxed timing, PV spinlock hints, PV TLB flush and IPI hypercalls – implemented by the hypervisor itself (see below) |
+| Timers | TSC/APIC frequency from the hypervisor (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time); with enlightenments the Hyper-V reference TSC page, frequency MSRs and synthetic timers (direct mode, SynIC) |
 | Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT; for BIOS boots two cascaded 8259 PICs (with ELCR) whose output is injected into the boot CPU as ExtINT (WHPX: pending-event register and interrupt-window exits) |
 | ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects, `\_S5`, fixed power button – own AML generator; for BIOS guests ACPI 2.0 style tables (RSDP 1.0 + RSDT, FADT revision 3, `Processor` objects in `\_PR`) as Windows XP/2003 expect; SMBIOS 3.0 (system, chassis, CPUs, memory) |
 | Firmware | UEFI: OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`). BIOS: SeaBIOS from ROM below 4 GiB, aliased at 0xE0000, SeaVGABIOS as the VGA option ROM. Both get memory map, boot order, ACPI table loader and SMBIOS through `fw_cfg` (BIOS: with the DMA interface) |
@@ -139,8 +139,8 @@ second hypervisor slots in without touching the devices:
 
 | Trait | Role |
 |---|---|
-| `Hypervisor` | one per host API: `probe()` (availability, TSC/APIC frequency), `create_vm(&VmOptions)` (vCPU count, CPUID changes) |
-| `HvVm` | one per VM, usable from any thread: map/unmap guest memory (`MapFlags`: RAM, ROM, dirty-tracked), query dirty pages, send interrupts to the local APICs (`Interrupt`, also from MSI messages), kick a vCPU, set registers (`Reg`/`RegValue`), save/restore a vCPU's complete state, hand out vCPU runners |
+| `Hypervisor` | one per host API: `probe()` (availability, TSC/APIC frequency, Hyper-V enlightenments), `create_vm(&VmOptions)` (vCPU count, CPUID changes, enlightenments) |
+| `HvVm` | one per VM, usable from any thread: map/unmap guest memory (`MapFlags`: RAM, ROM, dirty-tracked), query dirty pages, send interrupts to the local APICs (`Interrupt`, also from MSI messages), kick a vCPU, set registers (`Reg`/`RegValue`), save/restore a vCPU's complete state and the VM-wide hypervisor state (`save_vm`: guest reference clock), hand out vCPU runners |
 | `HvVcpu` | one per vCPU thread: `run(&dyn ExitHandler)` runs the guest until the VM loop has to act (`VcpuExit::Continue`, `Halted`, `Shutdown`) |
 
 The VMM implements `ExitHandler`: port and MMIO accesses, the VMware backdoor, IOAPIC EOIs, the 8259 PIC's
@@ -150,6 +150,36 @@ picks the backend of the host. Saved VM states record the hypervisor and are onl
 `cargo run -p vc-vmm --example hello_guest` is a hypervisor-neutral smoke test. `HvVcpu::run` may handle
 several exits before it returns (KVM completes an I/O exit only by entering the guest again): an exit handler
 that needs the loop to act calls `HvVm::kick`, as the VM's stop/pause requests do.
+
+#### Hyper-V enlightenments (`hv::hyperv`)
+
+With `VmOptions::enlightenments` the guest finds "Microsoft Hv" at CPUID 0x4000_0000 and the paravirtual
+interfaces of the Hyper-V TLFS: hypercall page, VP index and runtime, reference counter and **reference TSC
+page**, frequency MSRs, **SynIC** and **synthetic timers in direct mode**, APIC MSRs with the VP assist page
+(EOI avoidance), the hints for relaxed timing, PV spinlocks (spin retry count, HvCallNotifyLongSpinWait) and the
+PV TLB flush / cluster IPI hypercalls. The VMM implements none of it: the hypervisor does.
+
+* **WHPX**: the partition's synthetic processor features (`WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks`)
+  – what `WHvCapabilityCodeSyntheticProcessorFeaturesBanks` reports (Windows 11 / Server 2022 and later; older
+  hosts report none and the VM runs without) intersected with what the VMM wants. The Windows hypervisor
+  generates the Hyper-V leaves; the VMM only adds its recommendations to leaf 0x4000_0004.
+* **KVM**: `KVM_GET_SUPPORTED_HV_CPUID` (system ioctl, or a scratch vCPU on older kernels), filtered to the same
+  set ("Microsoft Hv" vendor, no nested/eVMCS leaves, plus `HV_ACCESS_TSC_INVARIANT`); SynIC through
+  `KVM_CAP_HYPERV_SYNIC2` on every vCPU (synthetic timers need it). Without SynIC v2 there are no timers.
+* `virtualcraft-cli host` lists what the host offers; the VM log names what a VM got.
+* **CPUID 0x4000_00xx**: without enlightenments the VMM is VMware-compatible there (Linux: "Hypervisor detected:
+  VMware", TSC frequency from 0x4000_0010). With them the range is Hyper-V's and the VMware signature and timing
+  leaf move to 0x4000_0100/0x4000_0110. The backdoor port itself does not depend on the signature;
+  `vc-agent` looks at both places (older agents need the guest additions from this version). Linux guests with
+  enlightenments detect Hyper-V (TSC frequency from the Hyper-V MSRs, `hyperv_clocksource_tsc_page`, stimer0
+  clockevents), but the kernel's VMware platform code, vmmouse and vmw_balloon stay off and systemd's
+  `ConditionVirtualization=vmware` keeps open-vm-tools from starting – which is why the setting defaults to off
+  for Linux.
+* **Snapshots**: WHPX saves the synthetic registers (guest OS ID, hypercall, VP assist, reference TSC, SynIC
+  control/pages/SINTs), the SynIC message and event flag pages and the timer state (`WHvGetVirtualProcessorState`)
+  plus the partition's reference time; KVM saves the synthetic MSRs (incl. the timers' config/count) and the VM
+  clock (`KVM_GET_CLOCK`), which drives KVM's reference time. The guest clock continues where the snapshot was
+  taken. A state with enlightenments only restores into a VM with them.
 
 ### Linux hosts (KVM) – experimental
 
@@ -188,7 +218,11 @@ Requirements and differences:
 * Not available on Linux yet: host audio (the guest's sound card plays into the void and records silence),
   bridged networking, USB passthrough and the host-shutdown handling. NAT, disks, display, VNC, TPM, shared
   folders and snapshots are host independent.
-* The KVM local APIC timer runs at 1 GHz; Linux guests learn this through the VMware timing leaf.
+* The KVM local APIC timer runs at 1 GHz; Linux guests learn this through the VMware timing leaf (with
+  enlightenments: the Hyper-V APIC frequency MSR).
+* Hyper-V enlightenments tested with the Alpine guest: Hyper-V detected, `hyperv_clocksource_tsc_page`,
+  "Hyper-V clockevent" (stimer0, direct mode) on both vCPUs, IPI and TLB flush hypercalls, enlightened APIC, and a
+  live snapshot round trip with the reference TSC clocksource and the timers continuing.
 
 Building for Linux: `cargo build --release` on a Linux machine (the GUI also needs the usual X11/Wayland
 development packages of eframe).
