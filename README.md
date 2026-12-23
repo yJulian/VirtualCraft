@@ -199,6 +199,8 @@ needs a virtual IOMMU with interrupt remapping or a paravirtual extended destina
 and both backends already take 32-bit IDs; KVM puts bits 31:8 into the MSI's `address_hi`). With more than 255
 vCPUs the VMM switches the CPUs to x2APIC before a direct kernel boot, as firmware does (OVMF does it itself);
 on WHPX hosts without the x2APIC emulation mode the VM falls back to xAPIC (CPUID bit cleared, 255 vCPUs at most);
+with Hyper-V enlightenments Linux sees Hyper-V instead, treats x2APIC as usable by itself and runs the
+enlightened APIC in x2APIC mode (on WHPX the hypervisor's, on KVM the in-kernel synthetic APIC MSRs);
 BIOS guests see 255 CPUs at most.
 
 #### Hyper-V enlightenments (`hv::hyperv`)
@@ -256,6 +258,7 @@ Tested (December 2026, WSL2 with nested KVM, kernel 6.18, Intel; `virtualcraft-c
 * x2APIC (Alpine 6.12): "x2apic enabled" with 8, 64 and 256 vCPUs (direct kernel boot) and 256 vCPUs under
   OVMF; the virtio-blk MSI-X and the COM1 IOAPIC interrupt pinned to the CPU with APIC ID 255 arrive there;
   live snapshot round trips with 8, 64 and 256 vCPUs. The same on WHPX (Windows 11, Intel), there UEFI with 4 vCPUs.
+  With `hardware.enlightenments` ("Using enlightened APIC (x2apic mode)"): 8 vCPUs on both, 256 on KVM.
 
 Not tested yet: Windows guests, the GUI on Linux, AMD hosts, bare-metal (non-nested)
 KVM, VMware SVGA/3D, USB/xHCI devices besides the tablet, shared folders, guest tools via the backdoor.
