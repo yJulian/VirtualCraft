@@ -198,9 +198,15 @@ labeled_enum! {
         // "qemu": the QEMU backend was removed, its VMs run natively.
         Auto => ("auto", "Automatic") | "qemu",
         Native => ("native", "Native (VirtualCraft VMM)"),
-        HyperV => ("hyperv", "Hyper-V (with GPU partitioning)"),
+        HyperV => ("hyperv", "Hyper-V (deprecated, GPU partitioning only)"),
     }
     default = Auto
+}
+
+impl BackendKind {
+    /// Backends offered for selection. Hyper-V is deprecated and only runs
+    /// VMs with GPU partitioning, which `Auto` sends there by itself.
+    pub const SELECTABLE: &'static [BackendKind] = &[BackendKind::Auto, BackendKind::Native];
 }
 
 labeled_enum! {

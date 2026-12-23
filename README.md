@@ -1,6 +1,6 @@
 # VirtualCraft
 
-VM management in Rust – with its **own VMM directly on the host hypervisor** (the Windows Hypervisor Platform, WHPX; experimentally KVM on Linux), no QEMU involved: **Windows and Linux guests** via **UEFI or BIOS from installation ISOs** (OVMF and SeaBIOS are built in, BIOS-era systems such as Windows XP included) or Linux via direct kernel boot, with SATA/AHCI, IDE, virtio and **NAT networking**. Hyper-V serves as a second backend for GPU partitioning.
+VM management in Rust – with its **own VMM directly on the host hypervisor** (the Windows Hypervisor Platform, WHPX; experimentally KVM on Linux), no QEMU involved: **Windows and Linux guests** via **UEFI or BIOS from installation ISOs** (OVMF and SeaBIOS are built in, BIOS-era systems such as Windows XP included) or Linux via direct kernel boot, with SATA/AHCI, IDE, virtio and **NAT networking**, plus Secure Boot and an emulated TPM 2.0. The former Hyper-V backend is deprecated (see below).
 
 * `virtualcraft` – GUI with its own title bar (borderless window, dark design): VM list with live status, live preview with mouse/keyboard input, integrated serial console for CLI-only VMs, creation wizard, settings, import/export (also via drag & drop)
 * `virtualcraft-cli` – the same features on the command line, including an interactive console
@@ -88,7 +88,7 @@ crates/
   vc-vmm/              native VMM: hypervisor layer (`hv`: traits + WHPX), guest memory, vCPUs,
                        devices, Linux boot, ACPI tables, monitor server
   vc-disk/             disk images in pure Rust: VHDX (read/write/create, differencing chains), RAW
-  vc-hyperv/           Hyper-V backend (generation 2, GPU partitioning, Secure Boot/TPM)
+  vc-hyperv/           Hyper-V backend (deprecated; generation 2, only for GPU partitioning)
   vc-tpm/              TPM 2.0 emulation (platform independent, used by the native VMM)
   vc-svga3d/           SVGA3D for the VMware adapter: guest-backed objects, DX contexts,
                        Direct3D 11 renderer (platform independent core)
@@ -176,16 +176,20 @@ Requirements and differences:
 Building for Linux: `cargo build --release` on a Linux machine (the GUI also needs the usual X11/Wayland
 development packages of eframe).
 
-### Hyper-V backend (GPU partitioning)
+### Hyper-V backend (deprecated, GPU partitioning only)
 
-With `backend = "hyperv"` (or `--backend hyperv`, or automatically with `--gpu partition`) a bundle runs as a
-generation 2 Hyper-V VM. This provides what the native VMM does not:
+> **Deprecated.** VirtualCraft targets WHPX (Windows) and KVM (Linux). Secure Boot and TPM 2.0 run on the
+> native VMM; the Hyper-V backend is only kept for GPU partitioning, which WHPX cannot offer, and will be
+> removed. It refuses VMs without GPU-P: set such VMs to `backend = "auto"` (the guest then sees new hardware,
+> and Hyper-V's TPM state is not carried over – keep the BitLocker recovery key at hand).
+
+With `--gpu partition` (`gpu = "partition"`, backend `auto`) a bundle runs as a generation 2 Hyper-V VM:
 
 * **GPU-P** – a share of the host GPU for the guest (`Get-VMHostPartitionableGpu` must list the GPU). For
   Windows guests, VirtualCraft copies the host graphics driver into the guest before each start if needed
   (`System32\HostDriverStore`), also after driver updates. The package the host's running kernel driver comes
   from is the authoritative one – a guest with the user-mode driver of an older package reports code 43.
-* Secure Boot and a virtual TPM for Windows guests (Windows 11 without setup workarounds).
+* Windows guests also get Hyper-V's Secure Boot and virtual TPM.
 
 VirtualCraft creates the Hyper-V VM on first start (configuration in the bundle under `.runtime\hyperv`, note
 `virtualcraft-id:<ID>`) and reconciles it with `vm.toml` on every start: CPUs, RAM, disks, ISO, network

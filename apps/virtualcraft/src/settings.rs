@@ -234,7 +234,16 @@ impl SettingsEditor {
                     combo!(ui, "set-os", c.os, vc_core::OsType);
                     ui.end_row();
                     ui.label("Backend");
-                    combo!(ui, "set-backend", c.backend.kind, BackendKind);
+                    ui.vertical(|ui| {
+                        egui::ComboBox::from_id_salt("set-backend").selected_text(c.backend.kind.label()).show_ui(ui, |ui| {
+                            for v in BackendKind::SELECTABLE {
+                                ui.selectable_value(&mut c.backend.kind, *v, v.label());
+                            }
+                        });
+                        if c.backend.kind == BackendKind::HyperV && c.hardware.gpu != GpuMode::Partition {
+                            ui.label(RichText::new(vc_backends::HYPERV_DEPRECATED).color(ui.visuals().warn_fg_color));
+                        }
+                    });
                     ui.end_row();
                     ui.label("Group");
                     ui.horizontal(|ui| {
@@ -279,7 +288,7 @@ impl SettingsEditor {
                     ui.horizontal(|ui| {
                         combo!(ui, "set-gpu", c.hardware.gpu, GpuMode);
                         if c.hardware.gpu == GpuMode::Partition {
-                            ui.label(RichText::new("runs on Hyper-V").weak());
+                            ui.label(RichText::new("runs on the deprecated Hyper-V backend").weak());
                         }
                     });
                     ui.end_row();
