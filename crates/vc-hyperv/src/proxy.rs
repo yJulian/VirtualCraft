@@ -1,6 +1,6 @@
 //! The Hyper-V VM process (`virtualcraft-vmm --hyperv`): provisions and
 //! starts the Hyper-V VM, then stands in for it towards GUI and CLI – it
-//! serves the same QMP subset as the native VMM (state, power, screenshots
+//! serves the same monitor commands as the native VMM (state, power, screenshots
 //! via Hyper-V thumbnails, keyboard/mouse via synthetic devices) and bridges
 //! COM1 (a named pipe) to the serial console port. It exits once the VM is
 //! off.
@@ -23,7 +23,7 @@ use crate::provision;
 
 pub struct ProxyArgs {
     pub bundle: PathBuf,
-    pub qmp_port: u16,
+    pub monitor_port: u16,
     pub session_port: u16,
     pub serial_port: u16,
 }
@@ -99,7 +99,7 @@ pub fn run(args: ProxyArgs) -> Result<()> {
     let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("bind serial port")?;
     spawn_serial_server(serial_listener, clients, serial_in_tx);
 
-    for port in [args.session_port, args.qmp_port] {
+    for port in [args.session_port, args.monitor_port] {
         let listener = TcpListener::bind(("127.0.0.1", port)).context("bind monitor port")?;
         spawn_monitor_server(listener, worker.clone(), quit.clone());
     }
@@ -233,12 +233,7 @@ fn spawn_monitor_server(listener: TcpListener, worker: Worker, quit: Arc<AtomicB
 
 fn handle_client(stream: TcpStream, worker: &Worker, quit: &AtomicBool) -> Result<()> {
     let mut writer = stream.try_clone()?;
-    let greeting = json!({
-        "QMP": {
-            "version": { "qemu": { "major": 0, "minor": 1, "micro": 0 }, "package": format!("VirtualCraft Hyper-V {}", vc_core::VERSION) },
-            "capabilities": []
-        }
-    });
+    let greeting = vc_core::monitor::greeting(&format!("VirtualCraft Hyper-V {}", vc_core::VERSION));
     writeln!(writer, "{greeting}")?;
     // Pointer state of this session (input arrives as absolute 0..32767).
     let mut pointer = (0.0f64, 0.0f64);
@@ -270,7 +265,6 @@ fn handle_client(stream: TcpStream, worker: &Worker, quit: &AtomicBool) -> Resul
 
 fn execute(cmd: &str, args: Value, worker: &Worker, quit: &AtomicBool, pointer: &mut (f64, f64)) -> Result<Value> {
     match cmd {
-        "qmp_capabilities" => Ok(json!({})),
         "query-status" => {
             let s = worker.run(|hv| Ok(json!(hv.state()?)))?.as_u64().unwrap_or(0) as u16;
             Ok(match s {
@@ -297,7 +291,7 @@ fn execute(cmd: &str, args: Value, worker: &Worker, quit: &AtomicBool, pointer: 
             worker.run(move |hv| {
                 let (w, h) = hv.resolution().unwrap_or((1024, 768));
                 let rgba = hv.thumbnail(w, h)?;
-                let data = if png { vc_whpx::png::encode_rgb(w, h, &rgba) } else { runtime::encode_ppm(w, h, &rgba) };
+                let data = if png { vc_vmm::png::encode_rgb(w, h, &rgba) } else { runtime::encode_ppm(w, h, &rgba) };
                 File::create(&filename)?.write_all(&data)?;
                 Ok(json!({}))
             })
@@ -313,7 +307,7 @@ fn execute(cmd: &str, args: Value, worker: &Worker, quit: &AtomicBool, pointer: 
                 match e.get("type").and_then(Value::as_str) {
                     Some("key") => {
                         let down = data["down"].as_bool().unwrap_or(false);
-                        if let Some(bytes) = data["key"]["data"].as_str().and_then(|q| vc_whpx::keymap::encode(q, down)) {
+                        if let Some(bytes) = data["key"]["data"].as_str().and_then(|q| vc_vmm::keymap::encode(q, down)) {
                             scancodes.extend(bytes);
                         }
                     }

@@ -731,7 +731,7 @@ mod tests {
             readonly: cdrom,
             cdrom,
         };
-        cfg.disks.push(disk("disks/disk0.qcow2", false));
+        cfg.disks.push(disk("disks/disk0.img", false));
         if other_cd {
             cfg.disks.push(disk("tools.iso", true));
         }

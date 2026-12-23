@@ -21,7 +21,7 @@ use crate::bundle::VmBundle;
 use crate::config::BackendKind;
 use crate::framebuffer::{FrameUpdate, FramebufferReader, Rect};
 use crate::process;
-use crate::qmp::Qmp;
+use crate::monitor::Monitor;
 
 pub const RUNTIME_FILE: &str = "runtime.json";
 pub const SERIAL_LOG: &str = "serial.log";
@@ -34,7 +34,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct RuntimeInfo {
     pub backend: BackendKind,
     pub pid: u32,
-    pub qmp_port: u16,
+    /// Control connections (JSON monitor); `qmp_port` in older runtime files.
+    #[serde(alias = "qmp_port")]
+    pub monitor_port: u16,
     pub session_port: u16,
     pub serial_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,7 +48,7 @@ pub struct RuntimeInfo {
 /// TCP ports for a VM process (all bound to 127.0.0.1).
 #[derive(Debug, Clone, Copy)]
 pub struct Ports {
-    pub qmp: u16,
+    pub monitor: u16,
     pub session: u16,
     pub serial: u16,
     pub vnc: Option<u16>,
@@ -68,7 +70,7 @@ impl Ports {
             None
         };
         Ok(Ports {
-            qmp: free_port()?,
+            monitor: free_port()?,
             session: free_port()?,
             serial: free_port()?,
             vnc,
@@ -202,7 +204,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
     let info = RuntimeInfo {
         backend: launch.backend,
         pid: child.id(),
-        qmp_port: launch.ports.qmp,
+        monitor_port: launch.ports.monitor,
         session_port: launch.ports.session,
         serial_port: launch.ports.serial,
         vnc_port: launch.ports.vnc,
@@ -220,7 +222,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
                 tail(&log_path, 4096).trim()
             );
         }
-        if Qmp::connect(info.qmp_port, Duration::from_millis(200)).is_ok() {
+        if Monitor::connect(info.monitor_port, Duration::from_millis(200)).is_ok() {
             return Ok(());
         }
         if Instant::now() > deadline {
@@ -234,7 +236,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
 
 pub fn state(vm: &VmBundle) -> VmState {
     let Some(info) = load(vm) else { return VmState::Stopped };
-    match Qmp::connect(info.qmp_port, CONTROL_TIMEOUT)
+    match Monitor::connect(info.monitor_port, CONTROL_TIMEOUT)
         .and_then(|mut q| q.execute("query-status", None))
     {
         Ok(status) => match status.get("status").and_then(|s| s.as_str()).unwrap_or("") {
@@ -274,9 +276,9 @@ pub fn summary(vm: &VmBundle) -> Option<RuntimeSummary> {
     })
 }
 
-fn control(vm: &VmBundle) -> Result<Qmp> {
+fn control(vm: &VmBundle) -> Result<Monitor> {
     let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
-    Qmp::connect(info.qmp_port, CONTROL_TIMEOUT)
+    Monitor::connect(info.monitor_port, CONTROL_TIMEOUT)
 }
 
 /// Asks the guest to shut down (ACPI power button / Ctrl+Alt+Del).
@@ -287,7 +289,7 @@ pub fn shutdown(vm: &VmBundle) -> Result<()> {
 /// Hard power off.
 pub fn power_off(vm: &VmBundle) -> Result<()> {
     let Some(info) = load(vm) else { return Ok(()) };
-    if let Ok(mut q) = Qmp::connect(info.qmp_port, CONTROL_TIMEOUT) {
+    if let Ok(mut q) = Monitor::connect(info.monitor_port, CONTROL_TIMEOUT) {
         let _ = q.execute("quit", None);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -309,7 +311,7 @@ pub fn resume(vm: &VmBundle) -> Result<()> {
     control(vm)?.execute("cont", None).map(drop)
 }
 
-/// Asks the guest of a running VM to shrink to `bytes` of memory (QMP `balloon`).
+/// Asks the guest of a running VM to shrink to `bytes` of memory (monitor command `balloon`).
 pub fn set_balloon(vm: &VmBundle, bytes: u64) -> Result<()> {
     control(vm)?.execute("balloon", Some(json!({ "value": bytes }))).map(drop)
 }
@@ -478,28 +480,28 @@ pub fn open_console(vm: &VmBundle) -> Result<TcpStream> {
 /// Opens the long-lived display/input session of a running VM.
 pub fn open_display(vm: &VmBundle) -> Result<Box<dyn DisplaySession>> {
     let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
-    let mut qmp = Qmp::connect(info.session_port, Duration::from_secs(2))
+    let mut monitor = Monitor::connect(info.session_port, Duration::from_secs(2))
         .context("display session unavailable (already in use by another window?)")?;
-    qmp.set_timeout(Duration::from_secs(5))?;
+    monitor.set_timeout(Duration::from_secs(5))?;
     let dump = vm
         .runtime_dir()
         .join(format!("screen-{}.ppm", std::process::id()));
     // The native VMM shares its framebuffer; other backends only answer screendump.
-    let shared = qmp
+    let shared = monitor
         .execute("vc-display", None)
         .ok()
         .and_then(|r| r.get("section").and_then(|s| s.as_str()).map(str::to_string))
         .and_then(|name| FramebufferReader::open(&name).ok());
-    let inner = QmpDisplay { qmp, dump, last_poll: None };
+    let inner = MonitorDisplay { monitor, dump, last_poll: None };
     Ok(match shared {
         Some(reader) => Box::new(SharedDisplay { inner, reader, last_frame: Instant::now() }),
         None => Box::new(inner),
     })
 }
 
-/// A VM's shared text clipboard (native backend: `vc-clipboard-get/-set` over QMP).
+/// A VM's shared text clipboard (native backend: `vc-clipboard-get/-set` over the monitor).
 pub struct ClipboardLink {
-    qmp: Qmp,
+    monitor: Monitor,
 }
 
 /// The guest's clipboard text, a counter that grows when the guest changed
@@ -514,13 +516,13 @@ pub struct GuestClipboard {
 
 impl ClipboardLink {
     pub fn open(vm: &VmBundle) -> Result<Self> {
-        let mut qmp = control(vm)?;
-        qmp.set_timeout(Duration::from_secs(5))?;
-        Ok(ClipboardLink { qmp })
+        let mut monitor = control(vm)?;
+        monitor.set_timeout(Duration::from_secs(5))?;
+        Ok(ClipboardLink { monitor })
     }
 
     pub fn get(&mut self) -> Result<GuestClipboard> {
-        let r = self.qmp.execute("vc-clipboard-get", None)?;
+        let r = self.monitor.execute("vc-clipboard-get", None)?;
         Ok(GuestClipboard {
             serial: r["serial"].as_u64().unwrap_or(0),
             text: r["text"].as_str().unwrap_or_default().to_string(),
@@ -531,28 +533,28 @@ impl ClipboardLink {
 
     /// The guest's clipboard image as a PNG file.
     pub fn get_image(&mut self) -> Result<Vec<u8>> {
-        let r = self.qmp.execute("vc-clipboard-get", Some(json!({ "format": "image" })))?;
+        let r = self.monitor.execute("vc-clipboard-get", Some(json!({ "format": "image" })))?;
         crate::base64::decode(r["png"].as_str().unwrap_or_default()).context("clipboard image is not base64")
     }
 
     /// Puts an image (a PNG file) on the guest clipboard; false if the guest cannot take it yet.
     pub fn set_image(&mut self, png: &[u8]) -> Result<bool> {
         let args = json!({ "format": "image", "png": crate::base64::encode(png) });
-        let r = self.qmp.execute("vc-clipboard-set", Some(args))?;
+        let r = self.monitor.execute("vc-clipboard-set", Some(args))?;
         Ok(r["supported"].as_bool().unwrap_or(false))
     }
 
     /// Puts text on the guest clipboard; false if the guest cannot take it yet.
     pub fn set(&mut self, text: &str) -> Result<bool> {
-        let r = self.qmp.execute("vc-clipboard-set", Some(json!({ "text": text })))?;
+        let r = self.monitor.execute("vc-clipboard-set", Some(json!({ "text": text })))?;
         Ok(r["supported"].as_bool().unwrap_or(false))
     }
 }
 
 /// Dropping host files into a running guest (native backend: `vc-drop-files`
-/// and `vc-drop-status` over QMP).
+/// and `vc-drop-status` over the monitor).
 pub struct DropLink {
-    qmp: Qmp,
+    monitor: Monitor,
 }
 
 /// How a file drop stands (`state`: idle, running, done or failed).
@@ -609,20 +611,20 @@ impl DropStatus {
 
 impl DropLink {
     pub fn open(vm: &VmBundle) -> Result<Self> {
-        let mut qmp = control(vm)?;
-        qmp.set_timeout(Duration::from_secs(60))?;
-        Ok(DropLink { qmp })
+        let mut monitor = control(vm)?;
+        monitor.set_timeout(Duration::from_secs(60))?;
+        Ok(DropLink { monitor })
     }
 
     /// Starts dropping `paths` (files and folders). Errors say why the guest
     /// cannot take them.
     pub fn drop_files(&mut self, paths: &[PathBuf]) -> Result<DropStatus> {
         let args = json!({ "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>() });
-        Ok(DropStatus::parse(&self.qmp.execute("vc-drop-files", Some(args))?))
+        Ok(DropStatus::parse(&self.monitor.execute("vc-drop-files", Some(args))?))
     }
 
     pub fn status(&mut self) -> Result<DropStatus> {
-        Ok(DropStatus::parse(&self.qmp.execute("vc-drop-status", None)?))
+        Ok(DropStatus::parse(&self.monitor.execute("vc-drop-status", None)?))
     }
 }
 
@@ -658,15 +660,15 @@ pub fn mic_state(vm: &VmBundle, muted: Option<bool>) -> Result<MicState> {
 }
 
 /// Polls the picture with `screendump`.
-struct QmpDisplay {
-    qmp: Qmp,
+struct MonitorDisplay {
+    monitor: Monitor,
     dump: PathBuf,
     last_poll: Option<Instant>,
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(66);
 
-impl DisplaySession for QmpDisplay {
+impl DisplaySession for MonitorDisplay {
     fn update(&mut self, timeout: Duration) -> Result<Option<FrameUpdate>> {
         if let Some(remaining) = self.last_poll.and_then(|t| POLL_INTERVAL.checked_sub(t.elapsed())) {
             std::thread::sleep(remaining.min(timeout));
@@ -678,7 +680,7 @@ impl DisplaySession for QmpDisplay {
     }
 
     fn frame(&mut self) -> Result<Frame> {
-        self.qmp.execute(
+        self.monitor.execute(
             "screendump",
             Some(json!({ "filename": self.dump.to_string_lossy() })),
         )?;
@@ -706,25 +708,25 @@ impl DisplaySession for QmpDisplay {
                 }
                 InputEvent::MouseButton { button, down } => list.push(json!({
                     "type": "btn",
-                    "data": { "down": down, "button": button.qmp_name() }
+                    "data": { "down": down, "button": button.wire_name() }
                 })),
             }
         }
-        self.qmp
+        self.monitor
             .execute("input-send-event", Some(json!({ "events": list })))
             .map(drop)
     }
 }
 
-impl Drop for QmpDisplay {
+impl Drop for MonitorDisplay {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.dump);
     }
 }
 
-/// Reads the native VMM's shared framebuffer; input still goes over QMP.
+/// Reads the native VMM's shared framebuffer; input still goes over the monitor.
 struct SharedDisplay {
-    inner: QmpDisplay,
+    inner: MonitorDisplay,
     reader: FramebufferReader,
     last_frame: Instant,
 }
@@ -736,7 +738,7 @@ impl DisplaySession for SharedDisplay {
             self.last_frame = Instant::now();
         } else if self.last_frame.elapsed() > Duration::from_secs(1) {
             // A still picture: make sure the VM process is still there.
-            self.inner.qmp.execute("query-status", None)?;
+            self.inner.monitor.execute("query-status", None)?;
             self.last_frame = Instant::now();
         }
         Ok(update)
@@ -748,7 +750,7 @@ impl DisplaySession for SharedDisplay {
 
     fn request_resolution(&mut self, width: u32, height: u32) -> Result<()> {
         self.inner
-            .qmp
+            .monitor
             .execute("vc-resize", Some(json!({ "width": width, "height": height })))
             .map(drop)
     }

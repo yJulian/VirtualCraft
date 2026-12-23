@@ -1,4 +1,4 @@
-//! egui keys → QEMU qcodes (display input) and → terminal bytes (console).
+//! egui keys → qcode key names (display input) and → terminal bytes (console).
 
 use eframe::egui::{Key, Modifiers};
 

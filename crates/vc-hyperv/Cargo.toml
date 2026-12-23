@@ -9,7 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 vc-core.workspace = true
-vc-whpx.workspace = true
+vc-vmm.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 wmi = { version = "0.18", default-features = false }

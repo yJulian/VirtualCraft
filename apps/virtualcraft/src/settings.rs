@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 use vc_core::disktools::{self, DiskOp};
 use vc_core::{
-    Accelerator, BackendKind, BootOrder, ClipboardMode, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
+    BackendKind, BootOrder, ClipboardMode, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
     HostShutdown, NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
 };
 
@@ -329,7 +329,7 @@ impl SettingsEditor {
                     combo!(ui, "set-display", c.display.mode, DisplayMode);
                     ui.end_row();
                     ui.label("Graphics adapter").on_hover_text(
-                        "Native backend: Standard VGA or VMware SVGA (Linux vmwgfx driver); other adapters fall back to Standard VGA",
+                        "Standard VGA, or VMware SVGA (Linux vmwgfx driver, VMware tools in the guest)",
                     );
                     combo!(ui, "set-vga", c.display.adapter, VideoAdapter);
                     ui.end_row();
@@ -343,9 +343,6 @@ impl SettingsEditor {
                     ui.end_row();
                     ui.label("Clipboard").on_hover_text("Text clipboard sharing while the display is open (open-vm-tools or the VirtualCraft agent in the guest)");
                     combo!(ui, "set-clip", c.display.clipboard, ClipboardMode);
-                    ui.end_row();
-                    ui.label("Acceleration (QEMU)");
-                    combo!(ui, "set-accel", c.backend.accelerator, Accelerator);
                     ui.end_row();
                 });
 
@@ -385,7 +382,7 @@ impl SettingsEditor {
                     ui.label("Kernel parameters");
                     ui.add(egui::TextEdit::singleline(&mut c.boot.cmdline).desired_width(320.0));
                     ui.end_row();
-                    ui.label("ISO image (QEMU)");
+                    ui.label("ISO image");
                     opt_path_edit(ui, &mut c.boot.iso, editable);
                     ui.end_row();
                     ui.label("Boot order");
@@ -467,7 +464,12 @@ impl SettingsEditor {
                 ui.horizontal(|ui| {
                     ui.label("New disk:");
                     ui.add(egui::DragValue::new(&mut self.new_disk_gib).range(1..=65_536).suffix(" GiB"));
-                    combo!(ui, "set-newdisk-fmt", self.new_disk_format, DiskFormat);
+                    // Only the formats new images can be created in.
+                    egui::ComboBox::from_id_salt("set-newdisk-fmt").selected_text(self.new_disk_format.label()).show_ui(ui, |ui| {
+                        for f in [DiskFormat::Vhdx, DiskFormat::Raw] {
+                            ui.selectable_value(&mut self.new_disk_format, f, f.label());
+                        }
+                    });
                     if ui.button("Create and attach").clicked() {
                         action = Some(SettingsAction::AddDisk {
                             size_gib: self.new_disk_gib,
@@ -476,7 +478,7 @@ impl SettingsEditor {
                     }
                     if ui.button("Existing image …").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Disk and CD images", &["vhdx", "vhd", "qcow2", "img", "raw", "vmdk", "vdi", "iso"])
+                            .add_filter("Disk and CD images", &["vhdx", "vhd", "img", "raw", "iso"])
                             .pick_file()
                         {
                             let format = DiskFormat::from_path(&p).unwrap_or(DiskFormat::Raw);

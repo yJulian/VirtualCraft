@@ -43,8 +43,8 @@ format), so a single template serves both firmware builds.
 
 ### Enrolled keys (`firmware\secureboot\*.der`)
 
-`crates/vc-whpx/src/secureboot.rs` writes the authenticated variables straight into the variable store
-(no `EnrollDefaultKeys.efi` needed); `cargo run --release -p vc-whpx --example secureboot_vars -- OVMF_VARS.fd out.fd`
+`crates/vc-vmm/src/secureboot.rs` writes the authenticated variables straight into the variable store
+(no `EnrollDefaultKeys.efi` needed); `cargo run --release -p vc-vmm --example secureboot_vars -- OVMF_VARS.fd out.fd`
 does it on the command line (`--list` shows the contents of a store).
 
 | Variable | Contents |
@@ -68,7 +68,7 @@ both prebuilt binaries shipped with QEMU 11.1.0 (`share/`). License: LGPLv3, sou
 
 ## Embedding
 
-The files are embedded into `vc-whpx` at build time (feature `bundled-firmware`, enabled by default),
+The files are embedded into `vc-vmm` at build time (feature `bundled-firmware`, enabled by default),
 so VirtualCraft needs neither QEMU nor separate firmware files at runtime. Other firmware can still be used:
 put `OVMF_CODE.fd` + `OVMF_VARS.fd` (or `bios-256k.bin` + `vgabios-stdvga.bin`) into the `firmware\` folder
 next to the programs or set `VIRTUALCRAFT_FIRMWARE_DIR` – these take precedence.

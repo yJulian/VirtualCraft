@@ -21,7 +21,7 @@ pub mod iso9660;
 pub mod library;
 pub mod package;
 pub mod process;
-pub mod qmp;
+pub mod monitor;
 pub mod runtime;
 pub mod snapshot;
 pub mod stats;
@@ -31,7 +31,7 @@ mod util;
 
 pub use backend::{
     AcceleratorStatus, Backend, BackendInfo, ConsoleConnection, DisplaySession, Frame, InputEvent,
-    MouseButton, RuntimeSummary, StartOptions, VmState,
+    MouseButton, RuntimeSummary, VmState,
 };
 pub use bundle::VmBundle;
 pub use framebuffer::{CursorState, FrameUpdate, GpuFrame, Rect};

@@ -14,16 +14,18 @@ fn default_format_version() -> u32 {
 }
 
 /// Declares a simple enum with a stable serialized name and a UI label.
+/// Optional aliases (`| "old-id"`) are accepted when reading config files
+/// and command lines, e.g. ids of options that were removed.
 macro_rules! labeled_enum {
     (
         $(#[$meta:meta])*
-        pub enum $name:ident { $( $variant:ident => ($ser:literal, $label:literal) ),+ $(,)? }
+        pub enum $name:ident { $( $variant:ident => ($ser:literal, $label:literal) $(| $alias:literal)* ),+ $(,)? }
         default = $default:ident
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         pub enum $name {
-            $( #[serde(rename = $ser)] $variant ),+
+            $( #[serde(rename = $ser $(, alias = $alias)*)] $variant ),+
         }
 
         impl $name {
@@ -54,14 +56,15 @@ macro_rules! labeled_enum {
             type Err = String;
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 let s = s.trim().to_ascii_lowercase();
-                $name::ALL
-                    .iter()
-                    .copied()
-                    .find(|v| v.id() == s)
-                    .ok_or_else(|| format!(
-                        "invalid value '{s}', allowed: {}",
-                        $name::ALL.iter().map(|v| v.id()).collect::<Vec<_>>().join(", ")
-                    ))
+                $(
+                    if s == $ser $(|| s == $alias)* {
+                        return Ok($name::$variant);
+                    }
+                )+
+                Err(format!(
+                    "invalid value '{s}', allowed: {}",
+                    $name::ALL.iter().map(|v| v.id()).collect::<Vec<_>>().join(", ")
+                ))
             }
         }
     };
@@ -107,22 +110,18 @@ labeled_enum! {
 
 labeled_enum! {
     pub enum VideoAdapter {
-        Std => ("std", "Standard VGA"),
-        Virtio => ("virtio", "VirtIO GPU"),
+        // VirtIO GPU and Cirrus Logic were QEMU-only adapters.
+        Std => ("std", "Standard VGA") | "virtio" | "cirrus",
         Vmware => ("vmware", "VMware SVGA"),
-        Cirrus => ("cirrus", "Cirrus Logic"),
     }
     default = Std
 }
 
 labeled_enum! {
     pub enum DiskFormat {
-        Vhdx => ("vhdx", "VHDX (Hyper-V)"),
-        Qcow2 => ("qcow2", "QCOW2"),
+        Vhdx => ("vhdx", "VHDX"),
         Raw => ("raw", "RAW"),
-        Vmdk => ("vmdk", "VMDK (VMware)"),
-        Vdi => ("vdi", "VDI (VirtualBox)"),
-        Vhd => ("vhd", "VHD (Legacy)"),
+        Vhd => ("vhd", "VHD (Legacy, Hyper-V)"),
     }
     default = Vhdx
 }
@@ -141,10 +140,7 @@ impl DiskFormat {
         let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
         Some(match ext.as_str() {
             "vhdx" => DiskFormat::Vhdx,
-            "qcow2" | "qcow" => DiskFormat::Qcow2,
             "img" | "raw" | "bin" => DiskFormat::Raw,
-            "vmdk" => DiskFormat::Vmdk,
-            "vdi" => DiskFormat::Vdi,
             "vhd" => DiskFormat::Vhd,
             _ => return None,
         })
@@ -181,9 +177,9 @@ labeled_enum! {
 labeled_enum! {
     pub enum NicModel {
         VirtioNet => ("virtio-net", "VirtIO Net"),
-        E1000 => ("e1000", "Intel E1000"),
-        E1000e => ("e1000e", "Intel E1000e"),
-        Rtl8139 => ("rtl8139", "Realtek RTL8139"),
+        // e1000e and RTL8139 were QEMU-only models; the 82540EM has drivers
+        // in the same systems.
+        E1000 => ("e1000", "Intel E1000") | "e1000e" | "rtl8139",
     }
     default = VirtioNet
 }
@@ -199,9 +195,9 @@ labeled_enum! {
 labeled_enum! {
     /// Which hypervisor backend runs the VM.
     pub enum BackendKind {
-        Auto => ("auto", "Automatic"),
-        Native => ("native", "Native (WHPX, without QEMU)"),
-        Qemu => ("qemu", "QEMU"),
+        // "qemu": the QEMU backend was removed, its VMs run natively.
+        Auto => ("auto", "Automatic") | "qemu",
+        Native => ("native", "Native (VirtualCraft VMM)"),
         HyperV => ("hyperv", "Hyper-V (with GPU partitioning)"),
     }
     default = Auto
@@ -214,18 +210,6 @@ labeled_enum! {
         Partition => ("partition", "GPU partition (GPU-P, Hyper-V only)"),
     }
     default = None
-}
-
-labeled_enum! {
-    /// Hardware acceleration used by the QEMU backend.
-    pub enum Accelerator {
-        Auto => ("auto", "Automatic"),
-        Whpx => ("whpx", "Windows Hypervisor Platform (WHPX)"),
-        Kvm => ("kvm", "Linux KVM"),
-        Hvf => ("hvf", "macOS Hypervisor.framework"),
-        Tcg => ("tcg", "Emulation (TCG, slow)"),
-    }
-    default = Auto
 }
 
 /// Complete description of a virtual machine.
@@ -752,14 +736,10 @@ pub struct PortForward {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BackendSettings {
+    // Older files may also hold `accelerator` and `extra_args` (settings of
+    // the removed QEMU backend); they are ignored.
     #[serde(default)]
     pub kind: BackendKind,
-    /// Accelerator for the QEMU backend (the native backend always uses WHPX).
-    #[serde(default)]
-    pub accelerator: Accelerator,
-    /// Additional raw arguments passed to the backend (expert option).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -889,7 +869,27 @@ mod tests {
 
     #[test]
     fn parses_enum_ids() {
-        assert_eq!("WHPX".parse::<Accelerator>().unwrap(), Accelerator::Whpx);
+        assert_eq!("Native".parse::<BackendKind>().unwrap(), BackendKind::Native);
         assert!("foo".parse::<DiskFormat>().is_err());
+    }
+
+    /// Configurations written while the QEMU backend existed still load,
+    /// its options mapped to what the native VMM emulates.
+    #[test]
+    fn loads_configs_with_qemu_options() {
+        let mut cfg = VmConfig::new("Old", OsType::Linux);
+        cfg.display.adapter = VideoAdapter::Vmware;
+        let text = toml::to_string_pretty(&cfg)
+            .unwrap()
+            .replace("adapter = \"vmware\"", "adapter = \"cirrus\"")
+            .replace("model = \"virtio-net\"", "model = \"rtl8139\"")
+            .replace("[backend]\nkind = \"auto\"", "[backend]\nkind = \"qemu\"\naccelerator = \"tcg\"\nextra_args = [\"-s\"]");
+        assert!(text.contains("\"qemu\"") && text.contains("\"cirrus\"") && text.contains("\"rtl8139\""), "{text}");
+        let back: VmConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.backend.kind, BackendKind::Auto);
+        assert_eq!(back.display.adapter, VideoAdapter::Std);
+        assert_eq!(back.network.model, NicModel::E1000);
+        assert_eq!("qemu".parse::<BackendKind>().unwrap(), BackendKind::Auto);
+        assert_eq!("e1000e".parse::<NicModel>().unwrap(), NicModel::E1000);
     }
 }

@@ -1,5 +1,5 @@
-//! `virtualcraft-vmm` – runs a single VM: natively on WHPX, or with
-//! `--hyperv` as stand-in process for a Hyper-V VM.
+//! `virtualcraft-vmm` – runs a single VM: natively on the host hypervisor
+//! (WHPX), or with `--hyperv` as stand-in process for a Hyper-V VM.
 //! Normally started by `virtualcraft` / `virtualcraft-cli`, not by hand.
 
 use std::path::PathBuf;
@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(version, about = "VirtualCraft VM process (native on WHPX or Hyper-V)")]
+#[command(version, about = "VirtualCraft VM process (native VMM or Hyper-V)")]
 struct Args {
     /// VM bundle directory (*.vcvm)
     #[arg(long)]
     bundle: PathBuf,
     #[arg(long)]
-    qmp_port: u16,
+    monitor_port: u16,
     #[arg(long)]
     session_port: u16,
     #[arg(long)]
@@ -57,14 +57,14 @@ fn main() -> anyhow::Result<()> {
     if a.hyperv {
         vc_hyperv::proxy::run(vc_hyperv::proxy::ProxyArgs {
             bundle: a.bundle,
-            qmp_port: a.qmp_port,
+            monitor_port: a.monitor_port,
             session_port: a.session_port,
             serial_port: a.serial_port,
         })
     } else {
-        vc_whpx::vmm::run(vc_whpx::vmm::VmmArgs {
+        vc_vmm::vmm::run(vc_vmm::vmm::VmmArgs {
             bundle: a.bundle,
-            qmp_port: a.qmp_port,
+            monitor_port: a.monitor_port,
             session_port: a.session_port,
             serial_port: a.serial_port,
             vnc_port: a.vnc_port,

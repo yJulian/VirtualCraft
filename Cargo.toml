@@ -3,8 +3,7 @@ resolver = "2"
 members = [
     "crates/vc-core",
     "crates/vc-disk",
-    "crates/vc-whpx",
-    "crates/vc-qemu",
+    "crates/vc-vmm",
     "crates/vc-hyperv",
     "crates/vc-backends",
     "crates/vc-tpm",
@@ -24,8 +23,7 @@ rust-version = "1.80"
 [workspace.dependencies]
 vc-core = { path = "crates/vc-core" }
 vc-disk = { path = "crates/vc-disk" }
-vc-whpx = { path = "crates/vc-whpx" }
-vc-qemu = { path = "crates/vc-qemu" }
+vc-vmm = { path = "crates/vc-vmm" }
 vc-hyperv = { path = "crates/vc-hyperv" }
 vc-backends = { path = "crates/vc-backends" }
 vc-tpm = { path = "crates/vc-tpm" }
