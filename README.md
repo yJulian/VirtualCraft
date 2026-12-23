@@ -125,9 +125,8 @@ guest. Graphical VMs have a USB tablet: the mouse pointer in the guest sits exac
 (Windows, Linux and OVMF ship the drivers). Until the guest has loaded its USB driver, a PS/2 mouse serves as a
 fallback.
 
-**Not native yet:** SMM, floppy drives,
-Secure Boot (the bundled OVMF has no Secure Boot; WHPX cannot run the SMM build),
-USB devices other than the tablet, UDP port forwards.
+**Not native yet:** SMM (WHPX has none, so Secure Boot uses an OVMF build without SMM: enforcement works, but
+the variable store is not protected against the guest OS), floppy drives.
 
 Older `vm.toml` files with options of the removed QEMU backend still load:
 the backend `qemu` becomes `auto`, the e1000e/RTL8139 cards an e1000, the Cirrus/VirtIO GPU adapters the standard VGA.
