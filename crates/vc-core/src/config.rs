@@ -590,6 +590,11 @@ impl UsbFilter {
     }
 }
 
+/// Most vCPUs a VM can have: x2APIC IDs 0..=255, the largest set that IOAPIC
+/// and MSI interrupts can address without interrupt remapping (both
+/// hypervisor backends support it; see `vc_vmm::hv::MAX_VCPUS`).
+pub const MAX_CPUS: u32 = 256;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hardware {
     pub cpus: u32,

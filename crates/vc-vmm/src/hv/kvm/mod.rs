@@ -4,6 +4,12 @@
 //! emulated in the kernel, the IOAPIC and the 8259 PIC stay in user space –
 //! the same division as on WHPX, so the device model does not change.
 //!
+//! * The in-kernel local APIC offers x2APIC (CPUID says so). With
+//!   `KVM_CAP_X2APIC_API` (32-bit IDs, no 0xFF broadcast quirk) the local APIC
+//!   state in snapshots carries the full x2APIC ID and MSI destinations above
+//!   255 go into `address_hi`; without it a VM is limited to 255 vCPUs. The
+//!   x2APIC registers are part of `KVM_GET_LAPIC`, the APIC base (x2APIC
+//!   enable bit) of the special registers, so snapshots need no extra MSRs.
 //! * IOAPIC and MSI messages are injected with `KVM_SIGNAL_MSI`. For a
 //!   level-triggered vector the backend also installs an MSI route on one of
 //!   the GSIs reserved for the IOAPIC: KVM only reports the EOI of vectors it
@@ -247,9 +253,9 @@ struct Inner {
     vm: OwnedFd,
     vcpus: Vec<VcpuFd>,
     slots: Mutex<Slots>,
-    /// MSI routes of level-triggered vectors: `(vector, address, data)`,
+    /// MSI routes of level-triggered vectors: `(vector, message)`,
     /// GSI = index.
-    level_routes: Mutex<Vec<(u8, u32, u32)>>,
+    level_routes: Mutex<Vec<(u8, MsiMessage)>>,
     xsave_size: usize,
     /// Hyper-V enlightenments are on (synthetic MSRs in snapshots).
     hyperv: bool,
@@ -376,6 +382,20 @@ impl Inner {
         // Unknown MSRs read as 0 and ignore writes (as on WHPX) instead of
         // raising #GP; older kernels without the capability keep the #GP.
         let _ = sys::enable_cap(&vm, sys::CAP_X86_USER_SPACE_MSR, sys::MSR_EXIT_REASON_UNKNOWN);
+        // 32-bit x2APIC IDs (local APIC state, MSI destinations) and APIC ID
+        // 255 as a normal destination. Needs to happen before the vCPUs
+        // exist; without it the in-kernel x2APIC is limited to 255 vCPUs.
+        let flags = sys::X2APIC_API_USE_32BIT_IDS | sys::X2APIC_API_DISABLE_BROADCAST_QUIRK;
+        let x2apic_api = sys::check_extension(&vm, sys::CAP_X2APIC_API) as u64 & flags == flags
+            && sys::enable_cap(&vm, sys::CAP_X2APIC_API, flags).is_ok();
+        let max_vcpus = sys::check_extension(&vm, sys::CAP_MAX_VCPUS).max(sys::check_extension(&vm, sys::CAP_NR_VCPUS));
+        let limit = if x2apic_api { super::MAX_VCPUS } else { super::MAX_XAPIC_VCPUS }.min(max_vcpus.max(1) as u32);
+        if opts.cpus > limit {
+            bail!(
+                "KVM supports at most {limit} vCPUs here{}",
+                if x2apic_api { "" } else { " (no KVM_CAP_X2APIC_API)" }
+            );
+        }
 
         let run_size = ioctl_val(&kvm, sys::GET_VCPU_MMAP_SIZE, 0).context("KVM_GET_VCPU_MMAP_SIZE")? as usize;
         let max_slots = sys::check_extension(&vm, sys::CAP_NR_MEMSLOTS).max(32) as u32;
@@ -400,6 +420,8 @@ impl Inner {
             (false, false)
         };
         apply_patches(&mut cpuid, &opts.cpuid);
+        // The in-kernel local APIC always has x2APIC mode.
+        apply_patches(&mut cpuid, &[super::x2apic_cpuid(true)]);
 
         let mut vcpus = Vec::new();
         for vp in 0..opts.cpus {
@@ -443,16 +465,16 @@ impl Inner {
     }
 
     /// Makes sure KVM reports the EOI of `vector` (see the module docs).
-    fn route_level(&self, vector: u8, address: u32, data: u32) -> Result<()> {
+    fn route_level(&self, vector: u8, msg: MsiMessage) -> Result<()> {
         let mut routes = self.level_routes.lock().unwrap();
         match routes.iter().position(|r| r.0 == vector) {
-            Some(i) if routes[i] == (vector, address, data) => return Ok(()),
-            Some(i) => routes[i] = (vector, address, data),
+            Some(i) if routes[i] == (vector, msg) => return Ok(()),
+            Some(i) => routes[i] = (vector, msg),
             None => {
                 if routes.len() == sys::IOAPIC_PINS {
                     routes.remove(0);
                 }
-                routes.push((vector, address, data));
+                routes.push((vector, msg));
             }
         }
         let mut table = sys::IrqRouting {
@@ -460,13 +482,13 @@ impl Inner {
             flags: 0,
             entries: [sys::IrqRoutingEntry::default(); sys::IOAPIC_PINS],
         };
-        for (i, &(_, address, data)) in routes.iter().enumerate() {
+        for (i, &(_, m)) in routes.iter().enumerate() {
             table.entries[i] = sys::IrqRoutingEntry {
                 gsi: i as u32,
                 kind: sys::IRQ_ROUTING_MSI,
                 flags: 0,
                 pad: 0,
-                u: [address, 0, data, 0, 0, 0, 0, 0],
+                u: [m.address_lo, m.address_hi, m.data, 0, 0, 0, 0, 0],
             };
         }
         ioctl_ptr(&self.vm, sys::SET_GSI_ROUTING, &mut table).context("KVM_SET_GSI_ROUTING")?;
@@ -587,19 +609,28 @@ fn vcpu_cpuid(base: &[CpuidEntry2], vp: u32, cpus: u32) -> Vec<CpuidEntry2> {
     out
 }
 
+/// An MSI message as KVM takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MsiMessage {
+    address_lo: u32,
+    /// Destination bits 31:8 (KVM's x2APIC API), otherwise 0.
+    address_hi: u32,
+    data: u32,
+}
+
 /// The MSI message of an interrupt (what the IOAPIC would send).
-fn msi_message(irq: &Interrupt) -> (u32, u32) {
+fn msi_message(irq: &Interrupt) -> MsiMessage {
     let mode = match irq.mode {
         DeliveryMode::Fixed => 0,
         DeliveryMode::LowestPriority => 1,
         DeliveryMode::Nmi => 4,
     };
-    let address = 0xFEE0_0000
+    let address_lo = 0xFEE0_0000
         | ((irq.destination & 0xFF) << 12)
         | ((irq.mode == DeliveryMode::LowestPriority) as u32) << 3
         | (irq.logical as u32) << 2;
     let data = irq.vector as u32 | (mode << 8) | (1 << 14) | (irq.level_triggered as u32) << 15;
-    (address, data)
+    MsiMessage { address_lo, address_hi: irq.destination & 0xFFFF_FF00, data }
 }
 
 // ------------------------------------------------------------ memory slots
@@ -796,12 +827,16 @@ impl HvVm for KvmVm {
         self.inner.slots.lock().unwrap().query_dirty(&self.inner.vm, gpa, size, bitmap)
     }
 
+    fn x2apic(&self) -> bool {
+        true
+    }
+
     fn interrupt(&self, irq: &Interrupt) -> Result<()> {
-        let (address, data) = msi_message(irq);
+        let m = msi_message(irq);
         if irq.level_triggered && irq.mode != DeliveryMode::Nmi {
-            self.inner.route_level(irq.vector, address, data)?;
+            self.inner.route_level(irq.vector, m)?;
         }
-        let mut msi = sys::Msi { address_lo: address, data, ..Default::default() };
+        let mut msi = sys::Msi { address_lo: m.address_lo, address_hi: m.address_hi, data: m.data, ..Default::default() };
         ioctl_ptr(&self.inner.vm, sys::SIGNAL_MSI, &mut msi).context("KVM_SIGNAL_MSI")?;
         Ok(())
     }
@@ -862,11 +897,12 @@ impl HvVm for KvmVm {
                         Reg::Cr3 => &mut s.cr3,
                         Reg::Cr4 => &mut s.cr4,
                         Reg::Efer => &mut s.efer,
+                        Reg::ApicBase => &mut s.apic_base,
                         _ => bail!("{reg:?} needs a segment or table value"),
                     };
                     *slot = x;
                     match reg {
-                        Reg::Cr0 | Reg::Cr3 | Reg::Cr4 | Reg::Efer => s_dirty = true,
+                        Reg::Cr0 | Reg::Cr3 | Reg::Cr4 | Reg::Efer | Reg::ApicBase => s_dirty = true,
                         _ => r_dirty = true,
                     }
                 }
@@ -1253,15 +1289,29 @@ mod tests {
     #[test]
     fn msi_messages_match_the_ioapic_format() {
         let irq = Interrupt { mode: DeliveryMode::Fixed, logical: false, level_triggered: true, destination: 3, vector: 0x31 };
-        let (address, data) = msi_message(&irq);
-        assert_eq!(address, 0xFEE0_3000);
-        assert_eq!(data, 0xC031); // level, assert, fixed
-        assert_eq!(Interrupt::from_msi(address as u64, data), Some(irq));
+        let m = msi_message(&irq);
+        assert_eq!((m.address_lo, m.address_hi), (0xFEE0_3000, 0));
+        assert_eq!(m.data, 0xC031); // level, assert, fixed
+        assert_eq!(Interrupt::from_msi(m.address_lo as u64, m.data), Some(irq));
 
         let irq = Interrupt { mode: DeliveryMode::LowestPriority, logical: true, level_triggered: false, destination: 0xFF, vector: 0x40 };
-        let (address, data) = msi_message(&irq);
-        assert_eq!(address, 0xFEEF_F00C);
-        assert_eq!(Interrupt::from_msi(address as u64, data), Some(irq));
+        let m = msi_message(&irq);
+        assert_eq!((m.address_lo, m.address_hi), (0xFEEF_F00C, 0));
+        assert_eq!(Interrupt::from_msi(m.address_lo as u64, m.data), Some(irq));
+    }
+
+    #[test]
+    fn x2apic_destinations_use_the_high_address_word() {
+        let irq = Interrupt { mode: DeliveryMode::Fixed, logical: false, level_triggered: false, destination: 0x1_2345, vector: 0x50 };
+        let m = msi_message(&irq);
+        assert_eq!((m.address_lo, m.address_hi), (0xFEE4_5000, 0x1_2300));
+    }
+
+    #[test]
+    fn the_cpuid_announces_x2apic() {
+        let mut t = vec![leaf(1, 0, [0, 0, 0, 0])];
+        apply_patches(&mut t, &[super::super::x2apic_cpuid(true)]);
+        assert_eq!(t[0].ecx, 1 << 21);
     }
 
     #[test]

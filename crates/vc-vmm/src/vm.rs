@@ -27,7 +27,7 @@ use crate::blkio::Quiesce;
 use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
 use crate::bus::{Bus, IrqLine};
 use crate::devices::i8042::{self, I8042};
-use crate::devices::ioapic::{IoApic, IOAPIC_BASE, IOAPIC_SIZE};
+use crate::devices::ioapic::{ioapic_id, IoApic, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::legacy::{AcpiPm, ApmPorts, DebugCon, Pic, APM_PORT, DEBUGCON_PORT};
 use crate::devices::pic::{DualPic, PicPort, PicPortKind, ELCR_PORT, MASTER_PORT, SLAVE_PORT};
 use crate::devices::pit::{Pit, SpeakerPort, PIT_PORT, SPEAKER_PORT};
@@ -345,6 +345,9 @@ impl Vm {
         let uefi = matches!(spec.boot, BootSpec::Uefi { .. });
         let bios = matches!(spec.boot, BootSpec::Bios { .. });
 
+        if spec.cpus == 0 || spec.cpus > hv::MAX_VCPUS {
+            anyhow::bail!("{} vCPUs requested, 1 to {} are supported", spec.cpus, hv::MAX_VCPUS);
+        }
         let enlightened = spec.enlightenments && probe.enlightenments.available();
         if spec.enlightenments && !enlightened {
             eprintln!("Hyper-V enlightenments: not offered by {} on this host, the VM runs without them", probe.name);
@@ -356,6 +359,9 @@ impl Vm {
             cpuid: cpuid_patches(tsc_hz, apic_hz, enlightened),
             enlightenments: enlightened,
         })?;
+        if spec.cpus > hv::MAX_XAPIC_VCPUS && !hv.x2apic() {
+            anyhow::bail!("{} vCPUs need x2APIC, which {} does not offer here", spec.cpus, hv.hypervisor());
+        }
 
         let layout = MemoryLayout::for_size(spec.memory_mib << 20);
         let mut ranges = layout.ranges();
@@ -397,7 +403,7 @@ impl Vm {
 
         // Legacy platform devices. With a BIOS, ISA interrupts also reach
         // the 8259 PIC, whose output vCPU 0 picks up (see `run_vcpu`).
-        let ioapic = Arc::new(Mutex::new(IoApic::new(hv.clone(), spec.cpus as u8)));
+        let ioapic = Arc::new(Mutex::new(IoApic::new(hv.clone(), ioapic_id(spec.cpus))));
         let pic = bios.then(|| {
             let p = hv.clone();
             Arc::new(Mutex::new(DualPic::new(Box::new(move || p.kick(0)))))
@@ -728,6 +734,11 @@ impl Vm {
                     },
                 )?;
                 boot::setup_boot_cpu(&*hv, 0, &boot_state)?;
+                if spec.cpus > hv::MAX_XAPIC_VCPUS {
+                    for vp in 0..spec.cpus {
+                        boot::enable_x2apic(&*hv, vp)?;
+                    }
+                }
             }
             BootSpec::Uefi { code, vars, vars_path } => {
                 let f = Flash::new(hv.clone(), code, vars.clone(), vars_path.clone())?;
@@ -1450,6 +1461,10 @@ impl ExitHandler for VcpuExits<'_> {
             10 => (6, VMWARE_MAGIC, 2, 0),
             // GETHZ: TSC frequency in ebx:eax, APIC bus frequency in ecx.
             45 => (s.tsc_hz & 0xFFFF_FFFF, s.tsc_hz >> 32, s.apic_hz.min(u32::MAX as u64), 0),
+            // GETVCPU_INFO: bit 3 "legacy x2APIC" – x2APIC works without
+            // interrupt remapping. Linux as a VMware guest only enables
+            // x2APIC (and with it CPUs at APIC ID 255) when it is set.
+            68 => ((s.hv.x2apic() as u64) << 3, 0, 0, 0),
             _ => (UNSUPPORTED, UNSUPPORTED, UNSUPPORTED, 0),
         };
         true
@@ -1489,8 +1504,10 @@ fn cpuid_patches(tsc_hz: u64, apic_hz: u64, enlightened: bool) -> Vec<CpuidPatch
         CpuidPatch {
             leaf: 0x1,
             change: CpuidChange::Modify {
-                set: [0, 0, 1 << 31, 0],  // hypervisor present
-                clear: [0, 0, 1 << 21, 0], // no x2APIC: the xAPIC emulation runs
+                // hypervisor present; the backend adds the x2APIC bit
+                // (see `hv::x2apic_cpuid`)
+                set: [0, 0, 1 << 31, 0],
+                clear: [0; 4],
             },
         },
         // Present ourselves as VMware-compatible platform (see the backdoor).

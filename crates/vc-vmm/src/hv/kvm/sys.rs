@@ -99,6 +99,9 @@ pub const CAP_SIGNAL_MSI: i32 = 77;
 pub const CAP_READONLY_MEM: i32 = 81;
 pub const CAP_SPLIT_IRQCHIP: i32 = 121;
 pub const CAP_IMMEDIATE_EXIT: i32 = 136;
+pub const CAP_NR_VCPUS: i32 = 9;
+pub const CAP_MAX_VCPUS: i32 = 66;
+pub const CAP_X2APIC_API: i32 = 129;
 pub const CAP_X86_USER_SPACE_MSR: i32 = 188;
 pub const CAP_XSAVE2: i32 = 208;
 pub const CAP_HYPERV: i32 = 44;
@@ -108,6 +111,12 @@ pub const CAP_SYS_HYPERV_CPUID: i32 = 191;
 
 /// `KVM_CAP_X86_USER_SPACE_MSR`: exit to user space for MSRs KVM does not know.
 pub const MSR_EXIT_REASON_UNKNOWN: u64 = 1 << 1;
+
+/// `KVM_CAP_X2APIC_API`: full 32-bit x2APIC IDs in `KVM_GET/SET_LAPIC` and
+/// in MSI messages (`address_hi` carries destination bits 31:8).
+pub const X2APIC_API_USE_32BIT_IDS: u64 = 1 << 0;
+/// Destination 0xFF is APIC ID 255 for x2APIC targets, not a broadcast.
+pub const X2APIC_API_DISABLE_BROADCAST_QUIRK: u64 = 1 << 1;
 
 // ------------------------------------------------------------ exit codes
 

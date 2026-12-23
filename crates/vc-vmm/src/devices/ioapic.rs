@@ -12,6 +12,12 @@ use crate::hv::{DeliveryMode, HvVm, Interrupt};
 
 pub const IOAPIC_BASE: u64 = 0xFEC0_0000;
 pub const IOAPIC_SIZE: u64 = 0x1000;
+
+/// The IOAPIC's ID (MADT, MP table, its ID register): the first one after
+/// the CPUs' APIC IDs while that fits into 8 bits below the broadcast ID.
+pub fn ioapic_id(cpus: u32) -> u8 {
+    cpus.min(0xFE) as u8
+}
 pub const NUM_PINS: usize = 24;
 
 const MASKED: u64 = 1 << 16;

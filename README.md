@@ -105,10 +105,10 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Area | Implementation |
 |---|---|
 | Hypervisor | `hv` traits (see below); WHPX: `WinHvPlatform.dll` / `WinHvEmulation.dll` (loaded dynamically), partition, memory mapping, vCPU threads |
-| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP via the hypervisor's local APIC emulation, CPUID changes (`hv::CpuidPatch`), MSR exits; Hyper-V enlightenments (`hardware.enlightenments`, on for new Windows VMs, `virtualcraft-cli set <vm> --enlightenments on`): APIC assist (EOI avoidance), relaxed timing, PV spinlock hints, PV TLB flush and IPI hypercalls – implemented by the hypervisor itself (see below) |
+| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP with up to 256 vCPUs via the hypervisor's local APIC emulation in x2APIC mode (WHPX `X2Apic` emulation, xAPIC with at most 255 vCPUs on hosts without it; KVM's in-kernel x2APIC with `KVM_CAP_X2APIC_API`), CPUID changes (`hv::CpuidPatch`; the x2APIC bit follows the backend, not the host), MSR exits; Hyper-V enlightenments (`hardware.enlightenments`, on for new Windows VMs, `virtualcraft-cli set <vm> --enlightenments on`): APIC assist (EOI avoidance), relaxed timing, PV spinlock hints, PV TLB flush and IPI hypercalls – implemented by the hypervisor itself (see below) |
 | Timers | TSC/APIC frequency from the hypervisor (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time); with enlightenments the Hyper-V reference TSC page, frequency MSRs and synthetic timers (direct mode, SynIC) |
 | Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT; for BIOS boots two cascaded 8259 PICs (with ELCR) whose output is injected into the boot CPU as ExtINT (WHPX: pending-event register and interrupt-window exits) |
-| ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects, `\_S5`, fixed power button – own AML generator; for BIOS guests ACPI 2.0 style tables (RSDP 1.0 + RSDT, FADT revision 3, `Processor` objects in `\_PR`) as Windows XP/2003 expect; SMBIOS 3.0 (system, chassis, CPUs, memory) |
+| ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects (MADT: local APIC entries for APIC IDs below 255, local x2APIC + x2APIC NMI entries from 255; `ACPI0007` devices for all), `\_S5`, fixed power button – own AML generator; for BIOS guests ACPI 2.0 style tables (RSDP 1.0 + RSDT, FADT revision 3, `Processor` objects in `\_PR`, xAPIC entries only, so at most 255 CPUs) as Windows XP/2003 expect; SMBIOS 3.0 (system, chassis, CPUs, memory) |
 | Firmware | UEFI: OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`). BIOS: SeaBIOS from ROM below 4 GiB, aliased at 0xE0000, SeaVGABIOS as the VGA option ROM. Both get memory map, boot order, ACPI table loader and SMBIOS through `fw_cfg` (BIOS: with the DMA interface) |
 | Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X). AHCI, NVMe and virtio-blk requests run on one I/O thread per disk (`blkio.rs`): the vCPU only queues them, the thread does image I/O and DMA in submission order (flush/FUA and overlapping writes keep their order) and raises the completion interrupt; NVMe and virtio-blk keep as many requests in flight as their queues hold. Pausing (live snapshots, differencing-disk switch) first drains every queue. IDE stays synchronous. Discard: ATA DATA SET MANAGEMENT/TRIM, NVMe Dataset Management (deallocate) and Write Zeroes (DEAC), virtio-blk `DISCARD`/`WRITE_ZEROES`; discarded ranges read as zeros (advertised as such). VHDX releases whole payload blocks (`PAYLOAD_BLOCK_ZERO`, which in a differencing disk hides the parent; the space is reused for new blocks after the next flush) and zeroes partial ones; RAW punches holes (sparse file: `FSCTL_SET_ZERO_DATA` on Windows, `fallocate(PUNCH_HOLE)` on Linux), else writes zeros |
 | Network | virtio-net with multiqueue (one queue pair per vCPU up to 8, MSI-X vector per queue, control queue with RX filter; single-queue drivers see a one-pair device) or e1000. Modes: built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP/UDP port forwards; bridged via Npcap; **internal** and **host-only** VM-to-VM networks (see below) |
@@ -181,7 +181,7 @@ second hypervisor slots in without touching the devices:
 | Trait | Role |
 |---|---|
 | `Hypervisor` | one per host API: `probe()` (availability, TSC/APIC frequency, Hyper-V enlightenments), `create_vm(&VmOptions)` (vCPU count, CPUID changes, enlightenments) |
-| `HvVm` | one per VM, usable from any thread: map/unmap guest memory (`MapFlags`: RAM, ROM, dirty-tracked), query dirty pages, send interrupts to the local APICs (`Interrupt`, also from MSI messages), kick a vCPU, set registers (`Reg`/`RegValue`), save/restore a vCPU's complete state and the VM-wide hypervisor state (`save_vm`: guest reference clock), hand out vCPU runners |
+| `HvVm` | one per VM, usable from any thread: map/unmap guest memory (`MapFlags`: RAM, ROM, dirty-tracked), query dirty pages, report x2APIC support, send interrupts to the local APICs (`Interrupt` with 32-bit destination, also from MSI messages), kick a vCPU, set registers (`Reg`/`RegValue`), save/restore a vCPU's complete state and the VM-wide hypervisor state (`save_vm`: guest reference clock), hand out vCPU runners |
 | `HvVcpu` | one per vCPU thread: `run(&dyn ExitHandler)` runs the guest until the VM loop has to act (`VcpuExit::Continue`, `Halted`, `Shutdown`) |
 
 The VMM implements `ExitHandler`: port and MMIO accesses, the VMware backdoor, IOAPIC EOIs, the 8259 PIC's
@@ -191,6 +191,17 @@ picks the backend of the host. Saved VM states record the hypervisor and are onl
 `cargo run -p vc-vmm --example hello_guest` is a hypervisor-neutral smoke test. `HvVcpu::run` may handle
 several exits before it returns (KVM completes an I/O exit only by entering the guest again): an exit handler
 that needs the loop to act calls `HvVm::kick`, as the VM's stop/pause requests do.
+
+**vCPU limit: 256.** Both backends run the local APICs with x2APIC (`HvVm::x2apic`); Linux, which sees a VMware
+platform, learns through the backdoor (`GETVCPU_INFO`, "legacy x2APIC") that x2APIC works without interrupt
+remapping. IOAPIC entries and MSIs address 8-bit APIC IDs, so 0..=255 is what devices can reach; going beyond
+needs a virtual IOMMU with interrupt remapping or a paravirtual extended destination ID (`Interrupt::destination`
+and both backends already take 32-bit IDs; KVM puts bits 31:8 into the MSI's `address_hi`). With more than 255
+vCPUs the VMM switches the CPUs to x2APIC before a direct kernel boot, as firmware does (OVMF does it itself);
+on WHPX hosts without the x2APIC emulation mode the VM falls back to xAPIC (CPUID bit cleared, 255 vCPUs at most);
+with Hyper-V enlightenments Linux sees Hyper-V instead, treats x2APIC as usable by itself and runs the
+enlightened APIC in x2APIC mode (on WHPX the hypervisor's, on KVM the in-kernel synthetic APIC MSRs);
+BIOS guests see 255 CPUs at most.
 
 #### Hyper-V enlightenments (`hv::hyperv`)
 
@@ -244,8 +255,12 @@ Tested (December 2026, WSL2 with nested KVM, kernel 6.18, Intel; `virtualcraft-c
 * Pause/resume, `reset`, guest `reboot`, ACPI shutdown (`virtualcraft-cli stop`), forced stop.
 * Live snapshot round trip: `snapshot create` on the running VM, changes to RAM and disk, `stop --force`,
   `snapshot restore`, `start` – the guest resumes with RAM (tmpfs file) and disk contents of the snapshot.
+* x2APIC (Alpine 6.12): "x2apic enabled" with 8, 64 and 256 vCPUs (direct kernel boot) and 256 vCPUs under
+  OVMF; the virtio-blk MSI-X and the COM1 IOAPIC interrupt pinned to the CPU with APIC ID 255 arrive there;
+  live snapshot round trips with 8, 64 and 256 vCPUs. The same on WHPX (Windows 11, Intel), there UEFI with 4 vCPUs.
+  With `hardware.enlightenments` ("Using enlightened APIC (x2apic mode)"): 8 vCPUs on both, 256 on KVM.
 
-Not tested yet: Windows guests, the GUI on Linux, SMP beyond 4 vCPUs, AMD hosts, bare-metal (non-nested)
+Not tested yet: Windows guests, the GUI on Linux, AMD hosts, bare-metal (non-nested)
 KVM, VMware SVGA/3D, USB/xHCI devices besides the tablet, shared folders, guest tools via the backdoor.
 
 Requirements and differences:

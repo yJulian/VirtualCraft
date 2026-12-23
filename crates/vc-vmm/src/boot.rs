@@ -206,6 +206,17 @@ pub fn load_linux(mem: &GuestMemory, layout: &MemoryLayout, image: &BootImage) -
     Ok(BootState { entry: load_addr + 0x200 })
 }
 
+/// Switches the local APIC of `vp` to x2APIC mode, as firmware does when an
+/// APIC ID does not fit into 8 bits: Linux only takes the MADT's x2APIC
+/// entries when x2APIC is on before it parses them.
+pub fn enable_x2apic(hv: &dyn HvVm, vp: u32) -> Result<()> {
+    const ENABLE: u64 = 1 << 11;
+    const X2APIC: u64 = 1 << 10;
+    const BSP: u64 = 1 << 8;
+    let base = 0xFEE0_0000 | ENABLE | X2APIC | if vp == 0 { BSP } else { 0 };
+    hv.set_registers(vp, &[(Reg::ApicBase, RegValue::U64(base))])
+}
+
 /// Puts the boot CPU into 64-bit long mode at the kernel entry point.
 pub fn setup_boot_cpu(hv: &dyn HvVm, vp: u32, boot: &BootState) -> Result<()> {
     let segment = |limit, selector, attributes| RegValue::Segment(Segment { base: 0, limit, selector, attributes });

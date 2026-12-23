@@ -95,7 +95,10 @@ pub struct SyntheticFeaturesBanks {
     pub bank0: u64,
 }
 
+/// `WHV_X64_LOCAL_APIC_EMULATION_MODE`: xAPIC only (MMIO page).
 pub const LOCAL_APIC_EMULATION_XAPIC: u32 = 1;
+/// xAPIC plus x2APIC (MSRs 0x800-0x8FF once the guest enables it).
+pub const LOCAL_APIC_EMULATION_X2APIC: u32 = 2;
 
 pub mod map_flags {
     pub const READ: u32 = 0x1;

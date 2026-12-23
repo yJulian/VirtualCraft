@@ -3,7 +3,9 @@
 //! WHPX reports device accesses as raw exits; MMIO and string I/O go
 //! through Microsoft's instruction emulator (`WinHvEmulation.dll`), whose
 //! callbacks end in the [`ExitHandler`]. The local APIC is emulated by the
-//! hypervisor (xAPIC mode); the 8259 PIC reaches vCPU 0 as ExtINT events.
+//! hypervisor – in x2APIC mode (`WHvX64LocalApicEmulationModeX2Apic`; the
+//! x2APIC MSRs never reach the VMM), or xAPIC on hosts that refuse it, with
+//! the CPUID bit cleared; the 8259 PIC reaches vCPU 0 as ExtINT events.
 //! Hyper-V enlightenments ([`hyperv`]) are the partition's synthetic
 //! processor features: the Windows hypervisor implements them itself.
 
@@ -45,22 +47,22 @@ impl Hypervisor for Whpx {
         } else {
             0
         };
-        let partition = Arc::new(Partition::new(&PartitionOptions {
-            cpus: opts.cpus,
-            local_apic: true,
-            // #GP exits let user-mode tools reach the VMware backdoor port
-            // (an IN from ring 3 faults before the hypervisor sees it).
-            extended_exits: sys::extended_exits::X64_CPUID
-                | sys::extended_exits::X64_MSR
-                | sys::extended_exits::EXCEPTION,
-            exception_bitmap: 1 << sys::VECTOR_GP,
-            cpuid_exit_leaves: cpuid.iter().map(|p| p.leaf).collect(),
-            synthetic_features: synthetic,
-        })?);
+        // x2APIC emulation where the host has it; older hosts refuse the
+        // mode, then the partition is built again with xAPIC.
+        let (partition, x2apic) = match create_partition(opts, &cpuid, synthetic, true) {
+            Ok(p) => (p, true),
+            Err(e) if opts.cpus <= super::MAX_XAPIC_VCPUS => {
+                eprintln!("WHPX: no x2APIC emulation ({e:#}), using xAPIC");
+                (create_partition(opts, &cpuid, synthetic, false)?, false)
+            }
+            Err(e) => return Err(e.context(format!("{} vCPUs need the x2APIC emulation", opts.cpus))),
+        };
+        let partition = Arc::new(partition);
         for vp in 0..opts.cpus {
             partition.create_vcpu(vp)?;
         }
-        Ok(Arc::new(WhpxVm { partition, cpuid: cpuid.into(), enlightened: synthetic != 0 }))
+        cpuid.push(super::x2apic_cpuid(x2apic));
+        Ok(Arc::new(WhpxVm { partition, cpuid: cpuid.into(), x2apic, enlightened: synthetic != 0 }))
     }
 }
 
@@ -145,6 +147,22 @@ fn recommendations(bank: u64) -> CpuidPatch {
     }
 }
 
+fn create_partition(opts: &VmOptions, cpuid: &[CpuidPatch], synthetic: u64, x2apic: bool) -> Result<Partition> {
+    let mut cpuid_exit_leaves: Vec<u32> = cpuid.iter().map(|p| p.leaf).chain([1]).collect();
+    cpuid_exit_leaves.sort_unstable();
+    cpuid_exit_leaves.dedup();
+    Partition::new(&PartitionOptions {
+        cpus: opts.cpus,
+        local_apic: Some(if x2apic { sys::LOCAL_APIC_EMULATION_X2APIC } else { sys::LOCAL_APIC_EMULATION_XAPIC }),
+        // #GP exits let user-mode tools reach the VMware backdoor port
+        // (an IN from ring 3 faults before the hypervisor sees it).
+        extended_exits: sys::extended_exits::X64_CPUID | sys::extended_exits::X64_MSR | sys::extended_exits::EXCEPTION,
+        exception_bitmap: 1 << sys::VECTOR_GP,
+        cpuid_exit_leaves,
+        synthetic_features: synthetic,
+    })
+}
+
 const NAME: &str = "WHPX";
 const LONG_NAME: &str = "Windows Hypervisor Platform";
 
@@ -196,6 +214,8 @@ fn probe() -> HvProbe {
 struct WhpxVm {
     partition: Arc<Partition>,
     cpuid: Arc<[CpuidPatch]>,
+    /// The local APIC runs in the x2APIC emulation mode.
+    x2apic: bool,
     /// The partition has Hyper-V synthetic processor features.
     enlightened: bool,
 }
@@ -265,6 +285,7 @@ fn reg_name(r: Reg) -> u32 {
         Reg::Cr3 => reg::CR3,
         Reg::Cr4 => reg::CR4,
         Reg::Efer => reg::EFER,
+        Reg::ApicBase => reg::APIC_BASE,
     }
 }
 
@@ -329,8 +350,12 @@ impl HvVm for WhpxVm {
         self.partition.query_dirty(gpa, size, bitmap)
     }
 
+    fn x2apic(&self) -> bool {
+        self.x2apic
+    }
+
     fn interrupt(&self, irq: &Interrupt) -> Result<()> {
-        // WHV_INTERRUPT_TYPE
+        // WHV_INTERRUPT_TYPE (the destination is a full 32-bit APIC ID)
         let kind = match irq.mode {
             DeliveryMode::Fixed => 0,
             DeliveryMode::LowestPriority => 1,
@@ -709,10 +734,8 @@ fn handle_exception(p: &Partition, vp: u32, exits: &dyn ExitHandler, exit: &RunV
 fn handle_cpuid(p: &Partition, vp: u32, patches: &[CpuidPatch], exit: &RunVpExitContext) -> Result<()> {
     let c = *exit.cpuid();
     let host = [c.default_result_rax, c.default_result_rbx, c.default_result_rcx, c.default_result_rdx].map(|v| v as u32);
-    let result = match patches.iter().find(|patch| patch.leaf == c.rax as u32) {
-        Some(patch) => patch.change.apply(host),
-        None => host,
-    };
+    // Every change of the leaf, in order (the VMM's, then the backend's own).
+    let result = patches.iter().filter(|patch| patch.leaf == c.rax as u32).fold(host, |r, patch| patch.change.apply(r));
     p.set_registers(
         vp,
         &[reg::RAX, reg::RBX, reg::RCX, reg::RDX, reg::RIP],

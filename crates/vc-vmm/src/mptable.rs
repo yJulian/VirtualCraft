@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 
-use crate::devices::ioapic::IOAPIC_BASE;
+use crate::devices::ioapic::{ioapic_id, IOAPIC_BASE};
 use crate::memory::GuestMemory;
 
 pub const MPTABLE_ADDR: u64 = 0xF_0000;
@@ -15,11 +15,12 @@ fn checksum(bytes: &[u8]) -> u8 {
 
 /// Writes the floating pointer and configuration table to [`MPTABLE_ADDR`].
 pub fn write(mem: &GuestMemory, cpus: u32) -> Result<()> {
-    let ioapic_id = cpus as u8;
+    let ioapic_id = ioapic_id(cpus);
     let mut entries: Vec<u8> = Vec::new();
     let mut count: u16 = 0;
 
-    for cpu in 0..cpus {
+    // 8-bit APIC IDs only; x2APIC CPUs are in the MADT alone.
+    for cpu in 0..cpus.min(crate::hv::MAX_XAPIC_VCPUS) {
         let mut e = [0u8; 20];
         e[0] = 0; // processor
         e[1] = cpu as u8; // local APIC id
