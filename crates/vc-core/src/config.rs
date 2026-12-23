@@ -668,7 +668,7 @@ impl Default for Hardware {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Display {
     #[serde(default)]
     pub mode: DisplayMode,
@@ -678,9 +678,47 @@ pub struct Display {
     /// experimental).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accel3d: bool,
+    /// Monitors of the VMware SVGA adapter (native backend, 1 to
+    /// [`MAX_MONITORS`]; the guest needs open-vm-tools to use more than one).
+    #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
+    pub monitors: u32,
     /// Clipboard sharing while the display is open (needs open-vm-tools or vc-agent in the guest).
     #[serde(default, skip_serializing_if = "is_default_clipboard")]
     pub clipboard: ClipboardMode,
+}
+
+/// Most monitors of one VM (`display.monitors`).
+pub const MAX_MONITORS: u32 = 4;
+
+fn one_monitor() -> u32 {
+    1
+}
+
+fn is_one_monitor(n: &u32) -> bool {
+    *n == 1
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Display {
+            mode: DisplayMode::default(),
+            adapter: VideoAdapter::default(),
+            accel3d: false,
+            monitors: 1,
+            clipboard: ClipboardMode::default(),
+        }
+    }
+}
+
+impl Display {
+    /// The monitors the VM gets: more than one only on the VMware SVGA adapter.
+    pub fn effective_monitors(&self) -> u32 {
+        if self.adapter == VideoAdapter::Vmware {
+            self.monitors.clamp(1, MAX_MONITORS)
+        } else {
+            1
+        }
+    }
 }
 
 fn is_default_clipboard(m: &ClipboardMode) -> bool {
@@ -891,5 +929,22 @@ mod tests {
         assert_eq!(back.network.model, NicModel::E1000);
         assert_eq!("qemu".parse::<BackendKind>().unwrap(), BackendKind::Auto);
         assert_eq!("e1000e".parse::<NicModel>().unwrap(), NicModel::E1000);
+    }
+
+    #[test]
+    fn monitors_default_to_one_and_stay_out_of_the_file() {
+        let mut cfg = VmConfig::new("Multi", OsType::Linux);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("monitors"), "{text}");
+        let back: VmConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.display.monitors, 1);
+        cfg.display.monitors = 3;
+        let back: VmConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.display.monitors, 3);
+        // Only the VMware SVGA adapter has several.
+        assert_eq!(back.display.effective_monitors(), 1);
+        cfg.display.adapter = VideoAdapter::Vmware;
+        cfg.display.monitors = 9;
+        assert_eq!(cfg.display.effective_monitors(), MAX_MONITORS);
     }
 }

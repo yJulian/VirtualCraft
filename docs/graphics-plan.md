@@ -120,6 +120,28 @@ Windows guest, stage 2:
   also after reboots. Test-signed (test mode); release needs attestation signing.
 - [x] Firmware display for the SVGA adapter under OVMF: QEMU-style `ramfb` through `fw_cfg` (OVMF has no
   driver for 15AD:0405), shown until the guest enables SVGA mode.
+- [x] Several monitors (`display.monitors` 1–4, `--monitors`, settings page; VMware SVGA only). Device:
+  `SVGA_REG_NUM_DISPLAYS` reports them; monitor n shows screen target n (`vmwgfx` STDU, root position from
+  `DEFINE_GB_SCREENTARGET`) or screen object n (`SVGA_CAP_SCREEN_OBJECT_2`: `DEFINE_SCREEN`, `DESTROY_SCREEN`,
+  `DEFINE_GMRFB`, both `BLIT_*_GMRFB` directions and the annotation commands, backed by the video memory; GMRs
+  other than the framebuffer are refused). One shared-memory section per monitor with its own dirty tracking
+  (one WHPX dirty-page query per frame for all VRAM-backed monitors) and its own cursor state; the cursor is
+  shown on the monitor under its hotspot. The shared GPU texture (3D) is used for monitor 0 only, the others
+  always come as pixels. GuestRPC sends the full topology (`DisplayTopology_Set n , x y w h , ...`, monitors
+  side by side, unsized ones at 1024×768) once the guest reports `display_topology_set`, so open-vm-tools'
+  resolutionKMS switches the extra `vmwgfx` display units on (`DRM_VMW_UPDATE_LAYOUT`). Monitor commands
+  (`vc-display`, `vc-resize`, `screendump`, `input-send-event`) take an optional `"screen"`; pointer positions
+  are relative to that monitor and mapped onto the desktop bounding box the USB tablet spans. GUI: one tab per
+  monitor in the display view (shown monitor gets input, follows the window size, screenshots); a monitor the
+  guest leaves off says so. VNC shows monitor 0 only (pointer mapped into the desktop); a bounding-box picture
+  would need per-monitor composition and leaves gaps for uneven layouts.
+  Not tested in a real guest yet (unit tests drive screen targets and screen objects through the command
+  paths). Windows: `vcdisp` stays single-monitor. Missing for more: N child devices in
+  `DxgkDdiQueryChildRelations`/`QueryChildStatus`, N VidPN sources and targets with their paths in
+  `IsSupportedVidPn`/`EnumVidPnCofuncModality`/`CommitVidPn`, a VRAM region, pitch and mode list per source,
+  `PresentDisplayOnly` per source (copy into that region), programming the sources through `DEFINE_SCREEN`
+  instead of the legacy `WIDTH`/`HEIGHT` registers, hot-plug of children when the host topology changes, and
+  `vc-agent` applying the whole topology (`SetDisplayConfig`) instead of only the first rectangle.
 - [ ] SVGA3D DX host – first part done. Fedora 45 live (Mesa `svga`, `vmwgfx` SM4) runs GNOME Shell and GTK4
   apps rendered through Direct3D 11 (Intel Iris Xe; same picture as with 2D). Fixes the real guest needed:
   surface-only DX commands outside DX contexts (vmwgfx dirty tracking), shader signatures derived from the

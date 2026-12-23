@@ -259,6 +259,7 @@ fn main() -> anyhow::Result<()> {
             // VC_VIDEO=vmware: VMware SVGA; VC_ACCEL3D=1: with SVGA3D on the host GPU
             video: if env("VC_VIDEO").as_deref() == Some("vmware") { VideoModel::Svga } else { VideoModel::Std },
             accel3d: env("VC_ACCEL3D").is_some(),
+            monitors: env("VC_MONITORS").and_then(|v| v.parse().ok()).unwrap_or(1),
             serial_sink: {
                 let (keys_start, trigger, serial_text) = (keys_start.clone(), trigger.clone(), serial_text.clone());
                 Arc::new(move |b: &[u8]| {

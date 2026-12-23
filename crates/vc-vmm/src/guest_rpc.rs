@@ -122,8 +122,9 @@ pub struct GuestRpc {
     /// "tools.capability.resolution_server") and whether it takes topologies.
     resolution_app: Option<String>,
     topology: bool,
-    /// The last requested resolution, sent once a tools application can take it.
-    wanted: Option<(u32, u32)>,
+    /// The last requested size per monitor, sent once a tools application
+    /// can take it (see `flush_resolution`).
+    wanted: Vec<Option<(u32, u32)>>,
     /// Work around GNOME keeping standard modes (see `avoid_standard_mode`).
     avoid_standard_modes: bool,
     clipboard: Clipboard,
@@ -153,9 +154,11 @@ struct Clipboard {
 }
 
 impl GuestRpc {
-    /// `avoid_standard_modes`: for Linux desktops (GNOME), not needed for Windows.
-    pub fn new(avoid_standard_modes: bool) -> Self {
-        GuestRpc { avoid_standard_modes, ..Default::default() }
+    /// `avoid_standard_modes`: for Linux desktops (GNOME), not needed for
+    /// Windows. `monitors`: displays of the adapter (the topology sent to
+    /// the guest has that many).
+    pub fn new(avoid_standard_modes: bool, monitors: usize) -> Self {
+        GuestRpc { avoid_standard_modes, wanted: vec![None; monitors.max(1)], ..Default::default() }
     }
 
     /// Handles `BDOOR_CMD_MESSAGE`; returns the output registers.
@@ -425,7 +428,12 @@ impl GuestRpc {
             "vmx.capability.copypaste_version" => "1 4".into(),
             "vmx.capability.dnd_version" => "1 1".into(),
             "tools.capability.display_topology_set" => {
+                let before = self.topology;
                 self.topology = words.next().is_some_and(|v| v != "0");
+                // Extra monitors need a topology: send it as soon as possible.
+                if self.topology && !before && self.wanted.len() > 1 {
+                    self.flush_resolution();
+                }
                 "1 ".into()
             }
             _ => "1 ".into(),
@@ -437,11 +445,15 @@ impl GuestRpc {
         std::mem::take(&mut self.setup_done)
     }
 
-    /// Asks the guest to switch to `width`×`height` (sent as soon as a tools
-    /// application with resolution support is running).
-    pub fn request_resolution(&mut self, width: u32, height: u32) {
-        self.wanted = Some(if self.avoid_standard_modes { avoid_standard_mode(width, height) } else { (width, height) });
-        self.flush_resolution();
+    /// Asks the guest to give monitor `screen` the size `width`×`height`;
+    /// the other monitors keep what was asked for them before. Sent as soon
+    /// as a tools application with resolution support is running.
+    pub fn request_screen_size(&mut self, screen: usize, width: u32, height: u32) {
+        let size = if self.avoid_standard_modes { avoid_standard_mode(width, height) } else { (width, height) };
+        if let Some(slot) = self.wanted.get_mut(screen) {
+            *slot = Some(size);
+            self.flush_resolution();
+        }
     }
 
     /// A text arrived from the guest; counts as a change unless it is what we know.
@@ -619,21 +631,43 @@ impl GuestRpc {
         self.resolution_app.is_some()
     }
 
+    /// Sends the wanted sizes to the tools application. One monitor: only
+    /// after a request. Several: always (the guest enables the extra
+    /// monitors only through a topology); sizes never asked for are
+    /// [`DEFAULT_SCREEN`], and the monitors stand side by side, left to
+    /// right, in the order of the guest's display units. Without topology
+    /// support only monitor 0 can be set.
     fn flush_resolution(&mut self) {
-        let (Some((w, h)), Some(app)) = (self.wanted, self.resolution_app.clone()) else { return };
-        let command = if self.topology {
-            format!("DisplayTopology_Set 1 , 0 0 {w} {h}")
-        } else {
-            format!("Resolution_Set {w} {h}")
-        };
+        let Some(app) = self.resolution_app.clone() else { return };
+        let Some(command) = topology_command(&self.wanted, self.topology) else { return };
         if let Some(ch) = self.channels.values_mut().find(|c| c.tclo && c.app.as_deref() == Some(app.as_str())) {
             // Only the newest request matters.
             ch.queue.retain(|c| !c.starts_with(b"DisplayTopology_Set") && !c.starts_with(b"Resolution_Set"));
+            eprintln!("guest-rpc: asking “{app}” for “{command}”");
             ch.queue.push(command.into_bytes());
-            eprintln!("guest-rpc: asking “{app}” for {w}×{h}");
         }
     }
 }
+
+/// The TCLO command that gives the monitors the `wanted` sizes (see
+/// `GuestRpc::flush_resolution`), `None` if there is nothing to ask for.
+fn topology_command(wanted: &[Option<(u32, u32)>], topology: bool) -> Option<String> {
+    if wanted.len() > 1 && topology {
+        let mut x = 0;
+        let mut command = format!("DisplayTopology_Set {}", wanted.len());
+        for size in wanted {
+            let (w, h) = size.unwrap_or(DEFAULT_SCREEN);
+            command += &format!(" , {x} 0 {w} {h}");
+            x += w;
+        }
+        return Some(command);
+    }
+    let (w, h) = (*wanted.first()?)?;
+    Some(if topology { format!("DisplayTopology_Set 1 , 0 0 {w} {h}") } else { format!("Resolution_Set {w} {h}") })
+}
+
+/// Size of a monitor nobody asked a size for (what `vmwgfx` starts with).
+pub const DEFAULT_SCREEN: (u32, u32) = (1024, 768);
 
 /// The largest clipboard image (PNG file) shared with a guest.
 pub const MAX_IMAGE: usize = 16 << 20;
@@ -763,7 +797,7 @@ mod tests {
 
     #[test]
     fn clipboard_roundtrip() {
-        let mut rpc = GuestRpc::new(false);
+        let mut rpc = GuestRpc::new(false, 1);
         {
             let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
             tclo.send("");
@@ -803,7 +837,7 @@ mod tests {
     #[test]
     fn setup_done_signals() {
         for request in ["vc.setup.done", "info-set guestinfo.vc.setup done"] {
-            let mut rpc = GuestRpc::new(false);
+            let mut rpc = GuestRpc::new(false, 1);
             {
                 let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
                 rpci.send("info-set guestinfo.other done");
@@ -824,7 +858,7 @@ mod tests {
 
     #[test]
     fn image_clipboard_with_the_agent() {
-        let mut rpc = GuestRpc::new(false);
+        let mut rpc = GuestRpc::new(false, 1);
         {
             let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
             tclo.send("");
@@ -880,7 +914,7 @@ mod tests {
 
     #[test]
     fn open_vm_tools_copy_paste() {
-        let mut rpc = GuestRpc::new(false);
+        let mut rpc = GuestRpc::new(false, 1);
         let (id, cookie) = {
             let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
             tclo.send("");
@@ -928,7 +962,7 @@ mod tests {
 
     #[test]
     fn files_go_to_the_agent_step_by_step() {
-        let mut rpc = GuestRpc::new(false);
+        let mut rpc = GuestRpc::new(false, 1);
         let (dir, plan) = drop_plan("agent", b"hello");
         assert_eq!(rpc.drop_method(), None);
         assert!(rpc.drop_to_agent(plan.clone()).is_err());
@@ -980,7 +1014,7 @@ mod tests {
 
     #[test]
     fn files_go_to_open_vm_tools_through_the_clipboard() {
-        let mut rpc = GuestRpc::new(false);
+        let mut rpc = GuestRpc::new(false, 1);
         let (dir, plan) = drop_plan("vmtools", b"hello");
         let contents = crate::filedrop::file_contents(&plan).unwrap();
         assert!(rpc.drop_to_vmtools(&contents, 1, 5).is_err());
@@ -1020,8 +1054,9 @@ mod tests {
     }
 
     #[test]
-    fn tools_loop_gets_the_resolution() {        let mut rpc = GuestRpc::new(true);
-        rpc.request_resolution(1920, 1080);
+    fn tools_loop_gets_the_resolution() {
+        let mut rpc = GuestRpc::new(true, 1);
+        rpc.request_screen_size(0, 1920, 1080);
 
         let (tclo_id, tclo_cookie) = {
             let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
@@ -1049,5 +1084,48 @@ mod tests {
         // A wrong cookie is refused.
         tclo.cookie.0 ^= 1;
         assert_eq!(tclo.call(msg::RECVSIZE, 0).ecx, 0);
+    }
+
+    #[test]
+    fn topology_for_several_monitors() {
+        // One monitor: nothing until asked; without topology support a plain resolution.
+        assert_eq!(topology_command(&[None], true), None);
+        assert_eq!(topology_command(&[Some((800, 600))], false).as_deref(), Some("Resolution_Set 800 600"));
+        // Several: all of them, side by side, defaults for those never asked for.
+        let wanted = [Some((1920, 1078)), None, Some((1280, 1024))];
+        assert_eq!(
+            topology_command(&wanted, true).as_deref(),
+            Some("DisplayTopology_Set 3 , 0 0 1920 1078 , 1920 0 1024 768 , 2944 0 1280 1024")
+        );
+        assert_eq!(topology_command(&wanted, false).as_deref(), Some("Resolution_Set 1920 1078"));
+
+        // The extra monitors are switched on as soon as the tools can take a topology.
+        let mut rpc = GuestRpc::new(false, 2);
+        let (id, cookie) = {
+            let mut tclo = Guest::open(&mut rpc, TCLO_PROTOCOL);
+            tclo.send("");
+            assert_eq!(tclo.receive(), "reset");
+            tclo.send("OK ATR toolbox");
+            assert_eq!(tclo.receive(), "Capabilities_Register");
+            (tclo.id, tclo.cookie)
+        };
+        {
+            let mut rpci = Guest::open(&mut rpc, RPCI_PROTOCOL);
+            rpci.send("tools.capability.resolution_server toolbox 1");
+            assert_eq!(rpci.receive(), "1 ");
+            rpci.send("tools.capability.display_topology_set 2");
+            assert_eq!(rpci.receive(), "1 ");
+        }
+        let mut tclo = Guest { rpc: &mut rpc, id, cookie };
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "DisplayTopology_Set 2 , 0 0 1024 768 , 1024 0 1024 768");
+        // A size for the second monitor keeps the first one's.
+        tclo.rpc.request_screen_size(1, 1600, 1200);
+        tclo.rpc.request_screen_size(0, 1280, 720);
+        tclo.rpc.request_screen_size(5, 640, 480);
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "DisplayTopology_Set 2 , 0 0 1280 720 , 1280 0 1600 1200");
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "");
     }
 }

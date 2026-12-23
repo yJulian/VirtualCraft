@@ -43,80 +43,123 @@ struct Pointer {
 
 static POINTER: Mutex<Pointer> = Mutex::new(Pointer { nx: 0.0, ny: 0.0, x: 0.0, y: 0.0, buttons: 0 });
 
-/// Name of the shared framebuffer section, created on the first request.
-static DISPLAY: OnceLock<Result<String, String>> = OnceLock::new();
+/// The shared framebuffer sections, one per monitor, created on request.
+static DISPLAYS: Mutex<Vec<Option<Arc<FramebufferWriter>>>> = Mutex::new(Vec::new());
+/// The thread that fills them, started with the first section.
+static DISPLAY_THREAD: OnceLock<Result<(), String>> = OnceLock::new();
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Without reader pings for this long, rendering pauses.
 const VIEWER_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Creates the shared framebuffer and a thread that publishes the guest
-/// picture into it (about 60 times a second while a window watches).
-fn start_display(current: CurrentVm) -> Result<String, String> {
-    let writer = FramebufferWriter::create().map_err(|e| format!("{e:#}"))?;
+/// Name of the shared framebuffer section of monitor `screen` (created on
+/// the first request, with the thread that publishes the pictures).
+fn display_section(current: &CurrentVm, screen: usize) -> Result<String, String> {
+    DISPLAY_THREAD.get_or_init(|| start_display(current.clone())).clone()?;
+    let mut list = DISPLAYS.lock().unwrap();
+    if list.len() <= screen {
+        list.resize(screen + 1, None);
+    }
+    if let Some(w) = &list[screen] {
+        return Ok(w.name().to_string());
+    }
+    let writer = Arc::new(FramebufferWriter::create().map_err(|e| format!("{e:#}"))?);
     let name = writer.name().to_string();
+    list[screen] = Some(writer);
+    Ok(name)
+}
+
+/// What the display thread keeps per monitor.
+#[derive(Default)]
+struct Published {
+    screen: Screen,
+    ping: u64,
+    seen: Option<Instant>,
+    cursor_sent: Option<CursorState>,
+}
+
+/// A thread that publishes the guest's monitors into their sections (about
+/// 60 times a second while a window watches).
+fn start_display(current: CurrentVm) -> Result<(), String> {
     std::thread::Builder::new()
         .name("display".into())
         .spawn(move || {
-            let mut screen = Screen::default();
+            let mut published: Vec<Published> = Vec::new();
             let mut shown = std::sync::Weak::<Vm>::new();
-            let (mut ping, mut seen) = (writer.reader_ping(), Instant::now());
             let mut gpu_mode = false;
-            let mut cursor_sent: Option<CursorState> = None;
             loop {
                 std::thread::sleep(FRAME_INTERVAL);
-                let now = writer.reader_ping();
-                if now != ping {
-                    (ping, seen) = (now, Instant::now());
-                } else if seen.elapsed() > VIEWER_TIMEOUT {
+                let writers = DISPLAYS.lock().unwrap().clone();
+                published.resize_with(writers.len(), Published::default);
+                // Only monitors whose window still watches are rendered.
+                let mut watched = vec![false; writers.len()];
+                for (i, w) in writers.iter().enumerate() {
+                    let (Some(w), p) = (w, &mut published[i]) else { continue };
+                    let now = w.reader_ping();
+                    if now != p.ping || p.seen.is_none() {
+                        (p.ping, p.seen) = (now, Some(Instant::now()));
+                    }
+                    watched[i] = p.seen.is_some_and(|t| t.elapsed() <= VIEWER_TIMEOUT);
+                }
+                if !watched.contains(&true) {
                     continue;
                 }
                 let Some(vm) = current.lock().unwrap().clone() else { continue };
-                // A new machine after a reboot starts from a blank picture.
+                // A new machine after a reboot starts from blank pictures.
                 if !shown.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &vm)) {
                     shown = Arc::downgrade(&vm);
-                    screen = Screen::default();
+                    published.iter_mut().for_each(|p| (p.screen, p.cursor_sent) = (Screen::default(), None));
                 }
-                // With 3D and a viewer that can open it, frames go through
-                // a shared GPU texture and the viewer draws the cursor.
-                let gpu = writer.reader_gpu_capable() && vm.gpu_presentable();
+                // With 3D and a viewer that can open it, monitor 0's frames go
+                // through a shared GPU texture and the viewer draws the cursor.
+                let first = writers.first().cloned().flatten();
+                let gpu = watched[0] && first.as_ref().is_some_and(|w| w.reader_gpu_capable()) && vm.gpu_presentable();
                 if gpu != gpu_mode {
                     eprintln!("display: frames {}", if gpu { "via shared GPU texture" } else { "via shared memory" });
                     gpu_mode = gpu;
-                    screen = Screen::default();
-                    cursor_sent = None;
+                    (published[0].screen, published[0].cursor_sent) = (Screen::default(), None);
                 }
                 // A viewer that draws the cursor itself (at its own pointer
                 // position) gets it separately; GPU frames never contain it.
-                let viewer_cursor = gpu || writer.reader_draws_cursor();
-                if gpu {
-                    if let Some(p) = vm.present_gpu(&mut screen) {
-                        let frame = GpuFrame { name: p.texture.name, generation: p.texture.generation };
-                        writer.publish_gpu(&frame, p.width, p.height, p.dirty);
+                // (All windows of one VM come from the same viewer.)
+                let draws_cursor = |i: usize| writers[i].as_ref().is_some_and(|w| w.reader_draws_cursor()) || (i == 0 && gpu);
+                let viewer_cursor = (0..writers.len()).any(|i| watched[i] && draws_cursor(i));
+                let mut screens: Vec<Screen> = published.iter_mut().map(|p| std::mem::take(&mut p.screen)).collect();
+                let (frame, dirty) = vm.update_screens(&mut screens, !viewer_cursor, gpu);
+                for (p, s) in published.iter_mut().zip(screens) {
+                    p.screen = s;
+                }
+                if let (Some(p), Some(w)) = (frame, &first) {
+                    let frame = GpuFrame { name: p.texture.name, generation: p.texture.generation };
+                    w.publish_gpu(&frame, p.width, p.height, p.dirty);
+                }
+                for (i, w) in writers.iter().enumerate() {
+                    let Some(w) = w else { continue };
+                    let p = &mut published[i];
+                    if let Some(Some(d)) = dirty.get(i) {
+                        w.publish(p.screen.width, p.screen.height, &p.screen.rgba, *d);
                     }
-                } else if let Some(dirty) = vm.update_screen(&mut screen, !viewer_cursor) {
-                    writer.publish(screen.width, screen.height, &screen.rgba, dirty);
-                }
-                if !viewer_cursor {
-                    continue;
-                }
-                if let Some(mut c) = vm.cursor_state() {
-                    let image_known = cursor_sent.as_ref().is_some_and(|s| s.serial == c.serial);
-                    let moved = cursor_sent.as_ref().map_or(true, |s| (s.visible, s.x, s.y) != (c.visible, c.x, c.y));
-                    if !image_known || moved {
-                        let rgba = std::mem::take(&mut c.rgba);
-                        let sent = CursorState { rgba: Vec::new(), ..c.clone() };
-                        if !image_known {
-                            c.rgba = rgba;
+                    if !viewer_cursor {
+                        continue;
+                    }
+                    if let Some(mut c) = vm.cursor_state(i) {
+                        let image_known = p.cursor_sent.as_ref().is_some_and(|s| s.serial == c.serial);
+                        let moved = p.cursor_sent.as_ref().map_or(true, |s| (s.visible, s.x, s.y) != (c.visible, c.x, c.y));
+                        if !image_known || moved {
+                            let rgba = std::mem::take(&mut c.rgba);
+                            let sent = CursorState { rgba: Vec::new(), ..c.clone() };
+                            if !image_known {
+                                c.rgba = rgba;
+                            }
+                            w.publish_cursor(&c);
+                            p.cursor_sent = Some(sent);
                         }
-                        writer.publish_cursor(&c);
-                        cursor_sent = Some(sent);
                     }
                 }
             }
         })
-        .map_err(|e| e.to_string())?;
-    Ok(name)
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 /// Locally administered MAC derived from the VM id (stable across starts).
@@ -264,6 +307,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             VideoAdapter::Std => VideoModel::Std,
         },
         accel3d: cfg.display.accel3d && cfg.display.adapter == VideoAdapter::Vmware,
+        monitors: cfg.display.effective_monitors() as usize,
         serial_sink: sink,
         disks,
         network,
@@ -466,6 +510,16 @@ fn spawn_monitor_server(listener: TcpListener, current: CurrentVm, quit: Arc<Ato
     });
 }
 
+/// The optional `screen` argument (monitor index, default 0).
+fn screen_arg(args: &Value, vm: &Vm) -> Result<usize> {
+    let Some(v) = args.get("screen") else { return Ok(0) };
+    let screen = v.as_u64().context("screen must be a number")? as usize;
+    if screen >= vm.monitors() {
+        bail!("the VM has {} monitor(s), there is no monitor {}", vm.monitors(), screen + 1);
+    }
+    Ok(screen)
+}
+
 fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBool, bundle: &Path) -> Result<()> {
     let mut writer = stream.try_clone()?;
     let greeting = vc_core::monitor::greeting(&format!("VirtualCraft VMM {}", vc_core::VERSION));
@@ -581,9 +635,10 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
                 .get("filename")
                 .and_then(Value::as_str)
                 .context("filename missing")?;
+            let screen = screen_arg(args, &vm)?;
             let (w, h, rgba) = vm
-                .framebuffer_rgba()
-                .context("No display – the VM runs in console mode")?;
+                .screen_rgba(screen, true)
+                .with_context(|| if vm.has_display() { format!("Monitor {} is not in use", screen + 1) } else { "No display – the VM runs in console mode".into() })?;
             let data = if args.get("format").and_then(Value::as_str) == Some("png") {
                 png::encode_rgb(w, h, &rgba)
             } else {
@@ -613,18 +668,23 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let b = vm.balloon().context("the VM has no balloon device (enable it in the VM settings)")?;
             Ok(json!({ "actual": b.shared().actual_bytes() }))
         }
+        // `screen` (optional, default 0): the monitor; `screens` in the reply
+        // is how many the adapter has.
         "vc-display" => {
-            if !need_vm()?.has_display() {
+            let vm = need_vm()?;
+            if !vm.has_display() {
                 bail!("No display – the VM runs in console mode");
             }
-            let name = DISPLAY.get_or_init(|| start_display(current.clone())).clone().map_err(anyhow::Error::msg)?;
-            Ok(json!({ "section": name }))
+            let screen = screen_arg(args, &vm)?;
+            let name = display_section(current, screen).map_err(anyhow::Error::msg)?;
+            Ok(json!({ "section": name, "screens": vm.monitors() }))
         }
         "vc-resize" => {
             let vm = need_vm()?;
             let size = |k: &str| args.get(k).and_then(Value::as_u64).filter(|v| (64..=8192).contains(v));
             let (Some(w), Some(h)) = (size("width"), size("height")) else { bail!("width/height missing or out of range") };
-            Ok(json!({ "supported": vm.request_resolution(w as u32, h as u32) }))
+            let screen = screen_arg(args, &vm)?;
+            Ok(json!({ "supported": vm.request_screen_size(screen, w as u32, h as u32) }))
         }
         "vc-clipboard-get" => {
             // `format` picks the payload: "text" (default, the old behaviour) or
@@ -675,7 +735,9 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             let events = args.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
             let mut pointer = POINTER.lock().unwrap();
             let (mut dx, mut dy, mut dz) = (0i32, 0i32, 0i32);
-            let (mut moved, mut relative) = (false, false);
+            let (mut moved, mut relative, mut absolute) = (false, false, false);
+            // Absolute positions are relative to monitor `screen`.
+            let screen = screen_arg(args, &vm)?;
             for e in events {
                 let data = &e["data"];
                 match e.get("type").and_then(Value::as_str) {
@@ -698,25 +760,13 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
                         relative = true;
                     }
                     Some("abs") => {
-                        // The PS/2 mouse is relative: move by the difference to
-                        // the last absolute position, scaled to the screen.
-                        let (w, h) = vm.screen_size().unwrap_or((1024, 768));
                         let v = data["value"].as_f64().unwrap_or(0.0) / 32767.0;
                         match data["axis"].as_str() {
-                            Some("x") => {
-                                pointer.nx = v;
-                                let target = v * w as f64;
-                                dx += (target - pointer.x).round() as i32;
-                                pointer.x = target;
-                            }
-                            Some("y") => {
-                                pointer.ny = v;
-                                let target = v * h as f64;
-                                dy += (target - pointer.y).round() as i32;
-                                pointer.y = target;
-                            }
+                            Some("x") => pointer.nx = v,
+                            Some("y") => pointer.ny = v,
                             _ => {}
                         }
+                        absolute = true;
                         moved = true;
                     }
                     Some("btn") => {
@@ -745,14 +795,25 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
                     _ => {}
                 }
             }
-            if moved {
-                // The USB tablet places the pointer exactly; the PS/2 mouse
-                // is the fallback until the guest has a USB stack running.
-                if !relative && vm.tablet_active() {
-                    vm.send_tablet(pointer.nx, pointer.ny, -dz, pointer.buttons);
-                } else {
-                    vm.send_mouse(dx, dy, dz, pointer.buttons);
-                }
+            if !moved {
+                return Ok(json!({}));
+            }
+            // The tablet covers the whole desktop (all monitors).
+            let (tx, ty, (w, h)) = vm.desktop_pointer(screen, pointer.nx, pointer.ny);
+            if absolute {
+                // The PS/2 mouse is relative: move by the difference to the
+                // last absolute position, in desktop pixels.
+                let (x, y) = (tx * w as f64, ty * h as f64);
+                dx += (x - pointer.x).round() as i32;
+                dy += (y - pointer.y).round() as i32;
+                (pointer.x, pointer.y) = (x, y);
+            }
+            // The USB tablet places the pointer exactly; the PS/2 mouse is
+            // the fallback until the guest has a USB stack running.
+            if !relative && vm.tablet_active() {
+                vm.send_tablet(tx, ty, -dz, pointer.buttons);
+            } else {
+                vm.send_mouse(dx, dy, dz, pointer.buttons);
             }
             Ok(json!({}))
         }

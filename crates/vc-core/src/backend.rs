@@ -126,6 +126,11 @@ pub trait DisplaySession: Send {
     fn cursor(&mut self) -> Option<crate::framebuffer::CursorState> {
         None
     }
+    /// How many monitors the VM has (each has its own session, see
+    /// `runtime::open_display_screen`).
+    fn screens(&self) -> usize {
+        1
+    }
 }
 
 /// Bidirectional serial console stream.

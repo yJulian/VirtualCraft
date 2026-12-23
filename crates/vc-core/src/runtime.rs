@@ -345,6 +345,11 @@ pub fn reset(vm: &VmBundle) -> Result<()> {
 
 /// Saves a screenshot (`.png` or `.ppm`).
 pub fn screenshot(vm: &VmBundle, path: &Path) -> Result<()> {
+    screenshot_screen(vm, 0, path)
+}
+
+/// [`screenshot`] of monitor `screen`.
+pub fn screenshot_screen(vm: &VmBundle, screen: usize, path: &Path) -> Result<()> {
     let abs = std::path::absolute(path)?;
     let png = abs
         .extension()
@@ -352,6 +357,9 @@ pub fn screenshot(vm: &VmBundle, path: &Path) -> Result<()> {
     let mut args = json!({ "filename": abs.to_string_lossy() });
     if png {
         args["format"] = json!("png");
+    }
+    if screen > 0 {
+        args["screen"] = json!(screen);
     }
     let mut q = control(vm)?;
     q.set_timeout(Duration::from_secs(10))?;
@@ -479,23 +487,37 @@ pub fn open_console(vm: &VmBundle) -> Result<TcpStream> {
 
 /// Opens the long-lived display/input session of a running VM.
 pub fn open_display(vm: &VmBundle) -> Result<Box<dyn DisplaySession>> {
+    open_display_screen(vm, 0)
+}
+
+/// [`open_display`] for monitor `screen` of a VM with several (native
+/// backend, VMware SVGA adapter): its picture, its size requests, and
+/// pointer positions relative to it.
+pub fn open_display_screen(vm: &VmBundle, screen: usize) -> Result<Box<dyn DisplaySession>> {
     let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
     let mut monitor = Monitor::connect(info.session_port, Duration::from_secs(2))
         .context("display session unavailable (already in use by another window?)")?;
     monitor.set_timeout(Duration::from_secs(5))?;
     let dump = vm
         .runtime_dir()
-        .join(format!("screen-{}.ppm", std::process::id()));
+        .join(format!("screen-{}-{screen}.ppm", std::process::id()));
     // The native VMM shares its framebuffer; other backends only answer screendump.
-    let shared = monitor
-        .execute("vc-display", None)
+    let args = (screen > 0).then(|| json!({ "screen": screen }));
+    let reply = monitor.execute("vc-display", args);
+    if screen > 0 {
+        // Only the first monitor has a fallback.
+        reply.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    }
+    let screens = reply.as_ref().ok().and_then(|r| r.get("screens")).and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    let shared = reply
         .ok()
         .and_then(|r| r.get("section").and_then(|s| s.as_str()).map(str::to_string))
         .and_then(|name| FramebufferReader::open(&name).ok());
-    let inner = MonitorDisplay { monitor, dump, last_poll: None };
+    let inner = MonitorDisplay { monitor, dump, last_poll: None, screen: (screen > 0).then_some(screen), screens };
     Ok(match shared {
         Some(reader) => Box::new(SharedDisplay { inner, reader, last_frame: Instant::now() }),
-        None => Box::new(inner),
+        None if screen == 0 => Box::new(inner),
+        None => bail!("the display of monitor {} is not available", screen + 1),
     })
 }
 
@@ -664,6 +686,20 @@ struct MonitorDisplay {
     monitor: Monitor,
     dump: PathBuf,
     last_poll: Option<Instant>,
+    /// The monitor shown (`None`: the first, without naming it, as backends
+    /// with one monitor expect) and how many the VM has.
+    screen: Option<usize>,
+    screens: usize,
+}
+
+impl MonitorDisplay {
+    /// `args` plus the monitor, if it is not the first.
+    fn with_screen(&self, mut args: serde_json::Value) -> serde_json::Value {
+        if let Some(s) = self.screen {
+            args["screen"] = json!(s);
+        }
+        args
+    }
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(66);
@@ -680,10 +716,8 @@ impl DisplaySession for MonitorDisplay {
     }
 
     fn frame(&mut self) -> Result<Frame> {
-        self.monitor.execute(
-            "screendump",
-            Some(json!({ "filename": self.dump.to_string_lossy() })),
-        )?;
+        let args = self.with_screen(json!({ "filename": self.dump.to_string_lossy() }));
+        self.monitor.execute("screendump", Some(args))?;
         let data = fs::read(&self.dump)?;
         let _ = fs::remove_file(&self.dump);
         parse_ppm(&data)
@@ -712,9 +746,12 @@ impl DisplaySession for MonitorDisplay {
                 })),
             }
         }
-        self.monitor
-            .execute("input-send-event", Some(json!({ "events": list })))
-            .map(drop)
+        let args = self.with_screen(json!({ "events": list }));
+        self.monitor.execute("input-send-event", Some(args)).map(drop)
+    }
+
+    fn screens(&self) -> usize {
+        self.screens
     }
 }
 
@@ -749,14 +786,16 @@ impl DisplaySession for SharedDisplay {
     }
 
     fn request_resolution(&mut self, width: u32, height: u32) -> Result<()> {
-        self.inner
-            .monitor
-            .execute("vc-resize", Some(json!({ "width": width, "height": height })))
-            .map(drop)
+        let args = self.inner.with_screen(json!({ "width": width, "height": height }));
+        self.inner.monitor.execute("vc-resize", Some(args)).map(drop)
     }
 
     fn send_input(&mut self, events: &[InputEvent]) -> Result<()> {
         self.inner.send_input(events)
+    }
+
+    fn screens(&self) -> usize {
+        self.inner.screens
     }
 
     fn set_gpu_capable(&mut self, capable: bool) {
