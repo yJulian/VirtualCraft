@@ -214,6 +214,9 @@ pub enum NetBackend {
     /// Npcap bridge to the named host adapter (`bridge.rs`); the flag forces
     /// MAC address translation on or off (None: on for Wi-Fi adapters).
     Bridged(String, Option<bool>),
+    /// Named VM-to-VM network (`netswitch.rs`); with `host_only` the host
+    /// takes part (DHCP, port forwards).
+    Switch { name: String, host_only: bool },
 }
 
 const MAX_DISKS: usize = 16;
@@ -483,7 +486,9 @@ impl Vm {
             let gsi = pci::intx_gsi(SLOT_NET, 0);
             let sink = match n.model {
                 NicModel::VirtioNet => {
-                    let (dev, rx) = Net::new(n.mac, to_backend);
+                    // One queue pair per vCPU (multiqueue), at most 8.
+                    let pairs = (spec.cpus as usize).min(crate::virtio::net::MAX_QUEUE_PAIRS);
+                    let (dev, rx) = Net::new(n.mac, pairs, to_backend);
                     let transport = Arc::new(Mutex::new(VirtioPci::new(
                         Box::new(dev),
                         mem.clone(),
@@ -778,6 +783,7 @@ impl Vm {
                             tcp_forwards: cfg.tcp_forwards,
                             udp_forwards: cfg.udp_forwards,
                             stats: Some(shared.stats.clone()),
+                            lan: nat::Lan::nat(),
                         },
                         from_guest,
                         sink,
@@ -786,6 +792,18 @@ impl Vm {
                     NetBackend::Bridged(adapter, translate) => {
                         crate::bridge::spawn(adapter, cfg.mac, *translate, from_guest, sink).context("start bridged network")?
                     }
+                    NetBackend::Switch { name, host_only } => crate::netswitch::spawn(
+                        crate::netswitch::LinkConfig {
+                            net: crate::netswitch::NetId::new(name, *host_only),
+                            mac: cfg.mac,
+                            tcp_forwards: cfg.tcp_forwards,
+                            udp_forwards: cfg.udp_forwards,
+                            stats: Some(shared.stats.clone()),
+                        },
+                        from_guest,
+                        sink,
+                    )
+                    .with_context(|| format!("start network {name:?}"))?,
                 };
                 Some(NetHandle { _thread: thread })
             }
@@ -1162,8 +1180,9 @@ fn virtio_frame_sink(transport: Arc<Mutex<VirtioPci>>, rx: RxQueue) -> nat::Fram
     let transport = Arc::downgrade(&transport);
     Box::new(move |frame| {
         if let Some(t) = transport.upgrade() {
-            Net::queue_frame(&rx, frame);
-            t.lock().unwrap().kick(0);
+            if let Some(queue) = Net::queue_frame(&rx, frame) {
+                t.lock().unwrap().kick(queue);
+            }
         }
     })
 }

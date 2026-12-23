@@ -30,7 +30,7 @@ use smoltcp::wire::{
 pub const GATEWAY: [u8; 4] = [10, 0, 2, 2];
 pub const DNS: [u8; 4] = [10, 0, 2, 3];
 pub const GUEST: [u8; 4] = [10, 0, 2, 15];
-const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+pub const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
 const TCP_BUFFER: usize = 128 * 1024;
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,6 +43,44 @@ pub struct NatConfig {
     pub udp_forwards: Vec<(u16, u16)>,
     /// Counts the frames the guest sends (the receive side is counted at the sink).
     pub stats: Option<std::sync::Arc<crate::stats::Stats>>,
+    /// Addressing; [`Lan::nat`] for the NAT network.
+    pub lan: Lan,
+}
+
+/// Where the stack sits and what it may reach. The NAT network has a
+/// gateway with internet access, DNS and DHCP; on a host-only network the
+/// same engine is only the host's end (`netswitch.rs`): connections to the
+/// gateway reach the host's 127.0.0.1, nothing else is routed, and the
+/// network's switch hands out the addresses.
+#[derive(Debug, Clone)]
+pub struct Lan {
+    pub gateway: [u8; 4],
+    pub gateway_mac: [u8; 6],
+    pub dns: Option<[u8; 4]>,
+    /// Answer the guest's DHCP requests here.
+    pub dhcp: bool,
+    /// Relay connections to any address (NAT) or only to the gateway.
+    pub internet: bool,
+    /// The guest's IPv4 address as `u32` (0: not known yet), target of port forwards.
+    pub guest: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Lan {
+    pub fn nat() -> Self {
+        Lan {
+            gateway: GATEWAY,
+            gateway_mac: GATEWAY_MAC,
+            dns: Some(DNS),
+            dhcp: true,
+            internet: true,
+            guest: std::sync::Arc::new(u32::from_be_bytes(GUEST).into()),
+        }
+    }
+
+    fn guest_ip(&self) -> Option<Ipv4Address> {
+        let v = self.guest.load(std::sync::atomic::Ordering::Relaxed);
+        (v != 0).then(|| Ipv4Address(v.to_be_bytes()))
+    }
 }
 
 pub type FrameSink = Box<dyn Fn(Vec<u8>) + Send>;
@@ -64,7 +102,7 @@ pub fn spawn(cfg: NatConfig, from_guest: Receiver<Vec<u8>>, to_guest: FrameSink)
     std::thread::Builder::new()
         .name("nat".into())
         .spawn(move || {
-            let mut nat = Nat::new(forwards, udp_forwards, to_guest);
+            let mut nat = Nat::new(cfg.lan, forwards, udp_forwards, to_guest);
             nat.stats = cfg.stats;
             nat.run(from_guest)
         })
@@ -170,7 +208,8 @@ struct Nat {
     connect_rx: Receiver<(SocketHandle, std::io::Result<TcpStream>)>,
     udp_endpoints: HashMap<(Ipv4Address, u16), SocketHandle>,
     udp_flows: HashMap<(u16, Ipv4Address, u16), UdpFlow>,
-    dns: SocketHandle,
+    dns: Option<SocketHandle>,
+    lan: Lan,
     dns_tx: Sender<(Vec<u8>, IpEndpoint)>,
     dns_rx: Receiver<(Vec<u8>, IpEndpoint)>,
     forwards: Vec<(TcpListener, u16)>,
@@ -184,8 +223,8 @@ fn ip(a: [u8; 4]) -> Ipv4Address {
     Ipv4Address(a)
 }
 
-fn host_target(dst: Ipv4Address) -> Ipv4Addr {
-    if dst.0 == GATEWAY {
+fn host_target(lan: &Lan, dst: Ipv4Address) -> Ipv4Addr {
+    if dst.0 == lan.gateway {
         Ipv4Addr::LOCALHOST
     } else {
         Ipv4Addr::from(dst.0)
@@ -209,25 +248,31 @@ fn new_udp_socket() -> udp::Socket<'static> {
 }
 
 impl Nat {
-    fn new(forwards: Vec<(TcpListener, u16)>, udp_forwards: Vec<(UdpSocket, u16)>, to_guest: FrameSink) -> Self {
+    fn new(lan: Lan, forwards: Vec<(TcpListener, u16)>, udp_forwards: Vec<(UdpSocket, u16)>, to_guest: FrameSink) -> Self {
         let mut phy = Phy::default();
-        let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
+        let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(lan.gateway_mac)));
         config.random_seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1);
         let mut iface = Interface::new(config, &mut phy, Instant::now());
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip(GATEWAY)), 24));
-            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip(DNS)), 24));
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip(lan.gateway)), 24));
+            if let Some(dns) = lan.dns {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip(dns)), 24));
+            }
         });
-        let _ = iface.routes_mut().add_default_ipv4_route(ip(GATEWAY));
-        iface.set_any_ip(true);
+        if lan.internet {
+            let _ = iface.routes_mut().add_default_ipv4_route(ip(lan.gateway));
+            iface.set_any_ip(true);
+        }
 
         let mut sockets = SocketSet::new(Vec::new());
-        let mut dns_sock = new_udp_socket();
-        let _ = dns_sock.bind(IpListenEndpoint { addr: Some(IpAddress::Ipv4(ip(DNS))), port: 53 });
-        let dns = sockets.add(dns_sock);
+        let dns = lan.dns.map(|addr| {
+            let mut s = new_udp_socket();
+            let _ = s.bind(IpListenEndpoint { addr: Some(IpAddress::Ipv4(ip(addr))), port: 53 });
+            sockets.add(s)
+        });
         let (connect_tx, connect_rx) = mpsc::channel();
         let (dns_tx, dns_rx) = mpsc::channel();
         Nat {
@@ -243,6 +288,7 @@ impl Nat {
             udp_endpoints: HashMap::new(),
             udp_flows: HashMap::new(),
             dns,
+            lan,
             dns_tx,
             dns_rx,
             forwards,
@@ -307,21 +353,27 @@ impl Nat {
         }
         let ipv4 = Ipv4Packet::new_checked(eth.payload()).ok()?;
         let dst = ipv4.dst_addr();
+        let src = ipv4.src_addr();
+        let is_dns = Some(dst.0) == self.lan.dns;
+        // Without internet access only the gateway (the host) is reachable.
+        if !self.lan.internet && dst.0 != self.lan.gateway && !(self.lan.dhcp && dst.is_broadcast()) {
+            return Some(None);
+        }
         match ipv4.next_header() {
             IpProtocol::Udp => {
                 let udp = UdpPacket::new_checked(ipv4.payload()).ok()?;
-                if udp.dst_port() == 67 {
+                if udp.dst_port() == 67 && self.lan.dhcp {
                     return Some(dhcp_reply(eth.src_addr().0, udp.payload()));
                 }
-                let fwd_reply = dst.0 == GATEWAY && self.fwd_ports.contains(&udp.dst_port());
-                if dst.0 != DNS && !dst.is_broadcast() && !dst.is_multicast() && !fwd_reply {
-                    self.ensure_udp_flow(udp.src_port(), dst, udp.dst_port());
+                let fwd_reply = dst.0 == self.lan.gateway && self.fwd_ports.contains(&udp.dst_port());
+                if !is_dns && !dst.is_broadcast() && !dst.is_multicast() && !fwd_reply {
+                    self.ensure_udp_flow(src, udp.src_port(), dst, udp.dst_port());
                 }
                 None
             }
             IpProtocol::Tcp => {
                 let tcp = TcpPacket::new_checked(ipv4.payload()).ok()?;
-                if tcp.syn() && !tcp.ack() && dst.0 != DNS {
+                if tcp.syn() && !tcp.ack() && !is_dns {
                     let key = (tcp.src_port(), dst, tcp.dst_port());
                     if !self.syn_keys.contains(&key) {
                         self.open_tcp(key);
@@ -351,7 +403,7 @@ impl Nat {
                 guest_fin_sent: false,
             },
         );
-        let target = SocketAddr::V4(SocketAddrV4::new(host_target(dst), port));
+        let target = SocketAddr::V4(SocketAddrV4::new(host_target(&self.lan, dst), port));
         let tx = self.connect_tx.clone();
         std::thread::spawn(move || {
             let r = TcpStream::connect_timeout(&target, Duration::from_secs(15)).and_then(|s| {
@@ -363,7 +415,7 @@ impl Nat {
         });
     }
 
-    fn ensure_udp_flow(&mut self, guest_port: u16, dst: Ipv4Address, port: u16) {
+    fn ensure_udp_flow(&mut self, guest: Ipv4Address, guest_port: u16, dst: Ipv4Address, port: u16) {
         let key = (guest_port, dst, port);
         if self.udp_flows.contains_key(&key) {
             return;
@@ -381,7 +433,7 @@ impl Nat {
             }
         };
         let Ok(host) = UdpSocket::bind("0.0.0.0:0") else { return };
-        if host.connect(SocketAddrV4::new(host_target(dst), port)).is_err() || host.set_nonblocking(true).is_err() {
+        if host.connect(SocketAddrV4::new(host_target(&self.lan, dst), port)).is_err() || host.set_nonblocking(true).is_err() {
             return;
         }
         self.udp_flows.insert(
@@ -389,7 +441,7 @@ impl Nat {
             UdpFlow {
                 host,
                 smol,
-                guest: IpEndpoint::new(IpAddress::Ipv4(ip(GUEST)), guest_port),
+                guest: IpEndpoint::new(IpAddress::Ipv4(guest), guest_port),
                 last: std::time::Instant::now(),
             },
         );
@@ -535,9 +587,12 @@ impl Nat {
             }
         }
 
-        // UDP port forwards (host -> guest and the replies back)
+        // UDP port forwards (host -> guest and the replies back). Until the
+        // guest address is known (host-only: its DHCP lease) they are dropped.
+        let guest = self.lan.guest_ip();
         for (i, (sock, guest_port)) in self.udp_forwards.iter().enumerate() {
             while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let Some(guest) = guest else { continue };
                 let key = (i, from);
                 if !self.fwd_flows.contains_key(&key) {
                     let mut port = self.next_port;
@@ -549,7 +604,7 @@ impl Nat {
                     }
                     self.next_port = port;
                     let mut s = new_udp_socket();
-                    if s.bind(IpListenEndpoint { addr: Some(IpAddress::Ipv4(ip(GATEWAY))), port }).is_err() {
+                    if s.bind(IpListenEndpoint { addr: Some(IpAddress::Ipv4(ip(self.lan.gateway))), port }).is_err() {
                         continue;
                     }
                     let smol = self.sockets.add(s);
@@ -557,7 +612,7 @@ impl Nat {
                     self.fwd_flows.insert(key, FwdFlow { smol, port, last: std::time::Instant::now() });
                 }
                 let flow = self.fwd_flows.get_mut(&key).unwrap();
-                let remote = IpEndpoint::new(IpAddress::Ipv4(ip(GUEST)), *guest_port);
+                let remote = IpEndpoint::new(IpAddress::Ipv4(guest), *guest_port);
                 let _ = self.sockets.get_mut::<udp::Socket>(flow.smol).send_slice(&buf[..n], remote);
                 flow.last = std::time::Instant::now();
                 busy = true;
@@ -583,8 +638,7 @@ impl Nat {
         }
 
         // DNS
-        let dns = self.sockets.get_mut::<udp::Socket>(self.dns);
-        while let Ok((data, meta)) = dns.recv() {
+        while let Some(Ok((data, meta))) = self.dns.map(|h| self.sockets.get_mut::<udp::Socket>(h).recv()) {
             let query = data.to_vec();
             let tx = self.dns_tx.clone();
             let endpoint = meta.endpoint;
@@ -595,7 +649,9 @@ impl Nat {
             });
         }
         while let Ok((reply, endpoint)) = self.dns_rx.try_recv() {
-            let _ = self.sockets.get_mut::<udp::Socket>(self.dns).send_slice(&reply, endpoint);
+            if let Some(h) = self.dns {
+                let _ = self.sockets.get_mut::<udp::Socket>(h).send_slice(&reply, endpoint);
+            }
             busy = true;
         }
 
@@ -607,12 +663,13 @@ impl Nat {
             }
         }
         for (stream, guest_port) in accepted {
+            let Some(guest) = guest else { continue };
             let _ = stream.set_nonblocking(true);
             let _ = stream.set_nodelay(true);
             let mut sock = new_tcp_socket();
             self.next_port = if self.next_port >= 65000 { 49152 } else { self.next_port + 1 };
-            let local = IpListenEndpoint { addr: Some(IpAddress::Ipv4(ip(GATEWAY))), port: self.next_port };
-            let remote = IpEndpoint::new(IpAddress::Ipv4(ip(GUEST)), guest_port);
+            let local = IpListenEndpoint { addr: Some(IpAddress::Ipv4(ip(self.lan.gateway))), port: self.next_port };
+            let remote = IpEndpoint::new(IpAddress::Ipv4(guest), guest_port);
             if sock.connect(self.iface.context(), remote, local).is_ok() {
                 let handle = self.sockets.add(sock);
                 self.tcp.insert(
@@ -648,11 +705,24 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// Builds an Ethernet/IPv4/UDP frame (UDP checksum 0 = none).
+/// Builds an Ethernet/IPv4/UDP frame from the gateway (UDP checksum 0 = none).
 fn udp_frame(dst_mac: [u8; 6], src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    udp_frame_from(GATEWAY_MAC, dst_mac, src, dst, sport, dport, payload)
+}
+
+/// Builds an Ethernet/IPv4/UDP frame (UDP checksum 0 = none).
+pub(crate) fn udp_frame_from(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src: [u8; 4],
+    dst: [u8; 4],
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut f = Vec::with_capacity(42 + payload.len());
     f.extend_from_slice(&dst_mac);
-    f.extend_from_slice(&GATEWAY_MAC);
+    f.extend_from_slice(&src_mac);
     f.extend_from_slice(&[0x08, 0x00]);
     let total = (20 + 8 + payload.len()) as u16;
     let mut iph = [0u8; 20];
@@ -818,7 +888,7 @@ mod tests {
         sock.set_nonblocking(true).unwrap();
         let frames = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let sink_frames = frames.clone();
-        let mut nat = Nat::new(vec![], vec![(sock, 5353)], Box::new(move |f| sink_frames.lock().unwrap().push(f)));
+        let mut nat = Nat::new(Lan::nat(), vec![], vec![(sock, 5353)], Box::new(move |f| sink_frames.lock().unwrap().push(f)));
 
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client.set_nonblocking(true).unwrap();

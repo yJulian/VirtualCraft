@@ -256,8 +256,14 @@ struct CreateArgs {
     #[arg(long)]
     no_tpm: bool,
     /// No network (default: NAT with DHCP, guest 10.0.2.15)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "network")]
     no_network: bool,
+    /// Network mode: user (NAT), bridged, internal, host-only or none
+    #[arg(long)]
+    network: Option<NetworkMode>,
+    /// Name of the internal or host-only network (VMs with the same name share it)
+    #[arg(long)]
+    network_name: Option<String>,
     /// Port forwarding host→guest, e.g. 2222:22 or udp:5353:53 (can be repeated)
     #[arg(long)]
     forward: Vec<String>,
@@ -334,8 +340,12 @@ struct SetArgs {
     headless: bool,
     #[arg(long)]
     graphical: bool,
+    /// Network mode: user (NAT), bridged, internal, host-only or none
     #[arg(long)]
     network: Option<NetworkMode>,
+    /// Name of the internal or host-only network (VMs with the same name share it)
+    #[arg(long)]
+    network_name: Option<String>,
     /// VNC server of the native backend on or off (a password is generated when enabling)
     #[arg(long)]
     vnc: Option<bool>,
@@ -405,6 +415,7 @@ impl SetArgs {
             && !self.headless
             && !self.graphical
             && self.network.is_none()
+            && self.network_name.is_none()
     }
 }
 
@@ -831,6 +842,15 @@ fn run(cli: Cli) -> Result<()> {
             if a.no_network {
                 cfg.network.mode = NetworkMode::None;
             }
+            if let Some(n) = a.network {
+                cfg.network.mode = n;
+            }
+            if let Some(name) = &a.network_name {
+                cfg.network.name = Some(name.trim().to_string());
+            }
+            if let Some(problem) = cfg.network.name_problem() {
+                bail!("{problem} (--network-name)");
+            }
             for f in &a.forward {
                 cfg.network.forwards.push(parse_forward(f)?);
             }
@@ -933,7 +953,14 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(iso) = &c.boot.iso {
                 println!("ISO:         {}", iso.display());
             }
-            println!("Network:     {}", c.network.mode.label());
+            match (c.network.mode, c.network.name.as_deref()) {
+                (NetworkMode::HostOnly, Some(name)) => {
+                    let s = vc_core::Network::host_only_subnet(name);
+                    println!("Network:     {} \"{name}\" ({}.{}.{}.0/24, host .1)", c.network.mode.label(), s[0], s[1], s[2]);
+                }
+                (NetworkMode::Internal, Some(name)) => println!("Network:     {} \"{name}\"", c.network.mode.label()),
+                (mode, _) => println!("Network:     {}", mode.label()),
+            }
             if c.group.is_some() || !c.tags.is_empty() {
                 println!("Group/tags:  {}", group_and_tags(c));
             }
@@ -1069,6 +1096,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(n) = a.network {
                 c.network.mode = n;
+            }
+            if let Some(name) = a.network_name {
+                c.network.name = Some(name.trim().to_string()).filter(|n| !n.is_empty());
+            }
+            if let Some(problem) = c.network.name_problem() {
+                bail!("{problem} (--network-name)");
             }
             if let Some(on) = a.vnc {
                 c.vnc.enabled = on;

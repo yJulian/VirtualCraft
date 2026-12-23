@@ -72,6 +72,7 @@ mod vmstate;
 mod flash;
 mod fw_cfg;
 pub mod nat;
+pub mod netswitch;
 #[cfg(windows)]
 pub mod bridge;
 #[cfg(not(windows))]

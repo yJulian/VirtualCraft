@@ -508,8 +508,31 @@ impl SettingsEditor {
                             ui.end_row();
                         }
                     }
-                    if c.network.mode == NetworkMode::User {
-                        ui.label("Port forwards");
+                    if c.network.mode.is_named() {
+                        ui.label("Network name");
+                        ui.vertical(|ui| {
+                            let mut name = c.network.name.clone().unwrap_or_default();
+                            if ui.add(egui::TextEdit::singleline(&mut name).hint_text("e.g. lab").desired_width(180.0)).changed() {
+                                c.network.name = Some(name.clone());
+                            }
+                            match c.network.name_problem() {
+                                Some(p) => {
+                                    ui.colored_label(egui::Color32::from_rgb(0xE0, 0x60, 0x50), p);
+                                }
+                                None => {
+                                    ui.label(RichText::new(crate::create::named_network_hint(c.network.mode, &name)).small().weak());
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        if c.backend.kind != BackendKind::Native && c.backend.kind != BackendKind::Auto {
+                            ui.label("");
+                            ui.label(RichText::new("Internal and host-only networks run on the native backend only.").weak());
+                            ui.end_row();
+                        }
+                    }
+                    if c.network.mode.has_forwards() {
+                        ui.label(if c.network.mode == NetworkMode::HostOnly { "Port forwards (127.0.0.1)" } else { "Port forwards" });
                         ui.vertical(|ui| {
                             let mut remove = None;
                             let all = c.network.forwards.clone();
