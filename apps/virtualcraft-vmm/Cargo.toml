@@ -8,8 +8,10 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-vc-hyperv.workspace = true
 vc-vmm.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+vc-hyperv.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
