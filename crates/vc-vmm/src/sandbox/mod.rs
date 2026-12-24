@@ -8,12 +8,12 @@
 //! ([`policy`], [`broker`]). What the operating system cannot do is left out
 //! and logged, unless the VM asks for `sandbox = "strict"`.
 
-mod broker;
+pub(crate) mod broker;
 #[cfg(windows)]
 mod files;
 #[cfg(unix)]
 mod linux;
-mod policy;
+pub(crate) mod policy;
 #[cfg(unix)]
 mod seccomp;
 #[cfg(windows)]

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use vc_disk::DiskImage;
 
-use super::{Chain, VirtioDevice, VirtioPci, Virtqueue};
+use super::{Chain, VirtioDevice, VirtioPci, Virtqueue, MAX_REQUEST};
 use crate::blkio::{self, Binder, IoQueue, Quiesce};
 use crate::memory::GuestMemory;
 
@@ -78,8 +78,17 @@ impl Block {
     pub fn new(mut disk: Box<dyn DiskImage>, serial: String, mem: Arc<GuestMemory>) -> Self {
         let (size, read_only, granularity) = (disk.size(), disk.is_read_only(), disk.discard_granularity());
         let io = IoQueue::spawn(&format!("blk-{serial}"), move |chain: Chain| {
-            let request = chain.read_all(&mem);
             let writable = chain.writable_len();
+            // The guest sets the lengths: nothing beyond MAX_REQUEST is
+            // buffered. Such a request gets an error in its status byte alone.
+            if chain.readable_len() > MAX_REQUEST || writable > MAX_REQUEST {
+                let last = chain.descs.iter().rev().find(|d| d.write && d.len > 0);
+                if let Some(at) = last.and_then(|d| d.addr.checked_add(d.len as u64 - 1)) {
+                    let _ = mem.write(at, &[S_IOERR]);
+                }
+                return Used { head: chain.head, len: 1 };
+            }
+            let request = chain.read_all(&mem);
             let (mut out, status) = handle(disk.as_mut(), &serial, &request, writable);
             if std::env::var_os("VC_TRACE").is_some() && request.len() >= 16 {
                 let sum = out.iter().fold(0u32, |a, &b| a.wrapping_mul(31).wrapping_add(b as u32));
@@ -118,7 +127,9 @@ fn handle(disk: &mut dyn DiskImage, serial: &str, request: &[u8], writable: usiz
         return (Vec::new(), S_IOERR);
     }
     let kind = u32::from_le_bytes(request[0..4].try_into().unwrap());
-    let offset = u64::from_le_bytes(request[8..16].try_into().unwrap()) * SECTOR;
+    let Some(offset) = u64::from_le_bytes(request[8..16].try_into().unwrap()).checked_mul(SECTOR) else {
+        return (Vec::new(), S_IOERR); // beyond any disk
+    };
     let payload = &request[16..];
     let data_len = writable.saturating_sub(1);
     let status = |r: anyhow::Result<()>| if r.is_ok() { S_OK } else { S_IOERR };
@@ -273,6 +284,36 @@ mod tests {
 
     fn seg(sector: u64, count: u32, flags: u32) -> Vec<u8> {
         [sector.to_le_bytes().as_slice(), &count.to_le_bytes(), &flags.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn huge_sector_numbers_and_buffers_are_refused() {
+        let mut d = Mem(vec![0; 64 * 512]);
+        // sector * 512 overflows a u64
+        assert_eq!(handle(&mut d, "s", &req(T_IN, u64::MAX / 2, &[]), 513).1, S_IOERR);
+        assert_eq!(handle(&mut d, "s", &req(T_OUT, 1 << 55, &[0; 512]), 1).1, S_IOERR);
+
+        // A request whose buffers add up to gigabytes is answered with an
+        // error in its status byte, without allocating them.
+        let mem = Arc::new(GuestMemory::new(&[(0, 1 << 20)]).unwrap());
+        let blk = Block::new(Box::new(Mem(vec![0; 64 * 512])), "s".into(), mem.clone());
+        let result = Arc::new(Mutex::new(Vec::new()));
+        let (r, done) = (result.clone(), blk.io.completions());
+        blk.io.set_hook(move |_| {
+            r.lock().unwrap().extend(done.take().into_iter().map(|u| u.head));
+            true
+        });
+        mem.write(0x1000, &req(T_IN, 0, &[])).unwrap();
+        let descs = vec![
+            super::super::Desc { addr: 0x1000, len: 16, write: false },
+            super::super::Desc { addr: 0x4000, len: u32::MAX, write: true },
+            super::super::Desc { addr: 0x4000, len: u32::MAX, write: true },
+            super::super::Desc { addr: 0x8000, len: 1, write: true },
+        ];
+        blk.io.submit(Chain { head: 0, descs });
+        blk.quiesce().drain();
+        assert_eq!(*result.lock().unwrap(), vec![0]);
+        assert_eq!(mem.read_u16(0x8000).unwrap() & 0xFF, S_IOERR as u16);
     }
 
     #[test]

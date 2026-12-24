@@ -19,6 +19,8 @@ const DMA_SIGNATURE: &[u8; 8] = b"QEMU CFG";
 const DMA_ERROR: u32 = 0x01;
 const DMA_READ: u32 = 0x02;
 const DMA_SKIP: u32 = 0x04;
+/// Most bytes moved by one step of a DMA read.
+const DMA_CHUNK: usize = 64 << 10;
 const DMA_SELECT: u32 = 0x08;
 const DMA_WRITE: u32 = 0x10;
 
@@ -87,10 +89,21 @@ impl FwCfg {
             let data = self.current();
             let available = data.len().saturating_sub(self.offset).min(length);
             if control & DMA_READ != 0 {
-                let mut buf = vec![0u8; length];
-                buf[..available].copy_from_slice(&data[self.offset..self.offset + available]);
-                if mem.write(target, &buf).is_err() {
-                    status = DMA_ERROR;
+                // The length is the guest's (up to 4 GiB): in pieces, so that
+                // the host never allocates what the guest asks for.
+                let mut done = 0;
+                while done < length {
+                    let n = (length - done).min(DMA_CHUNK);
+                    let mut buf = vec![0u8; n];
+                    if done < available {
+                        let k = (available - done).min(n);
+                        buf[..k].copy_from_slice(&data[self.offset + done..self.offset + done + k]);
+                    }
+                    if target.checked_add(done as u64).is_none_or(|at| mem.write(at, &buf).is_err()) {
+                        status = DMA_ERROR;
+                        break;
+                    }
+                    done += n;
                 }
             } else if control & DMA_WRITE != 0 {
                 let key = self.selector & 0x3FFF;
@@ -251,5 +264,37 @@ impl TableLoader {
 
     pub fn into_bytes(self) -> Vec<u8> {
         self.script
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dma_read_of_gigabytes_allocates_no_gigabytes() {
+        let mem = Arc::new(GuestMemory::new(&[(0, 1 << 20)]).unwrap());
+        let mut f = FwCfg::new(1, 1 << 20, [0; 16]);
+        f.enable_dma(mem.clone());
+        // Read 3.6 GB of the signature item to a place outside of RAM, and a
+        // few bytes inside of it.
+        let request = |length: u32, target: u64| {
+            let mut r = Vec::new();
+            r.extend_from_slice(&(DMA_SELECT | DMA_READ).to_be_bytes());
+            r.extend_from_slice(&length.to_be_bytes());
+            r.extend_from_slice(&target.to_be_bytes());
+            r
+        };
+        let mut run = |r: Vec<u8>| {
+            mem.write(0x100, &r).unwrap();
+            f.dma_transfer(0x100);
+            mem.read_u32(0x100).unwrap()
+        };
+        // (the allocation itself is covered by fuzz/regressions/platform)
+        assert_eq!(run(request(0xD900_0000, 0x4000_0000)), DMA_ERROR.swap_bytes());
+        let mut four = [0u8; 4];
+        assert_eq!(run(request(8, 0x2000)), 0);
+        mem.read(0x2000, &mut four).unwrap();
+        assert_eq!(&four, b"QEMU");
     }
 }

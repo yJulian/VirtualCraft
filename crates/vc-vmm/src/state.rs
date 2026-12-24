@@ -180,7 +180,7 @@ impl StateReader {
             f.read_exact(&mut len)?;
             let len = u64::from_le_bytes(len);
             let data = pos + 2 + name.len() as u64 + 1 + 8;
-            if data + len > total {
+            if data.checked_add(len).is_none_or(|end| end > total) {
                 bail!("{} is truncated", path.display());
             }
             sections.insert(String::from_utf8_lossy(&name).into_owned(), (kind[0], data, len));
@@ -306,5 +306,25 @@ mod tests {
         assert!(target == mem, "saved pages written, stale page zeroed");
         assert!(r.json("missing").is_err());
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod hostile_file_tests {
+    use super::*;
+
+    #[test]
+    fn a_section_longer_than_the_address_space_is_truncated_not_an_overflow() {
+        let path = std::env::temp_dir().join(format!("vc-state-huge-{}.vmstate", std::process::id()));
+        let mut f = MAGIC.to_vec();
+        f.extend_from_slice(&VERSION.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.push(b'x');
+        f.push(KIND_BYTES);
+        f.extend_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&path, f).unwrap();
+        let err = StateReader::open(&path).err().expect("must be refused");
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.to_string().contains("truncated"));
     }
 }

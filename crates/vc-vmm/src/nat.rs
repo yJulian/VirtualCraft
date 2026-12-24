@@ -207,7 +207,7 @@ struct FwdFlow {
     last: std::time::Instant,
 }
 
-struct Nat {
+pub(crate) struct Nat {
     iface: Interface,
     phy: Phy,
     sockets: SocketSet<'static>,
@@ -260,7 +260,7 @@ fn new_udp_socket() -> udp::Socket<'static> {
 }
 
 impl Nat {
-    fn new(lan: Lan, forwards: Vec<(TcpListener, u16)>, udp_forwards: Vec<(UdpSocket, u16)>, to_guest: FrameSink) -> Self {
+    pub(crate) fn new(lan: Lan, forwards: Vec<(TcpListener, u16)>, udp_forwards: Vec<(UdpSocket, u16)>, to_guest: FrameSink) -> Self {
         let mut phy = Phy::default();
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(lan.gateway_mac)));
         config.random_seed = std::time::SystemTime::now()
@@ -336,7 +336,7 @@ impl Nat {
         }
     }
 
-    fn poll(&mut self) {
+    pub(crate) fn poll(&mut self) {
         self.iface.poll(Instant::now(), &mut self.phy, &mut self.sockets);
         for frame in self.phy.tx.drain(..) {
             (self.to_guest)(frame);
@@ -344,7 +344,7 @@ impl Nat {
     }
 
     /// Inspects a frame from the guest before smoltcp sees it.
-    fn ingest(&mut self, frame: Vec<u8>) {
+    pub(crate) fn ingest(&mut self, frame: Vec<u8>) {
         if let Some(s) = &self.stats {
             s.net_tx(frame.len());
         }
@@ -372,11 +372,18 @@ impl Nat {
         if !self.lan.internet && dst.0 != self.lan.gateway && !(self.lan.dhcp && dst.is_broadcast()) {
             return Some(None);
         }
+        // smoltcp answers to the source address and asserts it can be routed to:
+        // a guest packet from 0.0.0.0, broadcast or multicast (other than a
+        // DHCP request, answered above) would crash the NAT thread.
+        let bad_src = src.is_unspecified() || src.is_broadcast() || src.is_multicast();
         match ipv4.next_header() {
             IpProtocol::Udp => {
                 let udp = UdpPacket::new_checked(ipv4.payload()).ok()?;
                 if udp.dst_port() == 67 && self.lan.dhcp {
                     return Some(dhcp_reply(eth.src_addr().0, udp.payload()));
+                }
+                if bad_src {
+                    return Some(None);
                 }
                 let fwd_reply = dst.0 == self.lan.gateway && self.fwd_ports.contains(&udp.dst_port());
                 if !is_dns && !dst.is_broadcast() && !dst.is_multicast() && !fwd_reply {
@@ -385,6 +392,9 @@ impl Nat {
                 None
             }
             IpProtocol::Tcp => {
+                if bad_src {
+                    return Some(None);
+                }
                 let tcp = TcpPacket::new_checked(ipv4.payload()).ok()?;
                 if tcp.syn() && !tcp.ack() && !is_dns {
                     let key = (tcp.src_port(), dst, tcp.dst_port());
@@ -394,6 +404,7 @@ impl Nat {
                 }
                 None
             }
+            _ if bad_src => Some(None),
             _ => None,
         }
     }
@@ -466,7 +477,7 @@ impl Nat {
     }
 
     /// Relays data between smoltcp sockets and host sockets.
-    fn service(&mut self) -> bool {
+    pub(crate) fn service(&mut self) -> bool {
         let mut busy = false;
 
         // Finished host connects
@@ -711,7 +722,7 @@ impl Nat {
 // DHCP server
 // ---------------------------------------------------------------------------
 
-fn checksum(data: &[u8]) -> u16 {
+pub(crate) fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in data.chunks(2) {
         let word = if chunk.len() == 2 { u16::from_be_bytes([chunk[0], chunk[1]]) } else { (chunk[0] as u16) << 8 };
@@ -952,6 +963,46 @@ mod tests {
         let r = dns_answer(&q).unwrap();
         assert_eq!(&r[0..2], &[0x12, 0x34]);
         assert!(r[2] & 0x80 != 0);
+    }
+
+    /// An IPv4 frame from the guest with valid checksums.
+    fn ip_frame(src: [u8; 4], dst: [u8; 4], proto: u8, seg: &[u8]) -> Vec<u8> {
+        let mut ip = vec![0x45, 0];
+        ip.extend_from_slice(&((20 + seg.len()) as u16).to_be_bytes());
+        ip.extend_from_slice(&[0, 0, 0x40, 0, 64, proto, 0, 0]);
+        ip.extend_from_slice(&src);
+        ip.extend_from_slice(&dst);
+        let c = checksum(&ip);
+        ip[10..12].copy_from_slice(&c.to_be_bytes());
+        ip.extend_from_slice(seg);
+        let mut f = GATEWAY_MAC.to_vec();
+        f.extend_from_slice(&[0x52, 0x54, 0, 0x12, 0x34, 0x56, 0x08, 0x00]);
+        f.extend_from_slice(&ip);
+        f
+    }
+
+    /// smoltcp asserts that it answers to a routable address; packets from
+    /// 0.0.0.0 or a broadcast address used to crash the NAT thread.
+    #[test]
+    fn packets_from_unroutable_sources_are_dropped() {
+        let mut nat = Nat::new(Lan::nat(), vec![], vec![], Box::new(|_| {}));
+        for src in [[0, 0, 0, 0], [255, 255, 255, 255], [224, 0, 0, 1]] {
+            // ICMP echo to the gateway.
+            let mut icmp = vec![8, 0, 0, 0, 0, 1, 0, 1];
+            let c = checksum(&icmp);
+            icmp[2..4].copy_from_slice(&c.to_be_bytes());
+            nat.ingest(ip_frame(src, GATEWAY, 1, &icmp));
+            // A TCP SYN and a UDP datagram to ports nobody listens on.
+            let mut tcp = vec![0x9C, 0x40, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xFF, 0xFF, 0, 0, 0, 0];
+            let mut pseudo = [src, GATEWAY].concat();
+            pseudo.extend_from_slice(&[0, 6, 0, 20]);
+            pseudo.extend_from_slice(&tcp);
+            let c = checksum(&pseudo);
+            tcp[16..18].copy_from_slice(&c.to_be_bytes());
+            nat.ingest(ip_frame(src, GATEWAY, 6, &tcp));
+            nat.ingest(ip_frame(src, [10, 0, 2, 9], 17, &[0x9C, 0x40, 0, 9, 0, 8, 0, 0]));
+            nat.poll();
+        }
     }
 
     #[test]

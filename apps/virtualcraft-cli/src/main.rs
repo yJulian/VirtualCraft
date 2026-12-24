@@ -1666,6 +1666,9 @@ fn import(lib: &mut Library, pkg: &Path, dest: Option<PathBuf>, keep_id: bool) -
     let mut progress = progress_printer("Unpacking");
     let result = package::unpack(pkg, &dest, new_identity, &mut progress)?;
     eprintln!();
+    for note in &result.notes {
+        eprintln!("Not taken over from the package: {note}");
+    }
     lib.add(&result.bundle.root)?;
     Ok(result.bundle)
 }

@@ -186,8 +186,8 @@ fn time_parts(t: io::Result<SystemTime>) -> (u64, u32) {
         .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-fn from_unix(sec: u64, nsec: u32) -> SystemTime {
-    UNIX_EPOCH + Duration::new(sec, nsec.min(999_999_999))
+fn from_unix(sec: u64, nsec: u32) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::new(sec, nsec.min(999_999_999)))
 }
 
 struct Node {
@@ -568,6 +568,11 @@ impl Fs {
                 self.writable_share()?;
                 let flags = u32_at(body, 0);
                 let path = self.child_path(node, cstr(body.get(16..).unwrap_or(&[])))?;
+                // A link the host placed here is hidden from the guest; opening
+                // it for creation would follow it out of the shared folder.
+                if fs::symlink_metadata(&path).is_ok_and(|md| is_reparse(&md)) {
+                    return Err(EACCES);
+                }
                 let file = self.open_file(&path, flags, Some(flags & O_EXCL != 0))?;
                 let mut out = self.entry(&path, ctx)?;
                 let fh = self.new_handle(Handle::File { file, writable: true });
@@ -577,7 +582,12 @@ impl Fs {
             OP_READ => {
                 let (fh, off, size) = (u64_at(body, 0), u64_at(body, 8), u32_at(body, 16) as usize);
                 let Some(Handle::File { file, .. }) = self.handles.get(&fh) else { return Err(EBADF) };
-                let mut buf = vec![0u8; size.min(room)];
+                // The guest picks size and room: neither decides what is allocated.
+                let mut buf = vec![0u8; size.min(room).min(MAX_WRITE as usize)];
+                // Offsets beyond what a file can have end there.
+                if off.checked_add(buf.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
+                    return Err(EINVAL);
+                }
                 let mut got = 0;
                 while got < buf.len() {
                     match read_at(file, &mut buf[got..], off + got as u64) {
@@ -598,6 +608,9 @@ impl Fs {
                 }
                 let data = body.get(40..).unwrap_or(&[]);
                 let data = &data[..size.min(data.len())];
+                if off.checked_add(data.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
+                    return Err(EINVAL);
+                }
                 let mut done = 0;
                 while done < data.len() {
                     match write_at(file, &data[done..], off + done as u64) {
@@ -697,12 +710,12 @@ impl Fs {
             if valid & SET_ATIME_NOW != 0 {
                 times = times.set_accessed(SystemTime::now());
             } else if valid & SET_ATIME != 0 {
-                times = times.set_accessed(from_unix(u64_at(body, 32), u32_at(body, 56)));
+                times = times.set_accessed(from_unix(u64_at(body, 32), u32_at(body, 56)).ok_or(EINVAL)?);
             }
             if valid & SET_MTIME_NOW != 0 {
                 times = times.set_modified(SystemTime::now());
             } else if valid & SET_MTIME != 0 {
-                times = times.set_modified(from_unix(u64_at(body, 40), u32_at(body, 60)));
+                times = times.set_modified(from_unix(u64_at(body, 40), u32_at(body, 60)).ok_or(EINVAL)?);
             }
             let f = host::open_for_times(&path).map_err(io_err)?;
             f.set_times(times).map_err(io_err)?;
@@ -1079,6 +1092,54 @@ mod tests {
         assert_ne!(call(&mut fs, OP_RENAME, ROOT, &b).0, 0);
         // unknown node ids
         assert_eq!(call(&mut fs, OP_LOOKUP, 999, &name("x")).0, ENOENT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creating_over_a_host_symlink_does_not_follow_it() {
+        let t = Tmp::new("symlink-create");
+        let (share, outside) = (t.0.join("share"), t.0.join("outside"));
+        fs::create_dir_all(&share).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink("../outside/secret.txt", share.join("linkfile")).unwrap();
+        std::os::unix::fs::symlink("../outside", share.join("linkdir")).unwrap();
+        let mut fs = Fs::new("t", &share, false).unwrap();
+        // The links are invisible, and so no name to create a file under.
+        assert_eq!(lookup(&mut fs, ROOT, "linkfile").0, ENOENT);
+        for name in ["linkfile", "linkdir"] {
+            assert_ne!(create(&mut fs, ROOT, name).0, 0, "{name}");
+        }
+        assert_ne!(call(&mut fs, OP_UNLINK, ROOT, &name("linkfile")).0, 0);
+        assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"secret");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn offsets_sizes_and_times_of_the_guest_are_bounded() {
+        let t = Tmp::new("bounds");
+        let mut fs = Fs::new("t", &t.0, false).unwrap();
+        let (e, id, fh) = create(&mut fs, ROOT, "f.txt");
+        assert_eq!(e, 0);
+        assert_eq!(write(&mut fs, fh, 0, b"data"), 0);
+        // An offset at the end of the 64-bit range is an error, not an overflow.
+        assert_eq!(write(&mut fs, fh, u64::MAX - 1, b"data"), EINVAL);
+        let mut b = Vec::new();
+        b.extend_from_slice(&fh.to_le_bytes());
+        b.extend_from_slice(&u64::MAX.to_le_bytes());
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 20]);
+        assert_eq!(call(&mut fs, OP_READ, 0, &b).0, EINVAL);
+        // A read of 4 GiB in a reply buffer of 4 GiB gets at most one write's worth.
+        b[8..16].copy_from_slice(&0u64.to_le_bytes());
+        b[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let r = fs.handle(&req(OP_READ, 0, &b), usize::MAX).unwrap();
+        assert_eq!(r.len(), 16 + 4);
+        // Times that SystemTime cannot hold.
+        let mut s = vec![0u8; 88];
+        s[0..4].copy_from_slice(&SET_MTIME.to_le_bytes());
+        s[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(call(&mut fs, OP_SETATTR, id, &s).0, EINVAL);
     }
 
     #[test]
