@@ -172,6 +172,10 @@ pub struct ShareSpec {
 pub struct TpmSpec {
     /// File with the TPM's persistent state (`None`: forgotten at power-off).
     pub state: Option<PathBuf>,
+    /// Encrypts the state file (`None`: plain, see `vc_core::tpmkey`).
+    pub key: Option<vc_tpm::StateKey>,
+    /// Opens encrypted volatile state in live snapshots.
+    pub volatile_key: Option<vc_tpm::StateKey>,
     /// Directory of the CA that certifies the EK (`vc_tpm::EkCa`, created
     /// there if needed); `None`: no EK certificates.
     pub ek_ca: Option<PathBuf>,
@@ -691,7 +695,7 @@ impl Vm {
         bus.set_pci(pci_bus.clone());
         bus.add_mmio(IOAPIC_BASE, IOAPIC_SIZE, ioapic.clone());
         if let Some(t) = &spec.tpm {
-            let crb = TpmCrb::new(t.state.as_deref(), t.ek_ca.as_deref()).context("TPM state")?;
+            let crb = TpmCrb::new(t).context("TPM state")?;
             bus.add_mmio(TPM_CRB_BASE, TPM_CRB_SIZE, Arc::new(Mutex::new(crb)));
         }
 

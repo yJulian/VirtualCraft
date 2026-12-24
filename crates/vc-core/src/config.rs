@@ -756,6 +756,10 @@ pub struct Hardware {
     /// TPM 2.0 for the guest (state in `nvram/tpm2.json`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tpm: bool,
+    /// VM ID an encrypted TPM state is bound to if it is not this VM's own
+    /// (imported as a copy with a new ID; see [`crate::tpmkey`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm_key_vm: Option<Uuid>,
     /// UEFI Secure Boot (native backend: OVMF with Microsoft keys enrolled; Hyper-V decides by guest OS).
     /// Changing it recreates the UEFI variables (boot entries are reset).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -823,6 +827,7 @@ impl Default for Hardware {
             machine: default_machine(),
             cpu_model: CpuModel::Host,
             cpu_pinning: CpuPinning::Off,
+            tpm_key_vm: None,
             gpu: GpuMode::None,
             tpm: false,
             secure_boot: false,

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+vc-core.workspace = true
 vc-vmm.workspace = true
 
 [target.'cfg(windows)'.dependencies]

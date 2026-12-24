@@ -306,7 +306,7 @@ fn main() -> anyhow::Result<()> {
                 })
                 .into_iter()
                 .collect(),
-            tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()), ek_ca: env("VC_TPM_CA").map(Into::into) }),
+            tpm: env("VC_TPM").map(|v| TpmSpec { state: (v != "1").then(|| v.into()), ek_ca: env("VC_TPM_CA").map(Into::into), ..Default::default() }),
         })?;
         if let Some(path) = restore.take() {
             let t = Instant::now();

@@ -14,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use vc_core::config::{BootOrder, DiskInterface, DisplayMode, Firmware, NetworkMode, OsType, Protocol, VideoAdapter};
 use vc_core::framebuffer::{CursorState, FramebufferWriter, GpuFrame};
+use vc_core::tpmkey::{self, StateKey, TpmLock};
 use vc_core::{runtime, Library, VmBundle};
 
 use crate::screen::Screen;
@@ -27,6 +28,8 @@ pub struct VmmArgs {
     pub serial_port: u16,
     /// Port of the built-in VNC server ([vnc] enabled in the VM config).
     pub vnc_port: Option<u16>,
+    /// Key of the encrypted TPM state, from the launcher.
+    pub tpm_key: Option<StateKey>,
 }
 
 pub(crate) type CurrentVm = Arc<Mutex<Option<Arc<Vm>>>>;
@@ -167,7 +170,7 @@ pub fn mac_for(id: &[u8; 16]) -> [u8; 6] {
     [0x52, 0x54, 0x00, id[0], id[1], id[2]]
 }
 
-fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Result<VmSpec> {
+fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink, tpm_key: Option<&StateKey>) -> Result<VmSpec> {
     let cfg = &bundle.config;
     let boot = match &cfg.boot.kernel {
         Some(kernel_path) => {
@@ -333,11 +336,18 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             .iter()
             .map(|s| ShareSpec { tag: s.tag.clone(), path: s.path.clone(), read_only: s.readonly })
             .collect(),
-        tpm: cfg.hardware.tpm.then(|| TpmSpec {
-            state: Some(bundle.tpm_state_path()),
-            // The installation's CA certifies the EKs of all its VMs.
-            ek_ca: Library::open_default().ok().map(|lib| lib.base_dir().to_path_buf()),
-        }),
+        tpm: if cfg.hardware.tpm {
+            let keys = tpmkey::keys_in_process(bundle, tpm_key)?;
+            Some(TpmSpec {
+                state: Some(bundle.tpm_state_path()),
+                key: keys.state,
+                volatile_key: keys.volatile,
+                // The installation's CA certifies the EKs of all its VMs.
+                ek_ca: Library::open_default().ok().map(|lib| lib.base_dir().to_path_buf()),
+            })
+        } else {
+            None
+        },
     })
 }
 
@@ -351,6 +361,8 @@ pub fn run(args: VmmArgs) -> Result<()> {
         bundle.config.hardware.memory_mib
     );
     std::fs::create_dir_all(bundle.runtime_dir())?;
+    // Nobody converts the TPM state while this process writes it.
+    let _tpm_lock = if bundle.config.hardware.tpm { Some(TpmLock::acquire(&bundle)?) } else { None };
 
     // Serial console: log file + any number of TCP clients.
     let log = Arc::new(Mutex::new(
@@ -396,7 +408,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
     loop {
         // The config may have changed meanwhile (e.g. the setup disc is gone).
         let bundle = VmBundle::open(&args.bundle).unwrap_or(bundle.clone());
-        let mut spec = build_spec(&bundle, sink.clone())?;
+        let mut spec = build_spec(&bundle, sink.clone(), args.tpm_key.as_ref())?;
         if let Some(path) = &resume {
             // The guest continues on the processor it was saved with.
             if let Ok(cpu) = crate::vmstate::SavedCpu::read(path) {
@@ -434,7 +446,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
                 Err(e) => {
                     eprintln!("Snapshot state could not be loaded, cold boot instead: {e:#}");
                     drop(vm);
-                    vm = Vm::new(&build_spec(&bundle, sink.clone())?)?;
+                    vm = Vm::new(&build_spec(&bundle, sink.clone(), args.tpm_key.as_ref())?)?;
                 }
             }
         }

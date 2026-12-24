@@ -135,7 +135,7 @@ impl Backend for NativeBackend {
         problems
     }
 
-    fn start(&self, vm: &VmBundle) -> Result<()> {
+    fn start(&self, vm: &VmBundle, tpm_key: Option<&vc_core::tpmkey::StateKey>) -> Result<()> {
         let problems = self.check(vm);
         if !problems.is_empty() {
             anyhow::bail!("{}", problems.join("\n"));
@@ -161,6 +161,9 @@ impl Backend for NativeBackend {
         if let Some(vnc) = ports.vnc {
             args.extend(["--vnc-port".into(), vnc.to_string().into()]);
         }
+        if tpm_key.is_some() {
+            args.push("--tpm-key-stdin".into());
+        }
         runtime::launch(
             vm,
             Launch {
@@ -171,6 +174,7 @@ impl Backend for NativeBackend {
                 accelerator: format!("{} (native)", crate::probe().name),
                 elevated: false,
                 start_timeout: None,
+                stdin: tpm_key.map(|k| k.to_line()),
             },
         )
     }
@@ -271,6 +275,15 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
         && cfg.disks.iter().any(|d| d.interface == vc_core::DiskInterface::Virtio)
     {
         notes.push("VirtIO disks need extra drivers on Windows – use SATA for Windows".into());
+    }
+    if cfg.hardware.tpm && cfg.startup.autostart {
+        if let Ok(vc_core::tpmkey::Status::Encrypted { os_store: false, .. }) = vc_core::tpmkey::status(vm) {
+            notes.push(
+                "Autostart does not work: the encrypted TPM state needs its passphrase, which nobody can enter at \
+                 sign-in (let your user account open it: Settings > TPM > Remember, or virtualcraft-cli tpm remember)"
+                    .into(),
+            );
+        }
     }
     if cfg.hardware.tpm {
         notes.push(
