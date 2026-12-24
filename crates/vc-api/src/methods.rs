@@ -1,6 +1,7 @@
 //! The API methods. They call the same library code as the CLI
 //! (`vc_core`, `vc_backends::ops`); nothing here reimplements it.
 
+use crate::LockExt;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -232,6 +233,13 @@ fn vm_detail(_shared: &Shared, b: &VmBundle) -> Value {
     o.insert("config".into(), config);
     o.insert("runtime".into(), rt.unwrap_or(Value::Null));
     o.insert("problems".into(), json!(b.validate()));
+    let tpm = match vc_core::tpmkey::status(b) {
+        Ok(vc_core::tpmkey::Status::Plain) => json!({ "encryption": "none" }),
+        Ok(vc_core::tpmkey::Status::Encrypted { passphrase, os_store }) => json!({ "encryption": "encrypted", "passphrase": passphrase, "account_store": os_store }),
+        Ok(vc_core::tpmkey::Status::Interrupted) => json!({ "encryption": "interrupted" }),
+        Err(e) => json!({ "encryption": "unknown", "error": format!("{e:#}") }),
+    };
+    o.insert("tpm".into(), json!({ "enabled": b.config.hardware.tpm, "state": tpm }));
     v
 }
 
@@ -374,7 +382,7 @@ fn vm_create(shared: &Arc<Shared>, mut params: Map<String, Value>) -> ApiResult<
     let id = jobs::spawn(shared, "vm.create", None, false, move |ctx| {
         ctx.progress("creating");
         let shared = ctx.shared();
-        let _l = shared.library_lock.lock().unwrap();
+        let _l = shared.library_lock.relock();
         let mut lib = lib(shared)?;
         let (bundle, notes) = ops::create_vm(&mut lib, &shared.backends, &spec).map_err(|e| ApiError::failed(&e))?;
         Ok(json!({ "vm": vm_summary(&bundle), "notes": notes }))
@@ -399,7 +407,7 @@ fn vm_update(shared: &Arc<Shared>, p: P) -> ApiResult<Value> {
     }
     let id = b.config.id;
     let (summary, outcome) = with_vm_lock(shared, id, || {
-        let _l = shared.library_lock.lock().unwrap();
+        let _l = shared.library_lock.relock();
         let mut lib = lib(shared)?;
         let mut b = resolve_id(shared, id)?;
         if !patch.only_management() && runtime::state(&b).is_active() {
@@ -426,7 +434,7 @@ fn vm_delete(shared: &Arc<Shared>, p: P) -> ApiResult<Value> {
     }
     let job = jobs::spawn(shared, "vm.delete", Some(id), false, move |ctx| {
         let shared = ctx.shared();
-        let _l = shared.library_lock.lock().unwrap();
+        let _l = shared.library_lock.relock();
         let mut lib = lib(shared)?;
         let b = resolve_id(shared, id)?;
         ops::remove_vm(&mut lib, &b, delete_files).map_err(|e| {
@@ -438,11 +446,27 @@ fn vm_delete(shared: &Arc<Shared>, p: P) -> ApiResult<Value> {
     job_reply(shared, job, p.bool("wait", false)?)
 }
 
+/// A TPM state that needs its passphrase is its own error; the API never asks for one.
+fn start_error(e: &anyhow::Error) -> ApiError {
+    if e.downcast_ref::<vc_core::tpmkey::UnlockError>().is_some() {
+        return ApiError::new(
+            ErrorCode::TpmLocked,
+            format!("{e:#}. Unlock it with virtualcraft-cli or the app; the API cannot take a passphrase"),
+        );
+    }
+    ApiError::failed(e)
+}
+
 fn vm_start(shared: &Arc<Shared>, p: P) -> ApiResult<Value> {
     let b = resolve(shared, &p.str("vm")?)?;
     let id = b.config.id;
     if runtime::state(&b).is_active() {
         return Err(ApiError::state(format!("“{}” is already running", b.config.name)));
+    }
+    if b.config.hardware.tpm {
+        if let Err(e) = vc_core::tpmkey::key_for_start(&b, None) {
+            return Err(start_error(&e));
+        }
     }
     let job = jobs::spawn(shared, "vm.start", Some(id), false, move |ctx| {
         let shared = ctx.shared();
@@ -451,7 +475,7 @@ fn vm_start(shared: &Arc<Shared>, p: P) -> ApiResult<Value> {
             return Err(ApiError::state(format!("“{}” is already running", b.config.name)));
         }
         ctx.progress("starting");
-        let (kind, warning) = shared.backends.start_noted(&b).map_err(|e| ApiError::failed(&e))?;
+        let (kind, warning) = shared.backends.start_noted(&b, None).map_err(|e| start_error(&e))?;
         let (state, _) = state_info(&runtime::state(&b));
         Ok(json!({ "state": state, "backend": kind.id(), "warning": warning, "vnc": runtime::summary(&b).and_then(|s| s.vnc) }))
     })?;
@@ -592,7 +616,7 @@ fn poll_states(shared: &Shared) -> HashMap<Uuid, (String, String)> {
             current.insert(b.config.id, (state_info(&runtime::state(&b)).0.to_string(), b.config.name.clone()));
         }
     }
-    let mut base = shared.baseline.lock().unwrap();
+    let mut base = shared.baseline.relock();
     if let Some(old) = base.as_ref() {
         for (id, (state, name)) in &current {
             match old.get(id) {
@@ -616,12 +640,12 @@ pub fn monitor_loop(shared: Arc<Shared>) {
         if shared.bus.has_subscribers() {
             poll_states(&shared);
         } else {
-            *shared.baseline.lock().unwrap() = None;
+            *shared.baseline.relock() = None;
         }
         let (lock, cv) = &shared.monitor_wake;
-        let mut woken = lock.lock().unwrap();
+        let mut woken = lock.relock();
         if !*woken {
-            woken = cv.wait_timeout(woken, shared.cfg.poll_interval).unwrap().0;
+            woken = cv.wait_timeout(woken, shared.cfg.poll_interval).unwrap_or_else(|p| p.into_inner()).0;
         }
         *woken = false;
     }

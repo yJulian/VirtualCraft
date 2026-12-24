@@ -1,5 +1,6 @@
 //! Event distribution to subscribed connections.
 
+use crate::LockExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -35,20 +36,20 @@ fn matches(topics: &HashSet<String>, kind: &str) -> bool {
 
 impl Bus {
     pub fn subscribe(&self, conn: Arc<ConnHandle>, topics: HashSet<String>) {
-        let mut subs = self.subs.lock().unwrap();
+        let mut subs = self.subs.relock();
         subs.retain(|s| s.conn.id != conn.id);
         subs.push(Sub { conn, topics });
     }
 
     pub fn unsubscribe(&self, conn: u64) -> bool {
-        let mut subs = self.subs.lock().unwrap();
+        let mut subs = self.subs.relock();
         let before = subs.len();
         subs.retain(|s| s.conn.id != conn);
         subs.len() != before
     }
 
     pub fn has_subscribers(&self) -> bool {
-        !self.subs.lock().unwrap().is_empty()
+        !self.subs.relock().is_empty()
     }
 
     /// Sends `{type, time, seq, ...fields}` to every matching subscriber. A
@@ -59,7 +60,7 @@ impl Bus {
             e.extend(f);
         }
         let line = protocol::notification(&event);
-        let mut subs = self.subs.lock().unwrap();
+        let mut subs = self.subs.relock();
         subs.retain(|s| {
             if !matches(&s.topics, kind) {
                 return true;

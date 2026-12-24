@@ -25,7 +25,8 @@ pub fn default_endpoint() -> String {
 
 /// The directory must belong to us and be closed to everyone else.
 fn check_dir(dir: &Path) -> io::Result<()> {
-    let m = std::fs::metadata(dir)?;
+    // symlink_metadata: a symlink planted at the path is not a directory of ours.
+    let m = std::fs::symlink_metadata(dir)?;
     if !m.is_dir() || m.uid() != uid() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is not a directory of the current user", dir.display())));
     }
@@ -36,7 +37,7 @@ fn check_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn prepare_dir(dir: &Path) -> io::Result<()> {
-    match std::fs::metadata(dir) {
+    match std::fs::symlink_metadata(dir) {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;

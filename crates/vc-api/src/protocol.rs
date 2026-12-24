@@ -31,6 +31,7 @@ pub enum ErrorCode {
     TooManyConnections,
     Timeout,
     Failed,
+    TpmLocked,
 }
 
 impl ErrorCode {
@@ -51,6 +52,7 @@ impl ErrorCode {
         ErrorCode::TooManyConnections,
         ErrorCode::Timeout,
         ErrorCode::Failed,
+        ErrorCode::TpmLocked,
     ];
 
     pub fn code(self) -> i64 {
@@ -71,6 +73,7 @@ impl ErrorCode {
             ErrorCode::TooManyConnections => 1009,
             ErrorCode::Timeout => 1010,
             ErrorCode::Failed => 1011,
+            ErrorCode::TpmLocked => 1012,
         }
     }
 
@@ -92,6 +95,7 @@ impl ErrorCode {
             ErrorCode::TooManyConnections => "too_many_connections",
             ErrorCode::Timeout => "timeout",
             ErrorCode::Failed => "failed",
+            ErrorCode::TpmLocked => "tpm_locked",
         }
     }
 }

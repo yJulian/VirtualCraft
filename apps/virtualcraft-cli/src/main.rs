@@ -2,6 +2,7 @@
 
 mod api;
 mod console;
+mod tpm;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -76,6 +77,10 @@ enum Command {
         /// Connect to the serial console right afterwards
         #[arg(long, short)]
         console: bool,
+        /// Read the passphrase of an encrypted TPM state from standard input
+        /// (one line) if it is needed, instead of asking on the terminal
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     /// Shuts a VM down (with --force: power off immediately)
     Stop {
@@ -177,6 +182,10 @@ enum Command {
         path: PathBuf,
         #[arg(long, short)]
         console: bool,
+        /// Read the passphrase of an encrypted TPM state from standard input
+        /// (one line) if it is needed, instead of asking on the terminal
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     /// Registers an existing VM bundle (*.vcvm) in the library
     Add { bundle: PathBuf },
@@ -190,6 +199,10 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// Encryption of the TPM state (keys of the guest, e.g. BitLocker's), so
+    /// that a copied VM does not give them away
+    #[command(subcommand)]
+    Tpm(tpm::TpmCommand),
     /// Shows the CA certificate that signs the EK certificates of native
     /// TPMs (for attestation verifiers that should trust them)
     TpmCa,
@@ -644,6 +657,10 @@ fn print_notes(notes: &[String]) {
     }
 }
 
+fn encrypted_tpm(vm: &VmBundle) -> bool {
+    matches!(vc_core::tpmkey::status(vm), Ok(vc_core::tpmkey::Status::Encrypted { .. }))
+}
+
 /// Copies `src` into the bundle's `dir` folder and returns the relative path.
 fn copy_into_bundle(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
     eprintln!("Copying {} …", src.display());
@@ -806,7 +823,7 @@ fn run(cli: Cli) -> Result<()> {
                     continue;
                 }
                 // One VM failing must not keep the others from starting.
-                match backends.start_noted(&b) {
+                match backends.start_noted(&b, None) {
                     Ok((kind, warning)) => {
                         println!("“{}” started ({}).", b.config.name, kind.label());
                         if let Some(w) = warning {
@@ -882,7 +899,9 @@ fn run(cli: Cli) -> Result<()> {
             if c.hardware.gpu != GpuMode::None {
                 println!("GPU:         {}", c.hardware.gpu.label());
             }
-            println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
+            let tpm_state = vc_core::tpmkey::status(&b);
+            let tpm_state = tpm_state.map_or_else(|e| format!("{e:#}"), |s| s.label());
+            println!("TPM:         {}", if c.hardware.tpm { format!("TPM 2.0, {tpm_state}") } else { "off".into() });
             println!("Secure Boot: {}", if c.hardware.secure_boot { "on" } else { "off" });
             println!("Hyper-V PV:  {}", if c.hardware.enlightenments { "enlightenments on" } else { "off" });
             if c.hardware.audio {
@@ -1014,9 +1033,9 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Command::Start { vm, console } => {
+        Command::Start { vm, console, passphrase_stdin } => {
             let b = lib.find(&vm)?;
-            let (kind, warning) = backends.start_noted(&b)?;
+            let (kind, warning) = tpm::with_passphrase(&b, passphrase_stdin, |p| backends.start_noted(&b, p))?;
             if let Some(w) = warning {
                 eprintln!("{w}");
             }
@@ -1253,6 +1272,9 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!();
             lib.add(&c.root)?;
             println!("Cloned “{}” → “{}” ({})", b.config.name, c.config.name, c.root.display());
+            if c.config.hardware.tpm && encrypted_tpm(&b) {
+                println!("The clone has a new, unencrypted TPM (virtualcraft-cli tpm encrypt “{}”).", c.config.name);
+            }
         }
 
         Command::Pack { vm, output, compress } => {
@@ -1265,6 +1287,9 @@ fn run(cli: Cli) -> Result<()> {
             let m = package::pack(&b, &output, &PackOptions { compress }, &mut progress)?;
             eprintln!();
             println!("Package created: {} ({} files, {})", output.display(), m.files.len(), format_size(m.total_size));
+            if b.tpm_state_path().is_file() && !encrypted_tpm(&b) {
+                println!("Note: the package contains the VM's TPM keys unencrypted (see virtualcraft-cli tpm encrypt).");
+            }
         }
 
         Command::Inspect { package: p } => {
@@ -1283,7 +1308,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("Imported: “{}” → {}", b.config.name, b.root.display());
         }
 
-        Command::Run { path, console } => {
+        Command::Run { path, console, passphrase_stdin } => {
             let bundle = if path.extension().is_some_and(|e| e == package::PACKAGE_EXTENSION) {
                 let m = package::inspect(&path)?;
                 match lib.bundles().into_iter().find(|b| b.config.id == m.vm_id) {
@@ -1299,7 +1324,7 @@ fn run(cli: Cli) -> Result<()> {
                 b
             };
             if runtime::state(&bundle) == VmState::Stopped {
-                let (kind, warning) = backends.start_noted(&bundle)?;
+                let (kind, warning) = tpm::with_passphrase(&bundle, passphrase_stdin, |p| backends.start_noted(&bundle, p))?;
                 if let Some(w) = warning {
                     eprintln!("{w}");
                 }
@@ -1340,6 +1365,8 @@ fn run(cli: Cli) -> Result<()> {
                 println!(".vcraft files now open with {}.", gui.display());
             }
         }
+
+        Command::Tpm(cmd) => tpm::run(&lib, cmd)?,
 
         Command::TpmCa => {
             let ca = vc_tpm::EkCa::load_or_create(lib.base_dir())?;

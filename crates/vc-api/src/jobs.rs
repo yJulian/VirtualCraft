@@ -1,6 +1,7 @@
 //! Long-running operations. Each job runs on its own thread; jobs of the
 //! same VM run one after the other.
 
+use crate::LockExt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -57,7 +58,7 @@ impl Job {
     fn to_json(&self) -> Value {
         json!({
             "job": self.id, "method": self.method, "vm": self.vm, "state": self.state.name(),
-            "cancellable": self.cancellable && !self.state.finished(),
+            "cancellable": (self.cancellable && !self.state.finished()) || self.state == JobState::Queued,
             "progress": self.progress, "result": self.result,
             "error": self.error.as_ref().map(ApiError::to_json),
             "created": self.created.to_rfc3339(), "finished": self.finished.map(|t| t.to_rfc3339()),
@@ -80,7 +81,7 @@ pub struct JobCtx {
 
 impl JobCtx {
     pub fn progress(&self, text: &str) {
-        if let Some(j) = self.shared.jobs.map.lock().unwrap().get_mut(&self.id) {
+        if let Some(j) = self.shared.jobs.map.relock().get_mut(&self.id) {
             j.progress = Some(text.to_string());
         }
         self.shared.bus.emit("job.progress", json!({ "job": self.id, "progress": text }));
@@ -97,41 +98,41 @@ impl JobCtx {
 
 impl Jobs {
     pub fn get(&self, id: &str) -> ApiResult<Value> {
-        self.map.lock().unwrap().get(id).map(Job::to_json).ok_or_else(|| ApiError::new(ErrorCode::JobNotFound, format!("no job “{id}”")))
+        self.map.relock().get(id).map(Job::to_json).ok_or_else(|| ApiError::new(ErrorCode::JobNotFound, format!("no job “{id}”")))
     }
 
     pub fn list(&self) -> Vec<Value> {
-        let map = self.map.lock().unwrap();
+        let map = self.map.relock();
         let mut jobs: Vec<&Job> = map.values().collect();
         jobs.sort_by_key(|j| j.created);
         jobs.into_iter().map(Job::to_json).collect()
     }
 
     pub fn active(&self) -> usize {
-        self.map.lock().unwrap().values().filter(|j| !j.state.finished()).count()
+        self.map.relock().values().filter(|j| !j.state.finished()).count()
     }
 
     /// Waits until the job has finished (or `timeout` has passed) and returns its state.
     pub fn wait(&self, id: &str, timeout: Duration) -> ApiResult<Value> {
         let deadline = Instant::now() + timeout;
-        let mut map = self.map.lock().unwrap();
+        let mut map = self.map.relock();
         loop {
             let job = map.get(id).ok_or_else(|| ApiError::new(ErrorCode::JobNotFound, format!("no job “{id}”")))?;
             let left = deadline.saturating_duration_since(Instant::now());
             if job.state.finished() || left.is_zero() {
                 return Ok(job.to_json());
             }
-            map = self.changed.wait_timeout(map, left).unwrap().0;
+            map = self.changed.wait_timeout(map, left).unwrap_or_else(|p| p.into_inner()).0;
         }
     }
 
     pub fn cancel(&self, id: &str) -> ApiResult<Value> {
-        let map = self.map.lock().unwrap();
+        let map = self.map.relock();
         let job = map.get(id).ok_or_else(|| ApiError::new(ErrorCode::JobNotFound, format!("no job “{id}”")))?;
         if job.state.finished() {
             return Err(ApiError::state("the job has already finished"));
         }
-        if !job.cancellable {
+        if !job.cancellable && job.state != JobState::Queued {
             return Err(ApiError::new(ErrorCode::NotCancellable, format!("{} cannot be cancelled once started", job.method)));
         }
         job.cancel.store(true, Ordering::Relaxed);
@@ -140,7 +141,7 @@ impl Jobs {
 
     fn finish(&self, shared: &Shared, id: &str, outcome: ApiResult<Value>, cancelled: bool) {
         let finished_json = {
-            let mut map = self.map.lock().unwrap();
+            let mut map = self.map.relock();
             if let Some(j) = map.get_mut(id) {
                 j.finished = Some(chrono::Utc::now());
                 match outcome {
@@ -177,7 +178,7 @@ impl Jobs {
     }
 
     fn set_running(&self, id: &str) {
-        if let Some(j) = self.map.lock().unwrap().get_mut(id) {
+        if let Some(j) = self.map.relock().get_mut(id) {
             j.state = JobState::Running;
         }
         self.changed.notify_all();
@@ -195,7 +196,7 @@ where
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
-    shared.jobs.map.lock().unwrap().insert(
+    shared.jobs.map.relock().insert(
         id.clone(),
         Job {
             id: id.clone(),

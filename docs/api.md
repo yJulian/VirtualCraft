@@ -96,6 +96,7 @@ One server serves one library: the default library, or the one selected by
 | 1009 | `too_many_connections` | connection limit reached |
 | 1010 | `timeout` | a wait ended: e.g. the guest did not shut down in `timeout_secs` |
 | 1011 | `failed` | the operation itself failed; `message` has the library's explanation (same text the CLI prints) |
+| 1012 | `tpm_locked` | the VM's TPM state is encrypted and this account cannot open it. The API never takes or asks for a passphrase and never starts the VM with a new TPM: unlock it with the CLI or the app (not supported by the API yet) |
 
 ## Addressing VMs and snapshots
 
@@ -123,7 +124,7 @@ invalid parameters) are still reported immediately as errors.
   (the connection is blocked meanwhile; the client's timeout applies).
 * `job.get {"job", "wait_ms"?}` returns the job; with `wait_ms` (max 300000) it
   waits until the job has finished or the time is up.
-* `job.cancel {"job"}`: possible while a job is `queued`, and for a graceful
+* `job.cancel {"job"}`: possible while a job is `queued` (any kind), and for a graceful
   `vm.stop` while it waits for the guest (the shutdown request that was already
   sent stays). Other running jobs answer `not_cancellable` – a start, snapshot
   or delete is not interrupted half way.
@@ -149,7 +150,7 @@ A **VM** summary: `{id, name, state, state_detail, os, cpus, memory_mib, backend
 ### `vm.get`
 `{vm}` → the summary plus `config` (the VM's settings as in `vm.toml`, **without
 secrets**; `config.vnc.password_set` tells whether a VNC password exists),
-`runtime` (`null` or `{backend, pid, accelerator, started, serial, vnc}`;
+`tpm` (`enabled`, `state.encryption`: `none`, `encrypted` [with `passphrase`, `account_store`], `interrupted`, `unknown`), `runtime` (`null` or `{backend, pid, accelerator, started, serial, vnc}`;
 `vnc` is `host:port`, never with a password) and `problems` (what would keep it
 from starting).
 
@@ -240,6 +241,7 @@ A subscriber that does not read fast enough is disconnected, never waited for.
 * Paths from a client (`iso`, `kernel`, `initrd`) must be **absolute**, must
   exist as files and must not be device paths; relative paths would depend on the
   server's working directory. (The CLI resolves relative paths against its own.)
+* The server refuses to run elevated (administrator) on Windows: the pipe admits every process of the user, so an elevated server would give non-elevated programs administrator rights. This check could not be exercised without a UAC prompt.
 * A client can do what the user can do – the API is not a security boundary
   against processes of the same user, only against other users and the network.
 

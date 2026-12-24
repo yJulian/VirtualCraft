@@ -27,7 +27,8 @@
 //!
 //! Persistent state (seeds, authorization values and policies, PCR bank
 //! allocation, clock, persistent objects, NV indices) is a JSON file next
-//! to the VM's UEFI variables.
+//! to the VM's UEFI variables, encrypted if the TPM is opened with a
+//! [`StateKey`] (see [`seal`]).
 
 mod crypto;
 mod der;
@@ -37,13 +38,14 @@ mod nv;
 mod object;
 mod policy;
 mod rc;
+pub mod seal;
 mod wire;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crypto::{digest_size, ALG_SHA1, ALG_SHA256, ALG_SHA384, ALG_SHA512};
@@ -54,7 +56,9 @@ use object::{
 use policy::PolicyState;
 pub use ekcert::{EkCa, CA_CERT_FILE, EK_CERT_ECC_INDEX, EK_CERT_RSA_INDEX};
 pub use rc::Rc;
+pub use seal::{Purpose, StateKey};
 use wire::{Reader, Writer};
+use zeroize::{Zeroize, Zeroizing};
 
 const ST_NO_SESSIONS: u16 = 0x8001;
 const ST_SESSIONS: u16 = 0x8002;
@@ -344,6 +348,46 @@ impl Persistent {
     }
 }
 
+impl Drop for Persistent {
+    fn drop(&mut self) {
+        for secret in [
+            &mut self.eps,
+            &mut self.sps,
+            &mut self.pps,
+            &mut self.owner_auth,
+            &mut self.endorsement_auth,
+            &mut self.lockout_auth,
+        ] {
+            secret.zeroize();
+        }
+        self.persistent.values_mut().for_each(|b| b.0.zeroize());
+        self.primaries.values_mut().for_each(|(_, sensitive)| sensitive.0.zeroize());
+        self.nv.values_mut().for_each(nv::NvIndex::wipe);
+    }
+}
+
+fn parse_state(data: &[u8]) -> Result<Persistent> {
+    serde_json::from_slice(data).context("the TPM state is invalid")
+}
+
+fn serialize_state(state: &Persistent) -> Result<Zeroizing<Vec<u8>>> {
+    // Large enough for nearly every state, so that no copies stay behind
+    // in memory when the buffer grows.
+    let mut data = Zeroizing::new(Vec::with_capacity(256 << 10));
+    serde_json::to_writer_pretty(&mut *data, state)?;
+    Ok(data)
+}
+
+/// The (plain) state of a new TPM.
+pub fn new_state() -> Zeroizing<Vec<u8>> {
+    serialize_state(&Persistent::new()).expect("serializable TPM state")
+}
+
+/// Checks that `data` is a complete plain TPM state.
+pub fn check_state(data: &[u8]) -> Result<()> {
+    parse_state(data).map(drop)
+}
+
 struct Bank {
     alg: u16,
     pcrs: Vec<Vec<u8>>,
@@ -432,6 +476,8 @@ struct AuthIn {
 /// One TPM 2.0 device.
 pub struct Tpm {
     path: Option<PathBuf>,
+    /// Encrypts the state file (`None`: plain).
+    key: Option<StateKey>,
     state: Persistent,
     started: bool,
     banks: Vec<Bank>,
@@ -460,19 +506,25 @@ pub struct Tpm {
 }
 
 impl Tpm {
-    /// Opens the TPM whose persistent state lives at `path` (created on
-    /// first use); `None` gives a TPM that forgets everything when dropped.
+    /// Opens the TPM whose persistent state lives in the plain file `path`
+    /// (created on first use); `None` gives a TPM that forgets everything
+    /// when dropped.
     pub fn open(path: Option<&Path>) -> Result<Tpm> {
-        let state: Persistent = match path {
-            Some(p) if p.exists() => {
-                let text = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
-                serde_json::from_str(&text).with_context(|| format!("{} is invalid", p.display()))?
-            }
-            _ => Persistent::new(),
+        Self::open_with(path, None)
+    }
+
+    /// [`Tpm::open`] with a state file encrypted with `key`. A state that
+    /// does not fit (missing, plain, other key, damaged) is an error and
+    /// stays untouched: a new TPM in its place would lose the guest's keys.
+    pub fn open_with(path: Option<&Path>, key: Option<&StateKey>) -> Result<Tpm> {
+        let state = match path {
+            Some(p) => Self::read_state(p, key).with_context(|| p.display().to_string())?,
+            None => Persistent::new(),
         };
         let persistent = state.persistent.iter().filter_map(|(&h, b)| Some((h, Object::from_bytes(&b.0)?))).collect();
         let mut tpm = Tpm {
             path: path.map(Path::to_path_buf),
+            key: key.cloned(),
             clock_base: state.clock_ms,
             state,
             started: false,
@@ -498,16 +550,28 @@ impl Tpm {
         Ok(tpm)
     }
 
+    fn read_state(path: &Path, key: Option<&StateKey>) -> Result<Persistent> {
+        let data = match std::fs::read(path) {
+            Ok(d) => Zeroizing::new(d),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && key.is_none() => return Ok(Persistent::new()),
+            Err(e) => return Err(e).context("read the TPM state"),
+        };
+        match (seal::is_sealed(&data)?, key) {
+            (true, Some(key)) => parse_state(&key.open(Purpose::State, &data)?),
+            (true, None) => bail!("the TPM state is encrypted, but there is no key for it"),
+            (false, Some(_)) => bail!("the TPM state is not encrypted although encryption is on for this VM"),
+            (false, None) => parse_state(&data),
+        }
+    }
+
     fn save(&mut self) -> Result<()> {
         self.state.clock_ms = self.clock();
         let Some(path) = &self.path else { return Ok(()) };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        let plain = serialize_state(&self.state)?;
+        match &self.key {
+            Some(key) => seal::write_atomic(path, &key.seal(Purpose::State, &plain)),
+            None => seal::write_atomic(path, &plain),
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&self.state)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
     }
 
     /// Persists the state and reports (but does not fail on) I/O errors.

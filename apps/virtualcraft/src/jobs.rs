@@ -13,6 +13,8 @@ pub enum JobDone {
     Message(String),
     /// A bundle was created/imported and must be registered (and selected).
     Register { root: PathBuf, message: String },
+    /// The VM's TPM state needs its passphrase: ask (again).
+    AskTpm(Box<crate::tpm_dialog::TpmDialog>),
 }
 
 #[derive(Clone, Default)]

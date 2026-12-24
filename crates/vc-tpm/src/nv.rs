@@ -46,6 +46,12 @@ pub(crate) struct NvIndex {
 }
 
 impl NvIndex {
+    /// Overwrites the secret parts in memory.
+    pub fn wipe(&mut self) {
+        self.auth.zeroize();
+        self.data.zeroize();
+    }
+
     /// A platform index holding a certificate, written and locked like a
     /// manufacturer-provisioned EK certificate (readable with owner or
     /// empty index authorization).

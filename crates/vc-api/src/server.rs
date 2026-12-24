@@ -5,6 +5,7 @@
 //! running at the same time sees and causes no conflict. VMs are separate
 //! processes; stopping the server leaves them running.
 
+use crate::LockExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -78,11 +79,11 @@ impl Shared {
 
     /// Per-VM lock: operations on one VM run one after the other.
     pub fn vm_lock(&self, id: Uuid) -> Arc<Mutex<()>> {
-        self.vm_locks.lock().unwrap().entry(id).or_default().clone()
+        self.vm_locks.relock().entry(id).or_default().clone()
     }
 
     pub fn poke_monitor(&self) {
-        *self.monitor_wake.0.lock().unwrap() = true;
+        *self.monitor_wake.0.relock() = true;
         self.monitor_wake.1.notify_all();
     }
 }
@@ -165,13 +166,24 @@ fn accept_loop(shared: Arc<Shared>, mut listener: Box<dyn Listener>) {
         }
         shared.conns.fetch_add(1, Ordering::Relaxed);
         let s = shared.clone();
+        // The guard gives the slot back however the thread ends (also on a panic).
+        let guard = ConnSlot(s.clone());
         let spawned = std::thread::Builder::new().name("api-conn".into()).spawn(move || {
+            let _slot = guard;
             serve_connection(&s, stream);
-            s.conns.fetch_sub(1, Ordering::Relaxed);
         });
         if spawned.is_err() {
-            shared.conns.fetch_sub(1, Ordering::Relaxed);
+            eprintln!("API: cannot start a connection thread");
         }
+    }
+}
+
+/// Counts one open connection; dropping it frees the slot.
+struct ConnSlot(Arc<Shared>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.conns.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

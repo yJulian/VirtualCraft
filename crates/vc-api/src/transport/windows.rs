@@ -16,6 +16,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::IntoRawHandle;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
+use crate::LockExt;
 use std::time::{Duration, Instant};
 
 use super::{Listener, Stream};
@@ -104,9 +105,10 @@ fn token_sid(token: Handle) -> io::Result<String> {
     let mut len = 0u32;
     // SAFETY: the first call only asks for the size.
     unsafe { GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut len) };
-    let mut buf = vec![0u8; len.max(64) as usize];
+    // u64 elements: TOKEN_USER holds pointers and needs 8-byte alignment.
+    let mut buf = vec![0u64; (len.max(64) as usize).div_ceil(8)];
     // SAFETY: buf is large enough for TOKEN_USER plus the SID.
-    if unsafe { GetTokenInformation(token, TOKEN_USER_CLASS, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len) } == 0 {
+    if unsafe { GetTokenInformation(token, TOKEN_USER_CLASS, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut len) } == 0 {
         return Err(last_error());
     }
     // SAFETY: the buffer starts with a TOKEN_USER whose SID lives inside it.
@@ -233,13 +235,22 @@ unsafe impl Send for PipeStream {}
 unsafe impl Sync for PipeStream {}
 
 impl PipeStream {
+    /// Takes ownership of `h`: it is closed again if this fails.
     fn new(h: Handle) -> io::Result<Self> {
-        // SAFETY: auto-reset events are replaced by manual-reset ones that we reset ourselves.
-        let (r, w) = unsafe { (CreateEventW(null(), 1, 0, null()), CreateEventW(null(), 1, 0, null())) };
-        if r.is_null() || w.is_null() {
-            return Err(last_error());
+        // SAFETY: manual-reset events that we reset ourselves; everything created here is closed on failure.
+        unsafe {
+            let r = CreateEventW(null(), 1, 0, null());
+            let w = if r.is_null() { null_mut() } else { CreateEventW(null(), 1, 0, null()) };
+            if r.is_null() || w.is_null() {
+                let e = last_error();
+                if !r.is_null() {
+                    CloseHandle(r);
+                }
+                CloseHandle(h);
+                return Err(e);
+            }
+            Ok(PipeStream { h, read: Mutex::new(Channel { event: r }), write: Mutex::new(Channel { event: w }) })
         }
-        Ok(PipeStream { h, read: Mutex::new(Channel { event: r }), write: Mutex::new(Channel { event: w }) })
     }
 }
 
@@ -249,15 +260,15 @@ impl Drop for PipeStream {
         // DisconnectNamedPipe) lets the client read what is still buffered.
         unsafe {
             CloseHandle(self.h);
-            CloseHandle(self.read.get_mut().unwrap().event);
-            CloseHandle(self.write.get_mut().unwrap().event);
+            CloseHandle(self.read.get_mut().unwrap_or_else(|p| p.into_inner()).event);
+            CloseHandle(self.write.get_mut().unwrap_or_else(|p| p.into_inner()).event);
         }
     }
 }
 
 impl Stream for PipeStream {
     fn read(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        let ch = self.read.lock().unwrap();
+        let ch = self.read.relock();
         let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: ch.event };
         let len = buf.len().min(1 << 20) as u32;
         // SAFETY: buf and ov outlive the operation (finish waits for completion).
@@ -273,7 +284,7 @@ impl Stream for PipeStream {
     }
 
     fn write_all(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
-        let ch = self.write.lock().unwrap();
+        let ch = self.write.relock();
         let deadline = Instant::now() + timeout;
         let mut rest = data;
         while !rest.is_empty() {
@@ -338,7 +349,29 @@ impl Drop for PipeServer {
     }
 }
 
+/// Whether this process runs with administrator rights (elevated token).
+pub fn is_elevated() -> bool {
+    let mut token: Handle = null_mut();
+    let mut elevation = 0u32;
+    let mut len = 0u32;
+    // SAFETY: plain calls; the token is closed again.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let ok = GetTokenInformation(token, 20 /* TokenElevation */, (&mut elevation as *mut u32).cast(), 4, &mut len);
+        CloseHandle(token);
+        ok != 0 && elevation != 0
+    }
+}
+
 pub fn listen(endpoint: &str) -> io::Result<Box<dyn Listener>> {
+    // The pipe admits every process of this user, elevated or not: an elevated server
+    // would hand administrator rights (starting VMs, reading and writing files) to
+    // any non-elevated program of the same user.
+    if is_elevated() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to serve the API with administrator rights: it would give every program of this user those rights; run it without elevation"));
+    }
     let sid = current_user_sid()?;
     let sddl = wide(&format!("D:P(A;;GA;;;{sid})"));
     let mut descriptor: *mut c_void = null_mut();
@@ -376,7 +409,15 @@ impl Listener for PipeServer {
             match finish(self.next, &mut ov, r, timeout) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(None),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // E.g. a client that connected and left again before we got here
+                    // (ERROR_NO_DATA): the instance is useless now. Replace it, so that
+                    // one broken instance cannot make every later accept fail.
+                    let fresh = self.create_instance(false)?;
+                    // SAFETY: the old instance is ours and unused.
+                    unsafe { CloseHandle(std::mem::replace(&mut self.next, fresh)) };
+                    return if e.raw_os_error() == Some(ERROR_NO_DATA as i32) { Ok(None) } else { Err(e) };
+                }
             }
         }
         // Ready the next instance before handing this one out, so that clients never see "no pipe".

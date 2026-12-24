@@ -381,3 +381,143 @@ fn a_library_changed_from_outside_is_seen_at_once() {
     assert_eq!(c.call("vm.list", json!({})).unwrap()["vms"].as_array().unwrap().len(), 0);
     server.shutdown();
 }
+
+#[test]
+fn quick_connects_and_disconnects_do_not_break_accepting() {
+    // A client that leaves before the server reaches ConnectNamedPipe used to
+    // leave the waiting pipe instance broken (ERROR_NO_DATA): every later
+    // accept failed and the server was dead.
+    let env = Env::new();
+    let server = env.start();
+    for _ in 0..300 {
+        drop(Client::connect(Some(&env.endpoint)));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let mut c = env.client();
+    assert_eq!(c.call("api.version", json!({})).unwrap()["major"], 1);
+    server.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_directory_is_refused() {
+    let env = Env::new();
+    let target = env.home.join("target-dir");
+    std::fs::create_dir_all(&target).unwrap();
+    let dir = std::path::Path::new(&env.endpoint).parent().unwrap().to_path_buf();
+    std::os::unix::fs::symlink(&target, &dir).unwrap();
+    let e = Server::start(env.config()).err().expect("must refuse");
+    assert!(format!("{e:#}").contains("not a directory"), "{e:#}");
+    assert!(Client::connect(Some(&env.endpoint)).is_err());
+}
+
+#[test]
+fn queued_job_can_be_cancelled() {
+    let env = Env::new();
+    let server = env.start();
+    let mut c = env.client();
+    let vm = create_vm(&mut c, "q");
+    let id = vm["id"].as_str().unwrap().to_string();
+    // Another operation of the VM is "running": hold its lock.
+    let lock = server.shared().vm_lock(id.parse().unwrap());
+    let guard = lock.lock().unwrap();
+    let j = c.call("snapshot.create", json!({ "vm": id, "name": "never" })).unwrap();
+    assert_eq!(j["state"], "queued");
+    assert_eq!(j["cancellable"], true);
+    let jid = j["job"].as_str().unwrap().to_string();
+    c.call("job.cancel", json!({ "job": jid })).unwrap();
+    let done = c.call("job.get", json!({ "job": jid, "wait_ms": 10000 })).unwrap();
+    assert_eq!(done["state"], "cancelled", "{done}");
+    drop(guard);
+    assert_eq!(c.call("snapshot.list", json!({ "vm": id })).unwrap()["snapshots"].as_array().unwrap().len(), 0);
+    server.shutdown();
+}
+
+/// A stand-in VM process: a monitor that says "running" and ignores the power button.
+fn fake_vm_process(bundle: &vc_core::VmBundle) -> std::net::TcpListener {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let l2 = l.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for s in l2.incoming() {
+            let Ok(s) = s else { break };
+            std::thread::spawn(move || {
+                let mut w = s.try_clone().unwrap();
+                let _ = writeln!(w, "{}", vc_core::monitor::greeting("fake"));
+                for line in BufReader::new(s).lines() {
+                    let Ok(line) = line else { break };
+                    let reply = if line.contains("query-status") { r#"{"return":{"status":"running"}}"# } else { r#"{"return":{}}"# };
+                    if writeln!(w, "{reply}").is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let info = vc_core::runtime::RuntimeInfo {
+        backend: vc_core::BackendKind::Native,
+        pid: std::process::id(),
+        monitor_port: port,
+        session_port: 0,
+        serial_port: 0,
+        vnc_port: None,
+        accelerator: "fake".into(),
+        started: chrono::Utc::now() - chrono::Duration::seconds(60),
+    };
+    std::fs::create_dir_all(bundle.runtime_dir()).unwrap();
+    std::fs::write(bundle.runtime_dir().join(vc_core::runtime::RUNTIME_FILE), serde_json::to_string(&info).unwrap()).unwrap();
+    l
+}
+
+#[test]
+fn graceful_stop_waiting_for_the_guest_can_be_cancelled() {
+    let env = Env::new();
+    let server = env.start();
+    let mut c = env.client();
+    let vm = create_vm(&mut c, "g");
+    let id = vm["id"].as_str().unwrap().to_string();
+    let bundle = vc_core::VmBundle::open(std::path::Path::new(vm["path"].as_str().unwrap())).unwrap();
+    let _fake = fake_vm_process(&bundle);
+    assert_eq!(c.call("vm.get", json!({ "vm": id })).unwrap()["state"], "running");
+    let j = c.call("vm.stop", json!({ "vm": id, "timeout_secs": 600 })).unwrap();
+    let jid = j["job"].as_str().unwrap().to_string();
+    // Wait until it is waiting for the guest.
+    let t = std::time::Instant::now();
+    loop {
+        let g = c.call("job.get", json!({ "job": jid })).unwrap();
+        if g["state"] == "running" && g["progress"] == "shutdown requested" {
+            assert_eq!(g["cancellable"], true);
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{g}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c.call("job.cancel", json!({ "job": jid })).unwrap();
+    let done = c.call("job.get", json!({ "job": jid, "wait_ms": 10000 })).unwrap();
+    assert_eq!(done["state"], "cancelled", "{done}");
+    // A forced stop cannot be cancelled once running; a finished one not at all.
+    assert_eq!(rpc_err(c.call("job.cancel", json!({ "job": jid }))).code, 1003);
+    let _ = std::fs::remove_file(bundle.runtime_dir().join(vc_core::runtime::RUNTIME_FILE));
+    server.shutdown();
+}
+
+#[test]
+fn encrypted_tpm_start_is_tpm_locked_and_vm_get_shows_it() {
+    let env = Env::new();
+    let server = env.start();
+    let mut c = env.client();
+    let vm = c.call("vm.create", json!({ "name": "t", "disk_size": "16M", "tpm": true, "headless": true, "wait": true })).unwrap()["result"]["vm"].clone();
+    let id = vm["id"].as_str().unwrap().to_string();
+    assert_eq!(c.call("vm.get", json!({ "vm": id })).unwrap()["tpm"]["state"]["encryption"], "none");
+    let bundle = vc_core::VmBundle::open(std::path::Path::new(vm["path"].as_str().unwrap())).unwrap();
+    // A passphrase-only protector: this account cannot open it.
+    vc_core::tpmkey::encrypt(&bundle, "correct horse battery", false).unwrap();
+    let t = c.call("vm.get", json!({ "vm": id })).unwrap()["tpm"].clone();
+    assert_eq!(t["state"]["encryption"], "encrypted", "{t}");
+    let e = rpc_err(c.call("vm.start", json!({ "vm": id })));
+    assert_eq!(e.code, 1012, "{e}");
+    assert_eq!(e.name.as_deref(), Some("tpm_locked"));
+    assert!(!bundle.runtime_dir().join(vc_core::runtime::RUNTIME_FILE).exists());
+    server.shutdown();
+}
