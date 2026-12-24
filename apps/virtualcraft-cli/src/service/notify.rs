@@ -9,10 +9,6 @@ pub fn ready(status: &str) -> String {
     format!("READY=1\nSTATUS={}", one_line(status))
 }
 
-pub fn status(status: &str) -> String {
-    format!("STATUS={}", one_line(status))
-}
-
 pub fn stopping(status: &str) -> String {
     format!("STOPPING=1\nSTATUS={}", one_line(status))
 }
@@ -45,6 +41,8 @@ impl Notifier {
     /// From `$NOTIFY_SOCKET`; `None` when not started by systemd with `Type=notify`.
     pub fn from_env() -> Option<Notifier> {
         let v = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty())?;
+        // Not for our children (VM processes, systemctl): they are not the service.
+        std::env::remove_var("NOTIFY_SOCKET");
         Notifier::new(&v.to_string_lossy())
     }
 
@@ -90,7 +88,6 @@ mod tests {
         assert_eq!(ready("up"), "READY=1\nSTATUS=up");
         assert_eq!(stopping("a\nb"), "STOPPING=1\nSTATUS=a b");
         assert_eq!(extend_timeout(Duration::from_secs(30), "x"), "EXTEND_TIMEOUT_USEC=30000000\nSTATUS=x");
-        assert_eq!(status("hi"), "STATUS=hi");
     }
 
     #[test]

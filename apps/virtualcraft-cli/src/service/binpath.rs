@@ -113,6 +113,7 @@ mod imp {
 /// Trustees (as SDDL writes them) that a DACL in SDDL form lets change a file
 /// or directory although they are neither the system, administrators nor one of
 /// `trusted_sids`. Only allow entries that apply to the object itself count.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn sddl_untrusted_writers(sddl: &str, trusted_sids: &[&str]) -> Vec<String> {
     // SYSTEM, Administrators, creator owner, owner rights, TrustedInstaller.
     const TRUSTED: &[&str] = &["SY", "BA", "CO", "OW", "S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"];
@@ -143,6 +144,7 @@ pub fn sddl_untrusted_writers(sddl: &str, trusted_sids: &[&str]) -> Vec<String> 
 
 /// Whether an SDDL rights field allows changing the object (write data, append,
 /// delete, delete child, change permissions or owner, or the generic ones).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn grants_write(rights: &str) -> bool {
     const WRITE_MASK: u64 = 0x0000_0002 // FILE_WRITE_DATA / ADD_FILE
         | 0x0000_0004 // FILE_APPEND_DATA / ADD_SUBDIRECTORY

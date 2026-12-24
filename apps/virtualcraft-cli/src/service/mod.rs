@@ -25,6 +25,7 @@ mod stopseq;
 mod systemd;
 #[cfg(windows)]
 mod winsvc;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod registration;
 
 use std::path::{Path, PathBuf};
@@ -109,6 +110,7 @@ impl StopSignal {
         StopSignal { requested: Arc::new(AtomicBool::new(false)), host_shutdown: AtomicBool::new(false) }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn request(&self, kind: StopKind) {
         if kind == StopKind::HostShutdown {
             self.host_shutdown.store(true, Ordering::SeqCst);
@@ -158,6 +160,7 @@ pub trait Host: Sync {
 }
 
 /// Foreground: the log is the only report.
+#[cfg_attr(unix, allow(dead_code))]
 pub struct ConsoleHost;
 
 impl Host for ConsoleHost {

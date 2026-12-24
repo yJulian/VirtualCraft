@@ -153,6 +153,14 @@ impl Spawned {
         }
     }
 
+    /// A long-running launcher (the service, the API server) is the parent of the VM process: collect its
+    /// exit status when it ends, or it stays a zombie that looks alive to `process_alive` (Linux).
+    fn reap_when_done(self) {
+        if let Spawned::Child(mut c) = self {
+            let _ = std::thread::Builder::new().name("vm-reaper".into()).spawn(move || drop(c.wait()));
+        }
+    }
+
     /// Exit status text if the process has ended.
     fn exited(&mut self) -> Result<Option<String>> {
         Ok(match self {
@@ -257,6 +265,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
             );
         }
         if Monitor::connect(info.monitor_port, Duration::from_millis(200)).is_ok() {
+            child.reap_when_done();
             return Ok(());
         }
         if Instant::now() > deadline {
