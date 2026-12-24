@@ -14,14 +14,35 @@
 //! queue deletion). Pausing the VM drains every worker ([`Quiesce`]) before
 //! state is saved or disk files are switched, so a snapshot never contains
 //! a request in flight.
+//!
+//! Queue depth 1 pays for every hand-off, so the worker polls briefly
+//! before it parks and before it gives up on the controller's lock (see
+//! [`spin`]). Controllers that only ever have one command in flight (AHCI
+//! without NCQ) run a lone request on the vCPU instead
+//! ([`IoQueue::run_or_submit`]).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError, Weak};
 use std::thread::{JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 /// Completions are reported at least every this many requests while more
 /// are queued (interrupt coalescing without adding latency to the last one).
 const BATCH: usize = 16;
+
+/// How long the worker keeps polling for the next request before it parks,
+/// and how long it keeps trying the controller's lock before it leaves the
+/// completion to the delivery thread. A lone request (queue depth 1) comes
+/// back within microseconds; waking a parked thread costs more than that.
+/// `VC_BLK_SPIN_US` overrides it (0: park at once, e.g. on small hosts).
+fn spin() -> Duration {
+    static SPIN: OnceLock<Duration> = OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let us = std::env::var("VC_BLK_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+        Duration::from_micros(us)
+    })
+}
 
 /// Something that can finish all its outstanding disk requests.
 pub trait Quiesce: Send + Sync {
@@ -63,6 +84,8 @@ struct State<J, C> {
 /// controller's lock. Returns false if it did not get the lock.
 type Hook = Box<dyn Fn(bool) -> bool + Send + Sync>;
 
+type Exec<J, C> = Mutex<Box<dyn FnMut(J) -> C + Send>>;
+
 struct Inner<J, C> {
     state: Mutex<State<J, C>>,
     work: Condvar,
@@ -70,6 +93,10 @@ struct Inner<J, C> {
     /// Wakes the delivery thread.
     pending: Condvar,
     hook: OnceLock<Hook>,
+    /// Runs a request: on the worker, or inline on the submitting thread.
+    exec: Exec<J, C>,
+    /// Counts submissions to the worker (it polls this before parking).
+    submitted: AtomicUsize,
 }
 
 impl<J, C> Inner<J, C> {
@@ -82,6 +109,21 @@ impl<J, C> Inner<J, C> {
 
     fn deliver(&self, block: bool) -> bool {
         self.hook.get().is_none_or(|h| h(block))
+    }
+
+    /// Tries the controller's lock for a little while (its holder is
+    /// usually just returning to the guest).
+    fn deliver_soon(&self) -> bool {
+        let start = Instant::now();
+        loop {
+            if self.deliver(false) {
+                return true;
+            }
+            if start.elapsed() >= spin() {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -128,7 +170,7 @@ impl<J, C> Binder<J, C> {
 
 impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
     /// Starts the worker; `exec` runs every request on it.
-    pub fn spawn(name: &str, mut exec: impl FnMut(J) -> C + Send + 'static) -> Self {
+    pub fn spawn(name: &str, exec: impl FnMut(J) -> C + Send + 'static) -> Self {
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
@@ -141,6 +183,8 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
             idle: Condvar::new(),
             pending: Condvar::new(),
             hook: OnceLock::new(),
+            exec: Mutex::new(Box::new(exec)),
+            submitted: AtomicUsize::new(0),
         });
         let shared = inner.clone();
         let handle = std::thread::Builder::new()
@@ -148,6 +192,15 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
             .spawn(move || loop {
                 let job = {
                     let mut s = shared.state.lock().unwrap();
+                    if s.jobs.is_empty() && !s.stop {
+                        let seen = shared.submitted.load(Ordering::Acquire);
+                        drop(s);
+                        let start = Instant::now();
+                        while shared.submitted.load(Ordering::Acquire) == seen && start.elapsed() < spin() {
+                            std::hint::spin_loop();
+                        }
+                        s = shared.state.lock().unwrap();
+                    }
                     while s.jobs.is_empty() && !s.stop {
                         s = shared.work.wait(s).unwrap();
                     }
@@ -156,7 +209,7 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
                         None => return, // stopped and nothing left
                     }
                 };
-                let c = exec(job);
+                let c = (shared.exec.lock().unwrap())(job);
                 let signal = {
                     let mut s = shared.state.lock().unwrap();
                     s.done.push(c);
@@ -166,7 +219,7 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
                     }
                     s.jobs.is_empty() || s.done.len() >= BATCH
                 };
-                if signal && !shared.deliver(false) {
+                if signal && !shared.deliver_soon() {
                     shared.state.lock().unwrap().undelivered = true;
                     shared.pending.notify_one();
                 }
@@ -216,7 +269,39 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
         let mut s = self.inner.state.lock().unwrap();
         s.jobs.push_back(job);
         s.busy += 1;
+        self.inner.submitted.fetch_add(1, Ordering::Release);
         self.inner.work.notify_one();
+    }
+
+    /// Runs `job` on the calling thread if the disk is idle (nothing queued
+    /// or running, so the order is kept), else queues it like
+    /// [`IoQueue::submit`]. Returns true if it ran: its completion is then
+    /// queued and the caller delivers it itself (it holds the controller's
+    /// lock), saving the hand-off to the worker and back – what a lone
+    /// request (queue depth 1) mostly waits for.
+    ///
+    /// Only for requests that are cheap enough to run on a vCPU; the
+    /// worker never waits for the controller, so this cannot deadlock.
+    pub fn run_or_submit(&self, job: J) -> bool {
+        {
+            let mut s = self.inner.state.lock().unwrap();
+            if s.busy > 0 || s.stop {
+                s.jobs.push_back(job);
+                s.busy += 1;
+                self.inner.submitted.fetch_add(1, Ordering::Release);
+                self.inner.work.notify_one();
+                return false;
+            }
+            s.busy += 1;
+        }
+        let c = (self.inner.exec.lock().unwrap())(job);
+        let mut s = self.inner.state.lock().unwrap();
+        s.done.push(c);
+        s.busy -= 1;
+        if s.busy == 0 {
+            self.inner.idle.notify_all();
+        }
+        true
     }
 
     /// Waits until every submitted request has finished its I/O; the
@@ -285,6 +370,32 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), (0..10).collect::<Vec<_>>());
         assert_eq!(*delivered.lock().unwrap(), (0..10).collect::<Vec<_>>());
         assert_eq!(q.busy(), 0);
+    }
+
+    #[test]
+    fn runs_inline_only_when_idle() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let q = IoQueue::spawn("test-io", move |n: u32| {
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            l.lock().unwrap().push((n, std::thread::current().name().map(str::to_owned)));
+            n
+        });
+        let me = std::thread::current().name().map(str::to_owned);
+        // Idle: runs on the caller, completion queued for it.
+        assert!(q.run_or_submit(9));
+        assert_eq!(q.take_done(), vec![9]);
+        // Busy: queued behind the running request, order kept.
+        q.submit(0);
+        assert!(!q.run_or_submit(1));
+        q.wait_idle();
+        assert_eq!(q.take_done(), vec![0, 1]);
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().map(|e| e.0).collect::<Vec<_>>(), vec![9, 0, 1]);
+        assert_eq!(log[0].1, me);
+        assert_eq!(log[2].1.as_deref(), Some("test-io"));
     }
 
     #[test]
