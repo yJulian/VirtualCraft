@@ -19,3 +19,6 @@ vc-tpm.workspace = true
 
 [build-dependencies]
 winresource.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

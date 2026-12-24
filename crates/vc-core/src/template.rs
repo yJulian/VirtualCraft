@@ -139,7 +139,7 @@ struct StateLock {
 fn lock_state(vm: &VmBundle) -> Result<StateLock> {
     let path = vm.root.join("template.lock");
     for _ in 0..100 {
-        match crate::tpmkey::try_lock(&path) {
+        match crate::lock::try_lock(&path) {
             Ok(Some(f)) => return Ok(StateLock { _file: f }),
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(e) => return Err(e).with_context(|| format!("lock {}", path.display())),

@@ -118,6 +118,15 @@ fn stdin_line() -> Result<Passphrase> {
     Ok(Passphrase::new(text.to_string()))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+/// Asks for a secret on the terminal without echo (for the service password); never from a pipe.
+pub fn prompt_secret(text: &str) -> Result<Passphrase> {
+    if !std::io::stdin().is_terminal() {
+        bail!("{text} is needed, but there is no terminal to ask on");
+    }
+    prompt(text)
+}
+
 fn ask(text: &str, stdin: bool) -> Result<Passphrase> {
     if stdin {
         return stdin_line();

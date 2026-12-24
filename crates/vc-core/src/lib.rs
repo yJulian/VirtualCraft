@@ -21,6 +21,7 @@ pub mod framebuffer;
 pub mod guestcrash;
 pub mod iso9660;
 pub mod library;
+pub mod lock;
 pub mod package;
 pub mod process;
 pub mod monitor;
