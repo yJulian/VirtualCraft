@@ -536,6 +536,7 @@ mod tests {
             interface: DiskInterface::Sata,
             readonly: false,
             cdrom: false,
+            limit: Default::default(),
         });
         let vm = VmBundle::create(&tmp, cfg).unwrap();
         vc_disk::vhdx::create_dynamic(&vm.root.join("disks/disk0.vhdx"), 16 << 20, vc_disk::vhdx::DEFAULT_BLOCK_SIZE)

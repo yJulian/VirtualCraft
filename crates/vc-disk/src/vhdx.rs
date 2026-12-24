@@ -789,6 +789,10 @@ impl DiskImage for VhdxDisk {
         }
     }
 
+    fn discard_writes_zeros(&self) -> bool {
+        self.leave_allocated
+    }
+
     /// False only when the range certainly reads as zeros (not allocated in
     /// this layer or any parent), so copy tools can skip it without reading.
     fn may_have_data(&self, offset: u64, len: u64) -> bool {

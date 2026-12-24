@@ -303,7 +303,7 @@ pub fn create_vm(req: &CloudVmRequest, image: &Path, progress: &mut dyn FnMut(u6
             vc_disk::tools::resize(&disk, req.disk_bytes)?;
         }
         let interface = bundle.config.default_disk_interface();
-        bundle.config.disks.push(Disk { file: rel, format: DiskFormat::Vhdx, interface, readonly: false, cdrom: false });
+        bundle.config.disks.push(Disk { file: rel, format: DiskFormat::Vhdx, interface, readonly: false, cdrom: false, limit: Default::default() });
         write_seed(&bundle, &req.cloud)?;
         bundle.config.disks.push(Disk {
             file: PathBuf::from(SEED_FILE),
@@ -311,6 +311,7 @@ pub fn create_vm(req: &CloudVmRequest, image: &Path, progress: &mut dyn FnMut(u6
             interface,
             readonly: true,
             cdrom: true,
+            limit: Default::default(),
         });
         bundle.save()
     })();

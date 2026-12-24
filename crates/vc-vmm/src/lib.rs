@@ -39,6 +39,9 @@ mod ahci;
 mod aml;
 mod balloon_auto;
 mod blkio;
+mod cpulimit;
+mod disklimit;
+mod largepages;
 mod ata;
 #[cfg(windows)]
 mod audio_in;

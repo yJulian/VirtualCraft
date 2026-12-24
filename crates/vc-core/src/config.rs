@@ -532,6 +532,16 @@ fn is_default_guest_crash(a: &GuestCrashAction) -> bool {
 }
 
 labeled_enum! {
+    /// Whether the guest's memory uses 2 MiB pages of the host.
+    pub enum LargePages {
+        Off => ("off", "Off"),
+        Auto => ("auto", "If the host has them"),
+        Require => ("require", "Always (do not start without them)"),
+    }
+    default = Off
+}
+
+labeled_enum! {
     /// What the VM process does when the host shuts down or signs out.
     pub enum HostShutdown {
         Nothing => ("nothing", "Do nothing (the VM stops with Windows)"),
@@ -873,6 +883,46 @@ pub struct Hardware {
     /// that cannot nest refuse to start the VM.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nested: bool,
+    /// CPU time the VM may use, in percent of its vCPUs (native VMM):
+    /// with 4 vCPUs, 50 allows as much as two host CPUs give. 100 is no limit.
+    /// Read it through [`Hardware::effective_cpu_limit`].
+    #[serde(default = "no_cpu_limit", skip_serializing_if = "is_no_cpu_limit")]
+    pub cpu_limit: u32,
+    /// Large pages (2 MiB) for the guest's memory (native VMM).
+    #[serde(default, skip_serializing_if = "is_default_large_pages")]
+    pub large_pages: LargePages,
+}
+
+/// The lowest CPU limit. Below it the guest stands still for so long at a time
+/// that its timers and watchdogs suffer.
+pub const MIN_CPU_LIMIT: u32 = 10;
+
+fn no_cpu_limit() -> u32 {
+    100
+}
+
+fn is_no_cpu_limit(v: &u32) -> bool {
+    *v == 100
+}
+
+fn is_default_large_pages(v: &LargePages) -> bool {
+    *v == LargePages::default()
+}
+
+impl Hardware {
+    /// The CPU limit in percent, whatever `vm.toml` says; `None` is no limit.
+    pub fn effective_cpu_limit(&self) -> Option<u32> {
+        (1..100).contains(&self.cpu_limit).then(|| self.cpu_limit.max(MIN_CPU_LIMIT))
+    }
+}
+
+/// Checks a CPU limit a user asks for.
+pub fn check_cpu_limit(percent: u32) -> Result<(), String> {
+    if (MIN_CPU_LIMIT..=100).contains(&percent) {
+        Ok(())
+    } else {
+        Err(format!("the CPU limit must be between {MIN_CPU_LIMIT} and 100 percent (100: no limit)"))
+    }
 }
 
 fn default_true() -> bool {
@@ -916,6 +966,8 @@ impl Default for Hardware {
             guest_crash: GuestCrashAction::default(),
             enlightenments: false,
             nested: false,
+            cpu_limit: 100,
+            large_pages: LargePages::Off,
         }
     }
 }
@@ -1094,11 +1146,149 @@ pub struct Disk {
     /// Attach as CD/DVD drive (ISO image, read-only) instead of a disk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cdrom: bool,
+    /// Most the disk may do per second (native VMM; not for CD/DVD drives).
+    #[serde(default, skip_serializing_if = "DiskLimit::is_none")]
+    pub limit: DiskLimit,
+}
+
+/// Limits of a disk, reads and writes together; 0 is no limit.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DiskLimit {
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub bytes_per_sec: u64,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub iops: u32,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+impl DiskLimit {
+    /// The lowest limits: slower than this, guests give up on requests (they
+    /// wait about 30 s).
+    pub const MIN_BYTES_PER_SEC: u64 = 1 << 20;
+    pub const MIN_IOPS: u32 = 10;
+    /// The highest: beyond any disk.
+    pub const MAX_BYTES_PER_SEC: u64 = 1 << 40;
+    pub const MAX_IOPS: u32 = 100_000_000;
+
+    pub fn is_none(&self) -> bool {
+        self.bytes_per_sec == 0 && self.iops == 0
+    }
+
+    /// Why these limits cannot be set.
+    pub fn problem(&self) -> Option<String> {
+        if self.bytes_per_sec != 0 && !(Self::MIN_BYTES_PER_SEC..=Self::MAX_BYTES_PER_SEC).contains(&self.bytes_per_sec) {
+            return Some("the bytes per second of a disk must be between 1M and 1T (0: no limit)".into());
+        }
+        if self.iops != 0 && !(Self::MIN_IOPS..=Self::MAX_IOPS).contains(&self.iops) {
+            return Some(format!(
+                "the operations per second of a disk must be between {} and {} (0: no limit)",
+                Self::MIN_IOPS,
+                Self::MAX_IOPS
+            ));
+        }
+        None
+    }
+
+    /// The limits in effect, whatever `vm.toml` says.
+    pub fn effective(&self) -> DiskLimit {
+        let bytes_per_sec = match self.bytes_per_sec {
+            0 => 0,
+            v => v.clamp(Self::MIN_BYTES_PER_SEC, Self::MAX_BYTES_PER_SEC),
+        };
+        let iops = match self.iops {
+            0 => 0,
+            v => v.clamp(Self::MIN_IOPS, Self::MAX_IOPS),
+        };
+        DiskLimit { bytes_per_sec, iops }
+    }
+
+    /// Parses `off`, or `bps=50M`, `iops=500` or both with a comma. What is
+    /// not mentioned has no limit.
+    pub fn parse(s: &str) -> Result<DiskLimit, String> {
+        let mut limit = DiskLimit::default();
+        if s.trim().eq_ignore_ascii_case("off") {
+            return Ok(limit);
+        }
+        for part in s.split(',') {
+            let (key, value) = part.split_once('=').ok_or_else(|| format!("\"{part}\": expected bps=<size>, iops=<number> or off"))?;
+            match key.trim().to_ascii_lowercase().as_str() {
+                "bps" => limit.bytes_per_sec = crate::units::parse_size(value)?,
+                "iops" => limit.iops = value.trim().parse().map_err(|_| format!("invalid number of operations: '{value}'"))?,
+                other => return Err(format!("unknown limit \"{other}\" (bps, iops)")),
+            }
+        }
+        match limit.problem() {
+            Some(p) => Err(p),
+            None => Ok(limit),
+        }
+    }
+}
+
+impl std::fmt::Display for DiskLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if self.bytes_per_sec > 0 {
+            parts.push(format!("{}/s", crate::units::format_size(self.bytes_per_sec)));
+        }
+        if self.iops > 0 {
+            parts.push(format!("{} IOPS", self.iops));
+        }
+        f.write_str(&if parts.is_empty() { "no limit".to_string() } else { parts.join(", ") })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_limits_default_and_clamp() {
+        // Files from before these settings: no limits, no large pages, and
+        // nothing about them is written back.
+        let cfg = VmConfig::new("Test", OsType::Linux);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("cpu_limit") && !text.contains("large_pages"), "{text}");
+        let old: VmConfig = toml::from_str(&text).unwrap();
+        assert_eq!((old.hardware.effective_cpu_limit(), old.hardware.large_pages), (None, LargePages::Off));
+        let disk: Disk = toml::from_str("file = \"a.vhdx\"").unwrap();
+        assert!(disk.limit.is_none());
+
+        // Whatever a file says ends up in the allowed range.
+        for (file, effective) in [(0, None), (1, Some(10)), (10, Some(10)), (99, Some(99)), (100, None), (u32::MAX, None)] {
+            let hw = Hardware { cpu_limit: file, ..Default::default() };
+            assert_eq!(hw.effective_cpu_limit(), effective, "{file}");
+        }
+        let l = DiskLimit { bytes_per_sec: 1, iops: 1 }.effective();
+        assert_eq!((l.bytes_per_sec, l.iops), (1 << 20, 10));
+        let l = DiskLimit { bytes_per_sec: u64::MAX, iops: u32::MAX }.effective();
+        assert_eq!((l.bytes_per_sec, l.iops), (1 << 40, 100_000_000));
+        assert!(DiskLimit::default().effective().is_none());
+    }
+
+    #[test]
+    fn disk_limits_roundtrip_and_parse() {
+        let limit = DiskLimit { bytes_per_sec: 50 << 20, iops: 500 };
+        let mut cfg = VmConfig::new("Test", OsType::Linux);
+        for limit in [limit, DiskLimit::default()] {
+            cfg.disks.push(Disk { file: "a".into(), format: DiskFormat::Raw, interface: DiskInterface::Nvme, readonly: false, cdrom: false, limit });
+        }
+        cfg.hardware.cpu_limit = 50;
+        cfg.hardware.large_pages = LargePages::Require;
+        let back: VmConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+
+        assert_eq!(DiskLimit::parse("bps=50M,iops=500"), Ok(limit));
+        assert_eq!(DiskLimit::parse("iops = 500, bps = 50M"), Ok(limit));
+        assert_eq!(DiskLimit::parse("off"), Ok(DiskLimit::default()));
+        for bad in ["", "50M", "bps=", "bps=1K", "bps=2T", "iops=5", "iops=-1", "iops=1e9", "speed=3", "bps=50M;iops=5"] {
+            assert!(DiskLimit::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(limit.to_string(), "50.0 MiB/s, 500 IOPS");
+    }
 
     #[test]
     fn roundtrip_toml() {
@@ -1107,7 +1297,8 @@ mod tests {
             file: "disks/disk0.vhdx".into(),
             format: DiskFormat::Vhdx,
             interface: DiskInterface::Sata,
-            readonly: false, cdrom: false
+            readonly: false, cdrom: false,
+            limit: Default::default(),
         });
         cfg.network.forwards.push(PortForward {
             protocol: Protocol::Tcp,

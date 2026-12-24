@@ -20,7 +20,7 @@ use vc_core::{guestcrash, runtime, Library, VmBundle};
 
 use crate::screen::Screen;
 use crate::virtio::vsock::Hub;
-use crate::vm::{BootSpec, DiskBus, DiskSpec, GuestCrashSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
+use crate::vm::{BootSpec, DiskBus, DiskLimits, DiskSpec, GuestCrashSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png, secureboot, usb_host};
 
 pub struct VmmArgs {
@@ -249,6 +249,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink, tpm_k
                     DiskInterface::Sata => DiskBus::Sata,
                 },
                 cdrom: d.cdrom,
+                limits: disk_limits(d),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -261,6 +262,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink, tpm_k
             read_only: true,
             bus: cdrom_bus,
             cdrom: true,
+            limits: Default::default(),
         };
         if cfg.boot.order == BootOrder::CdromFirst || disks.is_empty() {
             disks.insert(0, iso);
@@ -314,6 +316,8 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink, tpm_k
         cpu_model: cfg.hardware.cpu_model,
         nested: cfg.hardware.nested,
         cpu_pinning: crate::pinning::plan(&cfg.hardware.cpu_pinning, cfg.hardware.cpus.max(1))?,
+        cpu_limit: cfg.hardware.effective_cpu_limit(),
+        large_pages: cfg.hardware.large_pages,
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         balloon: cfg.hardware.balloon.then_some(cfg.hardware.free_page_reporting),
         rng: cfg.hardware.rng,
@@ -713,6 +717,12 @@ fn drop_status_json(s: &crate::guest_rpc::DropStatus) -> Value {
     json!({ "state": state, "sent": s.sent, "total": s.total, "files": s.files, "message": s.message })
 }
 
+/// The limits of a disk; CD/DVD drives have none.
+fn disk_limits(d: &vc_core::Disk) -> DiskLimits {
+    let l = if d.cdrom { Default::default() } else { d.limit.effective() };
+    DiskLimits { bytes_per_sec: l.bytes_per_sec, iops: l.iops }
+}
+
 fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Result<Value> {
     let vm = current.lock().unwrap().clone();
     let need_vm = || vm.clone().context("VM is restarting");
@@ -731,6 +741,10 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             }
             if let Some(s) = crate::sandbox::status() {
                 status["sandbox"] = serde_json::to_value(s)?;
+            }
+            if let Some(vm) = current.lock().unwrap().as_ref() {
+                status["large-pages"] = serde_json::to_value(&vm.shared.large_pages)?;
+                status["cpu-limit"] = json!(vm.cpu_limit());
             }
             Ok(status)
         }
@@ -776,6 +790,13 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
                 stats["balloon"] = b.shared().to_json();
             }
             Ok(stats)
+        }
+        // `percent` of the vCPUs' CPU time; 100: no limit. Until the next
+        // boot, which takes it from vm.toml.
+        "vc-cpu-limit" => {
+            let percent = args.get("percent").and_then(Value::as_u64).context("percent missing")?;
+            need_vm()?.set_cpu_limit(u32::try_from(percent).unwrap_or(u32::MAX))?;
+            Ok(json!({}))
         }
         // QEMU's balloon commands: `value` is the memory size the guest should shrink to.
         "balloon" => {

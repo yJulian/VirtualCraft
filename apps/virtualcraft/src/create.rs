@@ -1782,13 +1782,13 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
             DiskChoice::New => {
                 let rel = bundle.next_disk_path(req.disk_format);
                 backends.create_disk(&bundle.resolve(&rel), req.disk_format, req.disk_size_gib << 30)?;
-                bundle.config.disks.push(Disk { file: rel, format: req.disk_format, interface, readonly: false, cdrom: false });
+                bundle.config.disks.push(Disk { file: rel, format: req.disk_format, interface, readonly: false, cdrom: false, limit: Default::default() });
             }
             DiskChoice::Existing => {
                 let src = opt_path(&req.existing).context("Please select a disk image")?;
                 let format = DiskFormat::from_path(&src).unwrap_or(DiskFormat::Raw);
                 let file = if req.copy_existing { copy_into(&bundle, &src, "disks")? } else { std::path::absolute(&src)? };
-                bundle.config.disks.push(Disk { file, format, interface, readonly: false, cdrom: false });
+                bundle.config.disks.push(Disk { file, format, interface, readonly: false, cdrom: false, limit: Default::default() });
             }
             DiskChoice::None => {}
         }
@@ -1801,6 +1801,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
                 interface: bundle.config.default_disk_interface(),
                 readonly: true,
                 cdrom: true,
+                limit: Default::default(),
             });
         }
         bundle.save()

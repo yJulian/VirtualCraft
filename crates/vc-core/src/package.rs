@@ -369,6 +369,11 @@ fn vet_config(staging: &Path) -> Result<Vec<String>> {
         notes.push("sandbox turned on again".into());
         config.sandbox = Default::default();
     }
+    if config.hardware.large_pages == crate::config::LargePages::Require {
+        // This computer may not have them, and the VM would not start.
+        notes.push("large pages no longer required, only used if this computer has them".into());
+        config.hardware.large_pages = crate::config::LargePages::Auto;
+    }
     config.linked_base = None;
     fs::write(&path, toml::to_string_pretty(&config)?).with_context(|| format!("write {}", path.display()))?;
     Ok(notes)
@@ -535,7 +540,8 @@ mod tests {
             file: external.clone(),
             format: DiskFormat::Vhdx,
             interface: DiskInterface::Virtio,
-            readonly: false, cdrom: false
+            readonly: false, cdrom: false,
+            limit: Default::default(),
         });
         let bundle = VmBundle::create(&tmp.join("src"), cfg).unwrap();
         fs::write(bundle.root.join("nvram.fd"), b"nv").unwrap();
@@ -601,12 +607,14 @@ mod tests {
         let outside = std::env::temp_dir().join("secret.vhdx");
         let base = |disk: PathBuf| {
             let mut cfg = VmConfig::new("Forged", OsType::Linux);
-            cfg.disks.push(Disk { file: disk, format: DiskFormat::Vhdx, interface: DiskInterface::Virtio, readonly: false, cdrom: false });
+            cfg.disks.push(Disk { file: disk, format: DiskFormat::Vhdx, interface: DiskInterface::Virtio, readonly: false, cdrom: false, limit: Default::default() });
             cfg.shares.push(SharedFolder { tag: "host".into(), path: std::env::temp_dir(), readonly: false });
             cfg.usb.push(toml::from_str("vendor = 1\nproduct = 2").unwrap());
             cfg.vnc.enabled = true;
             cfg.startup.autostart = true;
             cfg.sandbox = crate::config::SandboxMode::Off;
+            cfg.hardware.large_pages = crate::config::LargePages::Require;
+            cfg.hardware.cpu_limit = 50;
             cfg.boot = Boot { iso: Some(outside.clone()), ..Boot::default() };
             cfg
         };
@@ -651,7 +659,8 @@ mod tests {
         assert!(out.bundle.config.shares.is_empty());
         let cfg = &out.bundle.config;
         assert!(cfg.boot.iso.is_none() && cfg.usb.is_empty() && !cfg.vnc.enabled && !cfg.startup.autostart);
-        assert_eq!((cfg.sandbox, out.notes.len()), (Default::default(), 6), "{:?}", out.notes);
+        assert_eq!((cfg.sandbox, out.notes.len()), (Default::default(), 7), "{:?}", out.notes);
+        assert_eq!((cfg.hardware.large_pages, cfg.hardware.cpu_limit), (crate::config::LargePages::Auto, 50));
         assert!(!out.bundle.runtime_dir().join("runtime.json").exists());
         assert!(crate::runtime::dropped_files(&out.bundle.root).is_empty());
         assert_eq!(crate::snapshot::load(&out.bundle).unwrap().snapshots.len(), 1);

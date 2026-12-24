@@ -7,14 +7,21 @@
 //! and ATAPI commands themselves are shared with AHCI ([`crate::ata`]);
 //! this module implements the task file protocol around them. Commands run
 //! synchronously when issued (PIO) or when the bus master is started (DMA).
+//!
+//! A disk over its limits ([`crate::disklimit`]) has done the work, but the
+//! channel stays busy (BSY, no interrupt, registers not writable) until the
+//! budget covers it. A small thread ends that, so no vCPU waits; pausing the
+//! VM ends it at once, so a saved state knows nothing of it.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ata::{AtaCommand, AtaDrive, Completion, DriveKind, STATUS_ERR};
+use crate::blkio::Quiesce;
 use crate::bus::{read_le, write_le, IrqLine, PioDevice};
 use crate::memory::GuestMemory;
 use crate::pci::{self, BarKind, BarSpec, PciConfig, PciDevice};
@@ -106,6 +113,9 @@ struct Channel {
     bm_cmd: u8,
     bm_status: u8,
     bm_prd: u32,
+    /// The command is done, but the guest sees the channel busy until then
+    /// (disk limits).
+    held_until: Option<Instant>,
 }
 
 impl Channel {
@@ -120,6 +130,32 @@ impl Channel {
             bm_cmd: 0,
             bm_status: 0,
             bm_prd: 0,
+            held_until: None,
+        }
+    }
+
+    /// Keeps the channel busy if the command that just ran put its disk over
+    /// the limits. Returns whether it did.
+    fn hold_if_over_limit(&mut self) -> bool {
+        let cur = self.cur();
+        let Some(l) = self.drives[cur].ata.as_ref().and_then(AtaDrive::limiter) else { return false };
+        if !l.take_charged() {
+            return false;
+        }
+        let debt = l.debt();
+        if debt.is_zero() {
+            return false;
+        }
+        let now = Instant::now();
+        // A debt beyond what the clock can express: a year is as good.
+        self.held_until = Some(now.checked_add(debt).unwrap_or(now + Duration::from_secs(365 * 86400)));
+        self.update_irq();
+        true
+    }
+
+    fn release(&mut self) {
+        if self.held_until.take().is_some() {
+            self.update_irq();
         }
     }
 
@@ -132,7 +168,7 @@ impl Channel {
     }
 
     fn update_irq(&self) {
-        self.irq.set_level(self.irq_pending && self.control & CTL_NIEN == 0);
+        self.irq.set_level(self.irq_pending && self.control & CTL_NIEN == 0 && self.held_until.is_none());
     }
 
     fn raise(&mut self) {
@@ -401,6 +437,9 @@ impl Channel {
     fn write_control(&mut self, v: u8) {
         let srst_released = self.control & CTL_SRST != 0 && v & CTL_SRST == 0;
         if v & CTL_SRST != 0 {
+            if self.held_until.take().is_some() {
+                self.irq_pending = false; // of the command that is given up
+            }
             self.xfer = Transfer::Idle;
             for d in &mut self.drives {
                 if d.ata.is_some() {
@@ -416,6 +455,14 @@ impl Channel {
     }
 
     fn read_register(&mut self, offset: u16, out: &mut [u8]) {
+        if self.held_until.is_some() {
+            // While BSY is set every command block register reads as status.
+            out.fill(0);
+            if offset != 0 {
+                out[0] = self.status();
+            }
+            return;
+        }
         if offset == 0 {
             return self.data_read(out);
         }
@@ -424,7 +471,6 @@ impl Channel {
             return;
         }
         let hob = self.control & CTL_HOB != 0;
-        let present = self.drives[self.cur()].ata.is_some();
         let tf = &self.tf;
         out[0] = match offset {
             1 => {
@@ -440,14 +486,27 @@ impl Channel {
             5 => if hob { tf.hob_hcyl } else { tf.hcyl },
             6 => tf.select,
             _ => {
-                let status = if present { self.drives[self.cur()].status } else { 0 };
+                let status = self.status();
                 self.lower();
                 status
             }
         };
     }
 
+    /// What the status registers show.
+    fn status(&self) -> u8 {
+        let d = &self.drives[self.cur()];
+        match (d.ata.is_some(), self.held_until.is_some()) {
+            (_, true) => ST_BSY,
+            (true, _) => d.status,
+            _ => 0,
+        }
+    }
+
     fn write_register(&mut self, offset: u16, data: &[u8]) {
+        if self.held_until.is_some() {
+            return;
+        }
         if offset == 0 {
             return self.data_write(data);
         }
@@ -502,6 +561,7 @@ impl Channel {
 
     fn restore(&mut self, s: &Value) -> Result<()> {
         load_fields!(self, s; tf, control, irq_pending, xfer, bm_cmd, bm_status, bm_prd);
+        self.held_until = None;
         let drives: Vec<Value> = state::field(s, "drives")?;
         if drives.len() != 2 {
             bail!("invalid IDE state");
@@ -523,6 +583,64 @@ pub struct Ide {
     cfg: PciConfig,
     mem: Arc<GuestMemory>,
     channels: [Channel; 2],
+    /// Wakes the thread that ends held commands; only with limited disks.
+    timer: Option<Arc<HoldTimer>>,
+}
+
+/// When the next held command is due.
+#[derive(Default)]
+struct HoldTimer {
+    state: Mutex<(Option<Instant>, bool)>,
+    changed: Condvar,
+}
+
+impl HoldTimer {
+    fn wake_at(&self, due: Instant) {
+        let mut s = self.state.lock().unwrap();
+        s.0 = Some(s.0.map_or(due, |d| d.min(due)));
+        self.changed.notify_one();
+    }
+
+    /// Waits for the next due time; false once the controller is gone.
+    fn wait(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if s.1 {
+                return false;
+            }
+            s = match s.0 {
+                None => self.changed.wait(s).unwrap(),
+                Some(due) => {
+                    let left = due.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        s.0 = None;
+                        return true;
+                    }
+                    self.changed.wait_timeout(s, left).unwrap().0
+                }
+            }
+        }
+    }
+}
+
+/// Ends held commands at once when the VM pauses.
+struct IdeQuiesce(Weak<Mutex<Ide>>);
+
+impl Quiesce for IdeQuiesce {
+    fn drain(&self) {
+        if let Some(ide) = self.0.upgrade() {
+            ide.lock().unwrap().release(None);
+        }
+    }
+}
+
+impl Drop for Ide {
+    fn drop(&mut self) {
+        if let Some(t) = &self.timer {
+            t.state.lock().unwrap().1 = true;
+            t.changed.notify_all();
+        }
+    }
 }
 
 impl Ide {
@@ -540,7 +658,54 @@ impl Ide {
         for c in &mut channels {
             c.reset();
         }
-        Ide { cfg, mem, channels }
+        Ide { cfg, mem, channels, timer: None }
+    }
+
+    /// Starts the thread for disks with limits, if there are any. Returns
+    /// what ends their waiting when the VM pauses.
+    pub fn bind(dev: &Arc<Mutex<Ide>>) -> Option<Arc<dyn Quiesce>> {
+        let mut ide = dev.lock().unwrap();
+        let drives = ide.channels.iter().flat_map(|c| &c.drives);
+        if !drives.filter_map(|d| d.ata.as_ref()).any(|a| a.limiter().is_some()) {
+            return None;
+        }
+        let timer = Arc::new(HoldTimer::default());
+        ide.timer = Some(timer.clone());
+        let weak = Arc::downgrade(dev);
+        std::thread::Builder::new()
+            .name("ide-limit".into())
+            .spawn(move || {
+                while timer.wait() {
+                    let Some(ide) = weak.upgrade() else { return };
+                    ide.lock().unwrap().release(Some(Instant::now()));
+                }
+            })
+            .expect("start disk limit thread");
+        Some(Arc::new(IdeQuiesce(Arc::downgrade(dev))))
+    }
+
+    /// Shows the guest a busy channel while its disk is over the limits.
+    fn apply_limit(&mut self, ch: usize) {
+        let Some(timer) = &self.timer else { return };
+        if self.channels[ch].hold_if_over_limit() {
+            if let Some(due) = self.channels[ch].held_until {
+                timer.wake_at(due);
+            }
+        }
+    }
+
+    /// Ends the holds that are due at `now`, or all of them.
+    fn release(&mut self, now: Option<Instant>) {
+        for c in &mut self.channels {
+            match (c.held_until, now) {
+                (Some(due), Some(now)) if due > now => {
+                    if let Some(t) = &self.timer {
+                        t.wake_at(due);
+                    }
+                }
+                _ => c.release(),
+            }
+        }
     }
 
     /// Executes a pending DMA command once the bus master runs.
@@ -575,6 +740,8 @@ impl Ide {
         let c = &self.channels[(offset >> 3) as usize & 1];
         match offset & 7 {
             0 => c.bm_cmd,
+            // Held back: still running (the bits have the same place).
+            2 if c.held_until.is_some() => (c.bm_status & !BM_ST_INT) | (c.bm_cmd & BM_CMD_START),
             2 => c.bm_status,
             o @ 4..=7 => (c.bm_prd >> ((o - 4) * 8)) as u8,
             _ => 0,
@@ -593,9 +760,12 @@ impl Ide {
                 c.bm_cmd = v & 0x09;
                 if start {
                     self.run_dma(ch);
+                    self.apply_limit(ch);
                 }
             }
             2 => {
+                // An interrupt the guest cannot see yet is not acknowledged.
+                let v = if c.held_until.is_some() { v & !BM_ST_INT } else { v };
                 c.bm_status = (c.bm_status & !(v & (BM_ST_ERROR | BM_ST_INT)) & !0x60) | (v & 0x60);
             }
             o @ 4..=7 => {
@@ -724,7 +894,7 @@ impl PioDevice for IdePort {
             // Alternate status: no interrupt acknowledge.
             data.fill(0);
             if !c.is_empty() {
-                data[0] = if c.drives[c.cur()].ata.is_some() { c.drives[c.cur()].status } else { 0 };
+                data[0] = c.status();
             }
         } else {
             c.read_register(offset, data);
@@ -743,6 +913,7 @@ impl PioDevice for IdePort {
             if matches!(c.xfer, Transfer::Dma { .. }) && c.bm_cmd & BM_CMD_START != 0 {
                 ide.run_dma(channel);
             }
+            ide.apply_limit(channel);
         }
     }
 }
@@ -819,6 +990,84 @@ mod tests {
         assert_eq!(&data[512..516], &[0xAB, 0xCD, 0xAB, 0xCD]);
         c.read_register(7, &mut st);
         assert_eq!(st[0], ST_READY);
+    }
+
+    /// An IDE controller whose disk may do 10 operations per second.
+    fn limited_ide() -> (Arc<Mutex<Ide>>, IdePort, IdePort, Arc<dyn Quiesce>) {
+        let limiter = crate::disklimit::Limiter::new(crate::disklimit::DiskLimits { bytes_per_sec: 0, iops: 10 });
+        let disk = AtaDrive::new(DriveKind::Disk, Box::new(Mem(vec![3; 64 * 512])), "T".into()).with_limiter(limiter);
+        let ioapic = Arc::new(Mutex::new(IoApic::new(Arc::new(crate::hv::NullVm), 1)));
+        let irqs = [IrqLine::isa(ioapic.clone(), None, PRIMARY_IRQ), IrqLine::isa(ioapic, None, SECONDARY_IRQ)];
+        let mem = Arc::new(GuestMemory::new(&[(0, 1 << 20)]).unwrap());
+        let ide = Arc::new(Mutex::new(Ide::new([Some(disk), None, None, None], mem, irqs)));
+        let quiesce = Ide::bind(&ide).unwrap();
+        (ide.clone(), IdePort::new(ide.clone(), 0, false), IdePort::new(ide, 0, true), quiesce)
+    }
+
+    fn read_sector(cmd: &mut IdePort) {
+        for (o, v) in [(2, 1), (3, 5), (4, 0), (5, 0), (6, 0xE0), (7, 0x20)] {
+            cmd.pio_write(o, &[v]);
+        }
+    }
+
+    #[test]
+    fn a_limited_disk_shows_busy_until_its_budget_allows() {
+        let (ide, mut cmd, mut ctl, quiesce) = limited_ide();
+        let mut st = [0u8];
+        let mut fetch = |cmd: &mut IdePort| {
+            let mut w = [0u8; 2];
+            for _ in 0..256 {
+                cmd.pio_read(0, &mut w);
+            }
+            w
+        };
+        // Use up the burst, then every command is held back.
+        for _ in 0..3 {
+            read_sector(&mut cmd);
+            quiesce.drain();
+            assert_eq!(fetch(&mut cmd), [3, 3]);
+        }
+        let start = Instant::now();
+        read_sector(&mut cmd);
+        assert!(start.elapsed() < Duration::from_millis(50), "the vCPU does not wait");
+        ctl.pio_read(0, &mut st);
+        assert_eq!(st[0], ST_BSY);
+        // Nothing the guest does in the meantime disturbs the command.
+        cmd.pio_write(2, &[9]);
+        cmd.pio_write(7, &[0xEC]);
+        assert_eq!(fetch(&mut cmd), [0, 0]);
+        cmd.pio_read(7, &mut st);
+        assert_eq!(st[0], ST_BSY);
+        // The thread ends it by itself.
+        while st[0] & ST_BSY != 0 {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+            ctl.pio_read(0, &mut st);
+        }
+        assert!(start.elapsed() > Duration::from_millis(100));
+        assert_eq!(st[0], ST_READY | ST_DRQ);
+        assert!(ide.lock().unwrap().channels[0].irq_pending);
+        assert_eq!(fetch(&mut cmd), [3, 3]);
+
+        // A software reset gives a held command up.
+        read_sector(&mut cmd);
+        ctl.pio_read(0, &mut st);
+        assert_eq!(st[0], ST_BSY);
+        ctl.pio_write(0, &[CTL_SRST]);
+        ctl.pio_write(0, &[0]);
+        ctl.pio_read(0, &mut st);
+        assert_eq!(st[0], ST_READY);
+        assert!(!ide.lock().unwrap().channels[0].irq_pending);
+
+        // A saved state holds the finished command.
+        read_sector(&mut cmd);
+        quiesce.drain();
+        let state = ide.lock().unwrap().save_state();
+        let (ide2, mut cmd2, mut ctl2, _q) = limited_ide();
+        ide2.lock().unwrap().restore_state(&state).unwrap();
+        ctl2.pio_read(0, &mut st);
+        assert_eq!(st[0], ST_READY | ST_DRQ);
+        assert_eq!(fetch(&mut cmd2), [3, 3]);
     }
 
     #[test]

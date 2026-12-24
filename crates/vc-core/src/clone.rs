@@ -302,7 +302,7 @@ mod tests {
     use vc_disk::NativeFormat;
 
     fn disk(file: &str, format: DiskFormat, readonly: bool, cdrom: bool) -> Disk {
-        Disk { file: file.into(), format, interface: DiskInterface::Sata, readonly, cdrom }
+        Disk { file: file.into(), format, interface: DiskInterface::Sata, readonly, cdrom, limit: Default::default() }
     }
 
     /// Source VM with a VHDX disk, plus an ISO outside the bundle.

@@ -566,6 +566,11 @@ pub fn set_balloon(vm: &VmBundle, bytes: u64) -> Result<()> {
     control(vm)?.execute("balloon", Some(json!({ "value": bytes }))).map(drop)
 }
 
+/// Changes the CPU limit of a running VM (monitor command `vc-cpu-limit`).
+pub fn set_cpu_limit(vm: &VmBundle, percent: u32) -> Result<()> {
+    control(vm)?.execute("vc-cpu-limit", Some(json!({ "percent": percent }))).map(drop)
+}
+
 /// Balloon figures of a running native VM (the `balloon` part of `vc-stats`).
 pub fn balloon_info(vm: &VmBundle) -> Result<crate::stats::BalloonInfo> {
     let reply = control(vm)?.execute("vc-stats", None)?;
@@ -641,6 +646,23 @@ impl SandboxStatus {
 pub fn sandbox_status(vm: &VmBundle) -> Option<SandboxStatus> {
     let status = control(vm).ok()?.execute("query-status", None).ok()?;
     serde_json::from_value(status.get("sandbox")?.clone()).ok()
+}
+
+/// What a running VM does with its large pages setting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LargePageStatus {
+    /// The setting (`off`, `auto`, `require`).
+    pub mode: String,
+    pub active: bool,
+    /// What is used, or why there are none.
+    pub detail: String,
+}
+
+/// Asks a running VM about its large pages (`None`: not running, or a
+/// backend without them).
+pub fn large_page_status(vm: &VmBundle) -> Option<LargePageStatus> {
+    let status = control(vm).ok()?.execute("query-status", None).ok()?;
+    serde_json::from_value(status.get("large-pages")?.clone()).ok()
 }
 
 /// Saves a screenshot (`.png` or `.ppm`).

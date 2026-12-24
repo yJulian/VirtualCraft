@@ -47,6 +47,7 @@ fn main() -> anyhow::Result<()> {
                     DiskBus::Virtio
                 },
                 cdrom: false,
+                limits: Default::default(),
             })
             .into_iter()
             .collect(),
@@ -79,6 +80,8 @@ fn main() -> anyhow::Result<()> {
             cpu_model: env("VC_CPU_MODEL").map_or(Ok(Default::default()), |m| m.parse()).map_err(anyhow::Error::msg)?,
             nested: env("VC_NESTED").is_some(),
             cpu_pinning: None,
+            cpu_limit: env("VC_CPU_LIMIT").and_then(|v| v.parse().ok()),
+            large_pages: env("VC_LARGE_PAGES").and_then(|v| v.parse().ok()).unwrap_or_default(),
             usb_xhci: false,
             // VC_BALLOON=1: virtio-balloon with free page reporting, 0: balloon only
             balloon: env("VC_BALLOON").map(|v| v != "0"),

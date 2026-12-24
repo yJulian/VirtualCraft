@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use vc_core::{
-    runtime, BackendKind, CpuModel, CpuPinning, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, GuestCrashAction, HostShutdown,
-    Library, NetworkMode, OsType, PortForward, VideoAdapter, VmBundle, VmConfig,
+    runtime, BackendKind, CpuModel, CpuPinning, Disk, DiskFormat, DiskLimit, DisplayMode, Firmware, GpuMode, GuestCrashAction,
+    HostShutdown, LargePages, Library, NetworkMode, OsType, PortForward, VideoAdapter, VmBundle, VmConfig,
 };
 
 use crate::Backends;
@@ -61,6 +61,17 @@ pub fn check_cpu_settings(cfg: &VmConfig, notes: &mut Vec<String>) -> Result<()>
     Ok(())
 }
 
+/// Large pages this host does not have are only a note (the VM may move to
+/// another host).
+fn large_page_note(mode: LargePages) -> Option<String> {
+    let why = crate::large_page_support().err()?;
+    match mode {
+        LargePages::Off => None,
+        LargePages::Auto => Some(format!("note: the VM runs without large pages on this computer: {why}")),
+        LargePages::Require => Some(format!("warning: the VM will not start on this computer: {why}")),
+    }
+}
+
 /// Copies `src` into the bundle's `dir` folder and returns the relative path.
 pub fn copy_into_bundle(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
     let name = src.file_name().context("invalid file name")?;
@@ -74,6 +85,14 @@ pub fn copy_into_bundle(bundle: &VmBundle, src: &Path, dir: &str) -> Result<Path
     Ok(bundle.relativize(&target))
 }
 
+/// Limits of a new VM's disk (0 or left out: no limit).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NewDiskLimit {
+    pub bytes_per_sec: u64,
+    pub iops: u32,
+}
+
 /// What a new VM is made of. Unset fields keep the defaults of
 /// [`VmConfig::new`].
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -85,7 +104,11 @@ pub struct CreateSpec {
     pub cpu_model: Option<CpuModel>,
     pub cpu_pinning: Option<CpuPinning>,
     pub nested: bool,
+    pub cpu_limit: Option<u32>,
+    pub large_pages: Option<LargePages>,
     pub memory_mib: Option<u64>,
+    /// Limits of the new or attached disk.
+    pub disk_limit: Option<NewDiskLimit>,
     /// Size of the new disk in bytes (`None`: 16 GiB, 0: no disk).
     pub disk_size: Option<u64>,
     pub disk_format: Option<DiskFormat>,
@@ -151,6 +174,19 @@ pub fn create_vm(lib: &mut Library, backends: &Backends, a: &CreateSpec) -> Resu
     }
     cfg.hardware.nested = a.nested;
     check_cpu_settings(&cfg, &mut notes)?;
+    if let Some(p) = a.cpu_limit {
+        vc_core::check_cpu_limit(p).map_err(anyhow::Error::msg)?;
+        cfg.hardware.cpu_limit = p;
+    }
+    if let Some(l) = a.large_pages {
+        cfg.hardware.large_pages = l;
+        notes.extend(large_page_note(l));
+    }
+    let limit = a.disk_limit.unwrap_or_default();
+    let limit = DiskLimit { bytes_per_sec: limit.bytes_per_sec, iops: limit.iops };
+    if let Some(problem) = limit.problem() {
+        bail!("{problem}");
+    }
     if let Some(v) = a.video {
         cfg.display.adapter = v;
     }
@@ -197,14 +233,14 @@ pub fn create_vm(lib: &mut Library, backends: &Backends, a: &CreateSpec) -> Resu
         if let Some(image) = &a.attach {
             let format = DiskFormat::from_path(image).unwrap_or(DiskFormat::Raw);
             let file = if a.copy { copy_into_bundle(&bundle, image, "disks")? } else { absolute(image)? };
-            bundle.config.disks.push(Disk { file, format, interface, readonly: false, cdrom: false });
+            bundle.config.disks.push(Disk { file, format, interface, readonly: false, cdrom: false, limit });
         } else {
             let format = a.disk_format.unwrap_or(DiskFormat::Vhdx);
             let size = a.disk_size.unwrap_or(16 << 30);
             if size > 0 {
                 let rel = bundle.next_disk_path(format);
                 backends.create_disk(&bundle.resolve(&rel), format, size)?;
-                bundle.config.disks.push(Disk { file: rel, format, interface, readonly: false, cdrom: false });
+                bundle.config.disks.push(Disk { file: rel, format, interface, readonly: false, cdrom: false, limit });
             }
         }
         bundle.save()?;
@@ -226,6 +262,10 @@ pub struct VmPatch {
     pub cpu_model: Option<CpuModel>,
     pub cpu_pinning: Option<CpuPinning>,
     pub nested: Option<bool>,
+    /// Also possible while the VM runs.
+    pub cpu_limit: Option<u32>,
+    pub large_pages: Option<LargePages>,
+    pub disk_limits: Option<Vec<DiskLimitPatch>>,
     pub memory_mib: Option<u64>,
     pub iso: Option<PathBuf>,
     pub no_iso: bool,
@@ -270,14 +310,28 @@ pub struct VmPatch {
     pub auto_snapshot_keep: Option<u32>,
 }
 
+/// New limits of one disk (0 or left out: no limit).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskLimitPatch {
+    /// Index of the disk, from 0.
+    pub disk: usize,
+    #[serde(default)]
+    pub bytes_per_sec: u64,
+    #[serde(default)]
+    pub iops: u32,
+}
+
 impl VmPatch {
-    /// Only labels and policies, nothing that needs a powered-off VM.
+    /// Only labels, policies and the CPU limit, nothing that needs a powered-off VM.
     pub fn only_management(&self) -> bool {
         self.name.is_none()
             && self.cpus.is_none()
             && self.cpu_model.is_none()
             && self.nested.is_none()
             && self.cpu_pinning.is_none()
+            && self.large_pages.is_none()
+            && self.disk_limits.is_none()
             && self.memory_mib.is_none()
             && self.iso.is_none()
             && !self.no_iso
@@ -453,6 +507,26 @@ pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<P
     if a.cpu_model.is_some() || a.cpu_pinning.is_some() || a.cpus.is_some() || a.nested.is_some() {
         check_cpu_settings(c, &mut out.notes)?;
     }
+    if let Some(p) = a.cpu_limit {
+        vc_core::check_cpu_limit(p).map_err(anyhow::Error::msg)?;
+        c.hardware.cpu_limit = p;
+    }
+    if let Some(l) = a.large_pages {
+        c.hardware.large_pages = l;
+        out.notes.extend(large_page_note(l));
+    }
+    for l in a.disk_limits.iter().flatten() {
+        let count = c.disks.len();
+        let disk = c.disks.get_mut(l.disk).with_context(|| format!("disk {} does not exist (the VM has {count})", l.disk))?;
+        let limit = DiskLimit { bytes_per_sec: l.bytes_per_sec, iops: l.iops };
+        if disk.cdrom && !limit.is_none() {
+            bail!("disk {} is a CD/DVD drive: limits are for hard disks", l.disk);
+        }
+        if let Some(problem) = limit.problem() {
+            bail!("disk {}: {problem}", l.disk);
+        }
+        disk.limit = limit;
+    }
     if let Some(on) = a.secure_boot {
         c.hardware.secure_boot = on;
         if on && c.hardware.firmware != Firmware::Uefi {
@@ -507,6 +581,12 @@ pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<P
     }
     bundle.save()?;
     *b = bundle;
+    if a.cpu_limit.is_some() && runtime::state(b).is_active() {
+        // A backend without a CPU limit, or a VM that is just starting.
+        if let Err(e) = runtime::set_cpu_limit(b, b.config.hardware.effective_cpu_limit().unwrap_or(100)) {
+            out.notes.push(format!("the running VM keeps its CPU limit until its next start: {e:#}"));
+        }
+    }
     if let Some(g) = &b.config.group {
         lib.add_group(g)?;
     }

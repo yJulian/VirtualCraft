@@ -52,6 +52,11 @@ pub trait DiskImage: Send {
     fn discard_granularity(&self) -> u64 {
         4096
     }
+    /// True if a discard always writes zeros instead of releasing space (fixed
+    /// size images).
+    fn discard_writes_zeros(&self) -> bool {
+        false
+    }
 }
 
 /// Zeros are written in pieces of this size.

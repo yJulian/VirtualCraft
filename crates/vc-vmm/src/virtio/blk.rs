@@ -11,6 +11,7 @@ use vc_disk::DiskImage;
 
 use super::{Chain, VirtioDevice, VirtioPci, Virtqueue, MAX_REQUEST};
 use crate::blkio::{self, Binder, IoQueue, Quiesce};
+use crate::disklimit::{LimitedDisk, Limiter};
 use crate::memory::GuestMemory;
 
 const F_RO: u64 = 1 << 5;
@@ -46,6 +47,8 @@ pub struct Block {
     size: u64,
     read_only: bool,
     granularity: u64,
+    /// Largest write-zeroes request the driver may send (sectors).
+    max_zeroes: u32,
 }
 
 /// Connects a [`Block`]'s I/O thread to its transport.
@@ -75,7 +78,10 @@ impl BlockBinder {
 }
 
 impl Block {
-    pub fn new(mut disk: Box<dyn DiskImage>, serial: String, mem: Arc<GuestMemory>) -> Self {
+    pub fn new(mut disk: Box<dyn DiskImage>, limiter: Option<Arc<Limiter>>, serial: String, mem: Arc<GuestMemory>) -> Self {
+        if let Some(l) = &limiter {
+            disk = LimitedDisk::wrap(disk, l.clone());
+        }
         let (size, read_only, granularity) = (disk.size(), disk.is_read_only(), disk.discard_granularity());
         let io = IoQueue::spawn(&format!("blk-{serial}"), move |chain: Chain| {
             let writable = chain.writable_len();
@@ -107,7 +113,16 @@ impl Block {
             let n = chain.write_all(&mem, &out);
             Used { head: chain.head, len: n as u32 }
         });
-        Block { io, size, read_only, granularity }
+        // Zeros count as written bytes: about a second's worth at most, or one
+        // request would keep a slow disk busy for minutes.
+        let max_zeroes = match limiter.as_ref().map_or(0, |l| l.limits().bytes_per_sec) {
+            0 => MAX_DISCARD_SECTORS,
+            rate => (rate / SECTOR).clamp(8, MAX_DISCARD_SECTORS as u64) as u32 & !7,
+        };
+        if let Some(l) = limiter {
+            io.set_limiter(l);
+        }
+        Block { io, size, read_only, granularity, max_zeroes }
     }
 
     /// See [`BlockBinder::bind`]; call before the transport is used.
@@ -224,8 +239,8 @@ impl VirtioDevice for Block {
         put(&mut cfg, 36, MAX_DISCARD_SECTORS);
         put(&mut cfg, 40, MAX_DISCARD_SEG);
         put(&mut cfg, 44, (self.granularity / SECTOR).max(1) as u32); // discard_sector_alignment
-        put(&mut cfg, 48, MAX_DISCARD_SECTORS); // max_write_zeroes_sectors
-        put(&mut cfg, 52, MAX_DISCARD_SEG);
+        put(&mut cfg, 48, self.max_zeroes); // max_write_zeroes_sectors
+        put(&mut cfg, 52, if self.max_zeroes < MAX_DISCARD_SECTORS { 1 } else { MAX_DISCARD_SEG });
         cfg[56] = 1; // write_zeroes_may_unmap
         for (i, b) in data.iter_mut().enumerate() {
             *b = cfg.get(offset as usize + i).copied().unwrap_or(0);
@@ -296,7 +311,7 @@ mod tests {
         // A request whose buffers add up to gigabytes is answered with an
         // error in its status byte, without allocating them.
         let mem = Arc::new(GuestMemory::new(&[(0, 1 << 20)]).unwrap());
-        let blk = Block::new(Box::new(Mem(vec![0; 64 * 512])), "s".into(), mem.clone());
+        let blk = Block::new(Box::new(Mem(vec![0; 64 * 512])), None, "s".into(), mem.clone());
         let result = Arc::new(Mutex::new(Vec::new()));
         let (r, done) = (result.clone(), blk.io.completions());
         blk.io.set_hook(move |_| {
@@ -338,7 +353,7 @@ mod tests {
         // Requests on one disk run in submission order: a read queued after
         // two writes to the same sector sees the second one.
         let mem = Arc::new(GuestMemory::new(&[(0, 1 << 20)]).unwrap());
-        let blk = Block::new(Box::new(Mem(vec![0; 64 * 512])), "s".into(), mem.clone());
+        let blk = Block::new(Box::new(Mem(vec![0; 64 * 512])), None, "s".into(), mem.clone());
         let result = Arc::new(Mutex::new(Vec::new()));
         let (r, done) = (result.clone(), blk.io.completions());
         blk.io.set_hook(move |_| {

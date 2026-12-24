@@ -199,6 +199,11 @@ fn cpu_problems(vm: &VmBundle) -> Vec<String> {
             problems.push(format!("Nested virtualization is not possible on this host: {e}"));
         }
     }
+    if cfg.hardware.large_pages == vc_core::LargePages::Require {
+        if let Err(e) = large_page_support() {
+            problems.push(format!("Large pages are required, but {e}"));
+        }
+    }
     let model = cfg.hardware.cpu_model;
     if !model.is_host() {
         match host_cpuid() {
@@ -245,6 +250,11 @@ pub fn nested_support() -> Result<&'static str, &'static str> {
     SUPPORT.get_or_init(|| crate::probe().nested).as_ref().map(String::as_str).map_err(String::as_str)
 }
 
+/// Whether this host has large pages for guest memory, or why not.
+pub fn large_page_support() -> Result<(), &'static str> {
+    crate::largepages::support()
+}
+
 /// The CPU models this host can run, with the features each one lacks
 /// (empty: supported).
 pub fn cpu_models() -> Result<Vec<(vc_core::CpuModel, Vec<&'static str>)>, String> {
@@ -275,6 +285,11 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
         && cfg.disks.iter().any(|d| d.interface == vc_core::DiskInterface::Virtio)
     {
         notes.push("VirtIO disks need extra drivers on Windows – use SATA for Windows".into());
+    }
+    if cfg.hardware.large_pages == vc_core::LargePages::Auto {
+        if let Err(e) = large_page_support() {
+            notes.push(format!("The VM runs without large pages: {e}"));
+        }
     }
     if cfg.hardware.tpm && cfg.startup.autostart {
         if let Ok(vc_core::tpmkey::Status::Encrypted { os_store: false, .. }) = vc_core::tpmkey::status(vm) {

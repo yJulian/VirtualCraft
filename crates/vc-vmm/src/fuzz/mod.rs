@@ -21,6 +21,7 @@ mod virtio;
 
 use std::sync::Arc;
 
+use crate::disklimit::{DiskLimits, Limiter};
 use crate::memory::GuestMemory;
 
 pub type Target = (&'static str, fn(&[u8]));
@@ -149,6 +150,13 @@ pub const RAM: u64 = 1 << 20;
 
 pub fn guest_ram() -> Arc<GuestMemory> {
     Arc::new(GuestMemory::new(&[(0, RAM)]).unwrap())
+}
+
+/// Limits for the disk in every second run: every request but the first is
+/// held back until somebody drains the controller.
+pub fn limiter(data: &[u8]) -> Option<Arc<Limiter>> {
+    let limited = data.last().is_some_and(|b| b % 2 == 1);
+    Limiter::new(if limited { DiskLimits { bytes_per_sec: 1, iops: 1 } } else { DiskLimits::default() })
 }
 
 /// A disk in memory that fails instead of panicking out of range.

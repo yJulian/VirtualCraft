@@ -12,9 +12,10 @@
 //!   the 8259 PIC, a PIIX3 IDE controller and a legacy VGA.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 
@@ -27,6 +28,8 @@ use crate::blkio::Quiesce;
 use crate::boot::{self, BootImage, FramebufferInfo, MemoryLayout, HIGH_MEM_START};
 use crate::bus::{Bus, IrqLine};
 use crate::devices::i8042::{self, I8042};
+use crate::cpulimit::{self, Budget, CpuClocks, Step};
+use crate::disklimit::Limiter;
 use crate::devices::ioapic::{ioapic_id, IoApic, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::legacy::{AcpiPm, ApmPorts, DebugCon, Pic, APM_PORT, DEBUGCON_PORT};
 use crate::devices::pic::{DualPic, PicPort, PicPortKind, ELCR_PORT, MASTER_PORT, SLAVE_PORT};
@@ -42,6 +45,7 @@ use crate::xhci::{UsbDevice, Xhci};
 use crate::devices::serial::{Serial, SerialSink, COM1_BASE, COM1_IRQ};
 use crate::flash::Flash;
 use crate::fw_cfg::{FwCfg, FW_CFG_PORT, FW_CFG_PORT_COUNT};
+use crate::largepages::{self, LargePageStatus};
 use crate::memory::{GuestMemory, HostBuffer};
 use crate::mptable;
 use crate::nat::{self, NatConfig};
@@ -169,6 +173,10 @@ pub struct VmSpec {
     pub nested: bool,
     /// Host logical processor of every vCPU thread ([`crate::pinning`]).
     pub cpu_pinning: Option<Vec<u32>>,
+    /// CPU time in percent of the vCPUs ([`crate::cpulimit`]).
+    pub cpu_limit: Option<u32>,
+    /// 2 MiB pages for the guest's memory ([`crate::largepages`]).
+    pub large_pages: vc_core::LargePages,
 }
 
 /// Reaction to a crash of the guest system.
@@ -212,6 +220,8 @@ pub enum DiskBus {
     Ide,
 }
 
+pub use crate::disklimit::DiskLimits;
+
 #[derive(Debug, Clone)]
 pub struct DiskSpec {
     pub path: PathBuf,
@@ -220,6 +230,8 @@ pub struct DiskSpec {
     pub bus: DiskBus,
     /// ATAPI CD/DVD drive with an ISO image (SATA only).
     pub cdrom: bool,
+    /// Bytes and operations per second (not for CD/DVD drives).
+    pub limits: DiskLimits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -298,6 +310,8 @@ struct ControlState {
     /// vCPU threads still running, and how many of them wait while paused.
     alive: u32,
     parked: u32,
+    /// Over the CPU limit: the vCPUs wait although the VM runs.
+    throttled: bool,
 }
 
 struct Control {
@@ -325,6 +339,10 @@ pub(crate) struct Shared {
     pub(crate) cpu_fingerprint: hv::cpumodel::CpuFingerprint,
     pub(crate) nested: bool,
     cpu_pinning: Option<Vec<u32>>,
+    /// Percent; 100 is no limit.
+    cpu_limit: AtomicU32,
+    cpu_clocks: CpuClocks,
+    pub(crate) large_pages: LargePageStatus,
     tsc_hz: u64,
     apic_hz: u64,
     /// Set once the host asked for a graceful shutdown: the guest's
@@ -352,7 +370,7 @@ pub struct Vm {
     pub(crate) shared: Arc<Shared>,
     /// Writable disks, which a live snapshot closes and reopens.
     pub(crate) disks: Vec<(DiskSpec, DiskSlot)>,
-    /// Disk I/O threads (AHCI ports, NVMe, virtio-blk).
+    /// Disk I/O threads (AHCI ports, NVMe, virtio-blk) and held IDE commands.
     disk_io: Vec<Arc<dyn Quiesce>>,
     serial: Arc<Mutex<Serial>>,
     i8042: Arc<Mutex<I8042>>,
@@ -363,6 +381,8 @@ pub struct Vm {
     xhci: Option<Arc<Mutex<Xhci>>>,
     shutdown_ctrl_alt_del: bool,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Enforces the CPU limit, if there is one.
+    limit_thread: Mutex<Option<JoinHandle<()>>>,
     /// Media slots of the CD/DVD drives (see `change_media`).
     cd_media: Vec<crate::ata::MediaSlot>,
     balloon: Option<BalloonHandle>,
@@ -437,7 +457,12 @@ impl Vm {
         if let Some(fb) = linear_fb {
             ranges.push((fb.base, (fb.size() + 0xFFF) & !0xFFF));
         }
-        let mem = Arc::new(GuestMemory::new(&ranges)?);
+        let large = largepages::decide(spec.large_pages, largepages::support())?;
+        let mem = Arc::new(GuestMemory::with_large_pages(&ranges, large)?);
+        let large_pages = largepages::status(spec.large_pages, largepages::support(), mem.large_pages());
+        if spec.large_pages != vc_core::LargePages::Off {
+            eprintln!("Large pages ({}): {}", large_pages.mode, large_pages.detail);
+        }
         for (gpa, size, host) in mem.regions() {
             // SAFETY: the region is a live allocation that outlives the VM
             // (`Shared` drops the hypervisor VM before guest memory).
@@ -625,6 +650,7 @@ impl Vm {
                 image = Box::new(slot);
             }
             let image = CountingDisk::wrap(image, stats.clone());
+            let limiter = Limiter::new(if d.cdrom { DiskLimits::default() } else { d.limits });
             if d.bus == DiskBus::Ide {
                 // Disks from the primary master on, CD/DVD drives from the
                 // secondary master on (where Windows setup expects them).
@@ -634,7 +660,7 @@ impl Vm {
                     .find(|&p| ide_drives[p].is_none())
                     .context("at most 4 IDE drives are supported")?;
                 let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
-                let drive = AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]));
+                let drive = AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1])).with_limiter(limiter);
                 if d.cdrom {
                     cd_media.push(drive.media_slot());
                 }
@@ -646,7 +672,7 @@ impl Vm {
                     anyhow::bail!("at most {} SATA drives are supported", ahci::MAX_PORTS);
                 }
                 let kind = if d.cdrom { DriveKind::Cdrom } else { DriveKind::Disk };
-                let drive = AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]));
+                let drive = AtaDrive::new(kind, image, format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1])).with_limiter(limiter);
                 if d.cdrom {
                     cd_media.push(drive.media_slot());
                 }
@@ -659,7 +685,7 @@ impl Vm {
                 let slot = SLOT_FIRST_NVME + nvme_count as u8;
                 nvme_count += 1;
                 let serial = format!("VC{:02X}{:02X}{i:02}", spec.uuid[0], spec.uuid[1]);
-                let nvme = Nvme::new(image, serial, mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(slot, 0));
+                let nvme = Nvme::new(image, limiter, serial, mem.clone(), hv.clone(), ioapic.clone(), pci::intx_gsi(slot, 0));
                 disk_io.push(nvme.quiesce());
                 let nvme = Arc::new(Mutex::new(nvme));
                 Nvme::bind(&nvme);
@@ -668,7 +694,7 @@ impl Vm {
             } else {
                 let slot = virtio_slot;
                 virtio_slot += 1;
-                let block = Block::new(image, format!("vcraft-disk{i}"), mem.clone());
+                let block = Block::new(image, limiter, format!("vcraft-disk{i}"), mem.clone());
                 let binder = block.binder();
                 disk_io.push(block.quiesce());
                 let transport = Arc::new(Mutex::new(VirtioPci::new(
@@ -720,6 +746,7 @@ impl Vm {
             // The PIIX3's IDE function (00:01.1) at the legacy ports.
             let irqs = [isa_irq(ide::PRIMARY_IRQ), isa_irq(ide::SECONDARY_IRQ)];
             let ide = Arc::new(Mutex::new(Ide::new(ide_drives, mem.clone(), irqs)));
+            disk_io.extend(Ide::bind(&ide));
             for (channel, cmd, ctl) in [(0, ide::PRIMARY_CMD, ide::PRIMARY_CTL), (1, ide::SECONDARY_CMD, ide::SECONDARY_CTL)] {
                 bus.add_pio(cmd, 8, Arc::new(Mutex::new(IdePort::new(ide.clone(), channel, false))));
                 bus.add_pio(ctl, 1, Arc::new(Mutex::new(IdePort::new(ide.clone(), channel, true))));
@@ -891,7 +918,7 @@ impl Vm {
             _rom: rom,
             hv,
             control: Control {
-                state: Mutex::new(ControlState { run: RunState::Running, reason: None, alive: 0, parked: 0 }),
+                state: Mutex::new(ControlState { run: RunState::Running, reason: None, alive: 0, parked: 0, throttled: false }),
                 cv: Condvar::new(),
             },
             cpus: spec.cpus,
@@ -900,6 +927,9 @@ impl Vm {
             cpu_fingerprint,
             nested: spec.nested,
             cpu_pinning: spec.cpu_pinning.clone(),
+            cpu_limit: AtomicU32::new(spec.cpu_limit.unwrap_or(100)),
+            cpu_clocks: CpuClocks::new(spec.cpus),
+            large_pages,
             tsc_hz,
             apic_hz,
             shutdown_requested: AtomicBool::new(false),
@@ -959,6 +989,7 @@ impl Vm {
             xhci,
             shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,
             threads: Mutex::new(Vec::new()),
+            limit_thread: Mutex::new(None),
             cd_media,
             balloon,
             vsock,
@@ -1022,6 +1053,7 @@ impl Vm {
             let handle = std::thread::Builder::new()
                 .name(format!("vcpu{vp}"))
                 .spawn(move || {
+                    shared.cpu_clocks.register(vp, true);
                     if let Some(&cpu) = shared.cpu_pinning.as_ref().and_then(|p| p.get(vp as usize)) {
                         match crate::pinning::pin_current_thread(cpu) {
                             Ok(now) => eprintln!("vCPU {vp}: pinned to host CPU {cpu} ({now})"),
@@ -1031,11 +1063,41 @@ impl Vm {
                     if let Err(e) = run_vcpu(&shared, vp) {
                         shared.request_stop(StopReason::Crash(format!("vCPU {vp}: {e:#}")));
                     }
+                    shared.cpu_clocks.register(vp, false);
                     shared.control.state.lock().unwrap().alive -= 1;
                     shared.control.cv.notify_all();
                 })
                 .context("start vCPU thread")?;
             threads.push(handle);
+        }
+        drop(threads);
+        self.set_cpu_limit(self.cpu_limit())
+    }
+
+    /// The CPU limit in percent of the vCPUs; 100 is none.
+    pub fn cpu_limit(&self) -> u32 {
+        self.shared.cpu_limit.load(Ordering::Relaxed)
+    }
+
+    /// Changes the CPU limit of the running VM (100: none).
+    pub fn set_cpu_limit(&self, percent: u32) -> Result<()> {
+        vc_core::check_cpu_limit(percent).map_err(anyhow::Error::msg)?;
+        let mut thread = self.limit_thread.lock().unwrap();
+        let before = self.shared.cpu_limit.swap(percent, Ordering::Relaxed);
+        if percent == 100 {
+            // It sees the change within milliseconds.
+            if let Some(t) = thread.take() {
+                let _ = t.join();
+            }
+        } else if thread.is_none() && self.state() != RunState::Stopping {
+            let shared = self.shared.clone();
+            let t = std::thread::Builder::new().name("cpu-limit".into()).spawn(move || shared.run_cpu_limit());
+            *thread = Some(t.context("start the CPU limit thread")?);
+        }
+        if percent < 100 {
+            eprintln!("CPU limit: {percent} % of {} vCPUs", self.shared.cpus);
+        } else if before != percent {
+            eprintln!("CPU limit: none");
         }
         Ok(())
     }
@@ -1044,6 +1106,9 @@ impl Vm {
     pub fn wait(&self) -> StopReason {
         let threads: Vec<_> = std::mem::take(&mut *self.threads.lock().unwrap());
         for t in threads {
+            let _ = t.join();
+        }
+        if let Some(t) = self.limit_thread.lock().unwrap().take() {
             let _ = t.join();
         }
         if let Some((hub, _)) = &self.vsock {
@@ -1468,6 +1533,8 @@ impl Shared {
         let mut st = self.control.state.lock().unwrap();
         if st.run == RunState::Running {
             st.run = RunState::Paused;
+            // vCPUs over the CPU limit wait here already.
+            self.control.cv.notify_all();
             drop(st);
             self.kick_all();
         }
@@ -1500,6 +1567,7 @@ impl Shared {
         let mut st = self.control.state.lock().unwrap();
         loop {
             match st.run {
+                RunState::Running if st.throttled => st = self.control.cv.wait(st).unwrap(),
                 RunState::Running => return true,
                 RunState::Stopping => return false,
                 RunState::Paused => {
@@ -1509,6 +1577,55 @@ impl Shared {
                     st.parked -= 1;
                 }
             }
+        }
+    }
+
+    /// Stops or releases the vCPUs for the CPU limit. False once the VM is
+    /// stopping.
+    fn throttle(&self, on: bool) -> bool {
+        let mut st = self.control.state.lock().unwrap();
+        let changed = std::mem::replace(&mut st.throttled, on) != on;
+        let run = st.run;
+        if changed && !on {
+            self.control.cv.notify_all();
+        }
+        drop(st);
+        // Again while they are stopped: one may have been on its way into the
+        // guest when it was kicked.
+        if on && run == RunState::Running {
+            self.kick_all();
+        }
+        run != RunState::Stopping
+    }
+
+    /// The thread behind the CPU limit; ends when the limit is lifted or the
+    /// VM stops.
+    fn run_cpu_limit(&self) {
+        let mut budget = Budget::new(self.cpus, self.cpu_limit.load(Ordering::Relaxed));
+        let started = (Instant::now(), cpulimit::unit());
+        let (mut before, mut last) = (self.cpu_clocks.read(), started.1);
+        loop {
+            let percent = self.cpu_limit.load(Ordering::Relaxed);
+            if percent >= 100 {
+                self.throttle(false);
+                return;
+            }
+            budget.set_percent(percent);
+            let (readings, now) = (self.cpu_clocks.read(), cpulimit::unit());
+            // Clock ticks to nanoseconds, more precise the longer this runs.
+            let ticks = now.saturating_sub(started.1).max(1) as f64;
+            let scale = started.0.elapsed().as_nanos() as f64 / ticks;
+            let ns = |v: u64| (v as f64 * scale) as u64;
+            let step = budget.step(ns(now.saturating_sub(last)), ns(cpulimit::used(&before, &readings)));
+            (before, last) = (readings, now);
+            let (stop, wait) = match step {
+                Step::Run(d) => (false, d),
+                Step::Stop(d) => (true, d),
+            };
+            if !self.throttle(stop) {
+                return;
+            }
+            std::thread::sleep(wait);
         }
     }
 

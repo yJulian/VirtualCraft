@@ -141,6 +141,10 @@ impl DiskImage for CountingDisk {
     fn discard_granularity(&self) -> u64 {
         self.inner.discard_granularity()
     }
+
+    fn discard_writes_zeros(&self) -> bool {
+        self.inner.discard_writes_zeros()
+    }
 }
 
 #[cfg(test)]
