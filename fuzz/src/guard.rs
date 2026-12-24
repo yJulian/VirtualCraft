@@ -60,6 +60,9 @@ fn die(kind: &str, why: &str, code: i32) -> ! {
         Some((t, p)) => eprintln!("FAIL {kind} in target {t}: {why}\n  input saved to {}", p.display()),
         None => eprintln!("FAIL {kind}: {why}"),
     }
+    if std::env::var_os("VC_FUZZ_BACKTRACE").is_some() {
+        eprintln!("{}", std::backtrace::Backtrace::force_capture());
+    }
     std::process::exit(code)
 }
 
