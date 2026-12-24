@@ -21,6 +21,9 @@ pub struct SavedCpu {
     pub model: CpuModel,
     /// Absent in states from before CPU models.
     pub features: Option<CpuFingerprint>,
+    /// The guest saw VT-x/AMD-V. KVM showed it to every `host` guest before
+    /// the setting existed: such states continue with it.
+    pub nested: bool,
 }
 
 impl SavedCpu {
@@ -34,7 +37,8 @@ impl SavedCpu {
             Some(f) => Some(serde_json::from_value(f.clone()).context("saved state: CPU features")?),
             None => None,
         };
-        Ok(SavedCpu { model, features })
+        let nested = cpu["nested"].as_bool().unwrap_or(false) || features.as_ref().is_some_and(CpuFingerprint::nested);
+        Ok(SavedCpu { model, features, nested })
     }
 
     /// Reads the processor of the state at `path` (cheap: one section).
@@ -61,7 +65,12 @@ impl std::error::Error for CpuMismatch {}
 pub fn check_resume_cpu(path: &Path, cpus: u32, enlightenments: bool) -> Result<()> {
     let saved = SavedCpu::read(path)?;
     let Some(features) = saved.features else { return Ok(()) };
-    let now = crate::vm::cpu_fingerprint(cpus, enlightenments, saved.model)?;
+    if saved.nested {
+        if let Err(e) = crate::probe().nested {
+            return Err(CpuMismatch(format!("the guest was saved with nested virtualization: {e}")).into());
+        }
+    }
+    let now = crate::vm::cpu_fingerprint(cpus, enlightenments, saved.model, saved.nested)?;
     cpumodel::compatible(&features, &now).map_err(|e| CpuMismatch(e).into())
 }
 
@@ -158,6 +167,9 @@ impl Vm {
         // guest saw (compared by `compatible`, not equality). Older states
         // have neither: `host`, unchecked.
         machine["cpu"] = json!({ "model": s.cpu_model.id(), "features": s.cpu_fingerprint });
+        if s.nested {
+            machine["cpu"]["nested"] = json!(true);
+        }
         machine
     }
 
@@ -168,6 +180,8 @@ impl Vm {
         // flight while the device locks are held below.
         self.drain_disks();
         let s = &self.shared;
+        // Before a file exists: a state without all of the processor is no state.
+        s.hv.check_save()?;
         if let Some(f) = &self.flash {
             f.lock().unwrap().persist();
         }
@@ -244,6 +258,9 @@ impl Vm {
                 saved_cpu.model.id(),
                 s.cpu_model.id()
             );
+        }
+        if saved_cpu.nested != s.nested {
+            bail!("the saved state and this VM differ in nested virtualization");
         }
         if let Some(features) = &saved_cpu.features {
             cpumodel::compatible(features, &s.cpu_fingerprint).map_err(CpuMismatch)?;
@@ -360,12 +377,19 @@ mod tests {
     #[test]
     fn saved_cpu_defaults_to_host_for_old_states() {
         let old = json!({ "hypervisor": "WHPX", "cpus": 2 });
-        assert_eq!(SavedCpu::from_machine(&old).unwrap(), SavedCpu { model: CpuModel::Host, features: None });
+        assert_eq!(SavedCpu::from_machine(&old).unwrap(), SavedCpu { model: CpuModel::Host, features: None, nested: false });
 
         let fp = cpumodel::fingerprint(|leaf, _| if leaf == 7 { [0, 1 << 5, 0, 0] } else { [0; 4] });
         let new = json!({ "cpu": { "model": "x86-64-v3", "features": fp } });
         let saved = SavedCpu::from_machine(&new).unwrap();
-        assert_eq!(saved, SavedCpu { model: CpuModel::X86_64V3, features: Some(fp) });
+        assert_eq!(saved, SavedCpu { model: CpuModel::X86_64V3, features: Some(fp), nested: false });
+
+        let nested = SavedCpu::from_machine(&json!({ "cpu": { "model": "host", "nested": true } })).unwrap();
+        assert!(nested.nested);
+        // KVM states from before the setting: the guest saw VT-x.
+        let vmx = cpumodel::fingerprint(|leaf, _| if leaf == 1 { [0, 0, cpumodel::VMX_BIT, 0] } else { [0; 4] });
+        let old_kvm = json!({ "cpu": { "model": "host", "features": vmx } });
+        assert!(SavedCpu::from_machine(&old_kvm).unwrap().nested);
 
         assert!(SavedCpu::from_machine(&json!({ "cpu": { "model": "pentium" } })).is_err());
     }

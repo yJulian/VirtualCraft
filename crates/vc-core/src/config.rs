@@ -795,6 +795,11 @@ pub struct Hardware {
     /// Windows VMs; Linux guests then see Hyper-V instead of VMware.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enlightenments: bool,
+    /// Nested virtualization (native VMM): the guest sees VT-x/AMD-V and can
+    /// run its own hypervisor (KVM, Hyper-V, WSL2). Off by default; hosts
+    /// that cannot nest refuse to start the VM.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested: bool,
 }
 
 fn default_true() -> bool {
@@ -834,6 +839,7 @@ impl Default for Hardware {
             balloon_auto: false,
             balloon_min_mib: 0,
             enlightenments: false,
+            nested: false,
         }
     }
 }
@@ -1087,6 +1093,19 @@ mod tests {
         // Bundles from before the setting load with it off.
         let old: VmConfig = toml::from_str(&toml::to_string_pretty(&win).unwrap().replace("enlightenments = true\n", "")).unwrap();
         assert!(!old.hardware.enlightenments);
+    }
+
+    #[test]
+    fn nested_is_off_and_skipped_by_default() {
+        for os in [OsType::Linux, OsType::Windows] {
+            let mut cfg = VmConfig::new("N", os);
+            assert!(!cfg.hardware.nested);
+            assert!(!toml::to_string_pretty(&cfg).unwrap().contains("nested"));
+            cfg.hardware.nested = true;
+            let text = toml::to_string_pretty(&cfg).unwrap();
+            assert!(text.contains("nested = true"), "{text}");
+            assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), cfg);
+        }
     }
 
     #[test]

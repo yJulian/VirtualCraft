@@ -1,12 +1,13 @@
-//! Boots a Linux kernel on the native WHPX VMM with the serial console on
+//! Boots a Linux kernel on the native VMM with the serial console on
 //! stdout. Usage: boot_linux <bzImage> [initrd] [seconds] [extra cmdline]
 //!
 //! Environment: `VC_CPUS` (vCPU count), `VC_MEM` (MiB, default 512), `VC_DISK` (attach .vhdx/.img),
 //! `VC_FB` (enable framebuffer), `VC_NET` (NAT network), `VC_NIC=e1000`, `VC_SATA` (disk on AHCI), `VC_NVME` (disk on NVMe), `VC_TPM` (TPM 2.0: `1` or a state file),
+//! `VC_CPU_MODEL`, `VC_NESTED` (VT-x/AMD-V for the guest),
 //! `VC_INPUT` ("cmd1;cmd2" typed after `VC_INPUT_DELAY` s, default 3),
 //! `VC_SAVE=<seconds>:<file>` (save the VM state then and continue), `VC_RESTORE=<file>` (start from a saved state).
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 fn main() -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::Arc;
@@ -73,6 +74,7 @@ fn main() -> anyhow::Result<()> {
             audio_input: env("VC_AUDIO_INPUT").is_some(),
             enlightenments: env("VC_ENLIGHTENMENTS").is_some(),
             cpu_model: env("VC_CPU_MODEL").map_or(Ok(Default::default()), |m| m.parse()).map_err(anyhow::Error::msg)?,
+            nested: env("VC_NESTED").is_some(),
             cpu_pinning: None,
             usb_xhci: false,
             // VC_BALLOON=1: virtio-balloon with free page reporting, 0: balloon only
@@ -129,5 +131,5 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 fn main() {}

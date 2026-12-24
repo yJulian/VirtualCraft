@@ -40,12 +40,16 @@ pub mod capability {
     pub const INTERRUPT_CLOCK_FREQUENCY: u32 = 0x0000_1005;
     pub const PROCESSOR_FEATURES_BANKS: u32 = 0x0000_1006;
     pub const SYNTHETIC_PROCESSOR_FEATURES_BANKS: u32 = 0x0000_1008;
+    /// `IA32_VMX_PROCBASED_CTLS2` as a nested hypervisor sees it (Intel).
+    pub const VMX_PROCBASED_CTLS2: u32 = 0x0000_200B;
 }
 
 pub mod property {
     pub const EXTENDED_VM_EXITS: u32 = 0x0000_0001;
     /// Bitmap of exception vectors that cause an `EXCEPTION` exit.
     pub const EXCEPTION_EXIT_BITMAP: u32 = 0x0000_0002;
+    /// BOOL: the guest gets VT-x/AMD-V (needs the hypervisor's local APIC).
+    pub const NESTED_VIRTUALIZATION: u32 = 0x0000_0004;
     pub const PROCESSOR_FEATURES: u32 = 0x0000_1001;
     pub const CPUID_EXIT_LIST: u32 = 0x0000_1003;
     pub const CPUID_RESULT_LIST: u32 = 0x0000_1004;
@@ -181,6 +185,13 @@ pub mod reg {
     pub const PENDING_EVENT: u32 = 0x8000_0002;
     pub const DELIVERABILITY_NOTIFICATIONS: u32 = 0x8000_0004;
     // SynIC and other synthetic registers (Hyper-V enlightenments)
+    /// IA32_FEATURE_CONTROL; behind it the VMX capability MSRs.
+    pub const FEATURE_CONTROL: u32 = 0x20A1;
+    pub const VMX_BASIC: u32 = 0x20A2;
+    pub const AMD_VM_HSAVE_PA: u32 = 0x20B3;
+    pub const AMD_VM_CR: u32 = 0x20B4;
+    /// `WHV_X64_NESTED_GUEST_STATE`: bit 0 VMX/SVM in use, bit 1 the nested guest runs.
+    pub const NESTED_GUEST_STATE: u32 = 0x5050;
     pub const SINT0: u32 = 0x4000;
     pub const SCONTROL: u32 = 0x4010;
     pub const SIEFP: u32 = 0x4012;
@@ -208,10 +219,21 @@ pub const NOTIFY_INTERRUPT_WINDOW: u64 = 1 << 1;
 pub mod vp_state {
     pub const INTERRUPT_CONTROLLER: u32 = 0x0000_1000;
     pub const XSAVE: u32 = 0x0000_1001;
+    /// `WHV_X64_NESTED_STATE` (two pages): VMXON/VMCS pointers, the current
+    /// VMCS or VMCB, and whether the nested guest runs.
+    pub const NESTED: u32 = 0x0000_1002;
     pub const SYNIC_MESSAGE_PAGE: u32 = 0x0000_0000;
     pub const SYNIC_EVENT_FLAG_PAGE: u32 = 0x0000_0001;
     pub const SYNIC_TIMER_STATE: u32 = 0x0000_0002;
 }
+
+/// `WHV_NESTED_STATE_TYPE` at the start of a nested state: SVM (0: VMX).
+pub const NESTED_STATE_SVM: u32 = 1;
+
+/// `WHV_X64_NESTED_GUEST_STATE.NestedVirtActive`.
+pub const NESTED_VIRT_ACTIVE: u64 = 1 << 0;
+/// `WHV_X64_NESTED_GUEST_STATE.NestedGuestMode`.
+pub const NESTED_GUEST_MODE: u64 = 1 << 1;
 
 pub const WHV_E_INSUFFICIENT_BUFFER: Hresult = 0x8037_0301u32 as i32;
 
@@ -362,6 +384,19 @@ pub fn pending_exception(vector: u8, error_code: Option<u32>) -> RegisterValue {
     const TYPE_EXCEPTION: u64 = 3;
     const DELIVER_ERROR_CODE: u64 = 1 << 4;
     let mut v = PENDING | TYPE_EXCEPTION << 1 | (vector as u64) << 16;
+    if let Some(code) = error_code {
+        v |= DELIVER_ERROR_CODE | (code as u64) << 32;
+    }
+    RegisterValue::u64(v)
+}
+
+/// `WHV_X64_PENDING_EXCEPTION_EVENT` in `PendingEvent`: an exception the
+/// hypervisor delivers as if the instruction had just raised it, so that a
+/// guest hypervisor sees it first if it intercepts the vector.
+pub fn exception_event(vector: u8, error_code: Option<u32>) -> RegisterValue {
+    const PENDING: u64 = 1;
+    const DELIVER_ERROR_CODE: u64 = 1 << 8;
+    let mut v = PENDING | (vector as u64) << 16;
     if let Some(code) = error_code {
         v |= DELIVER_ERROR_CODE | (code as u64) << 32;
     }

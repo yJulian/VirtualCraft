@@ -235,6 +235,9 @@ struct CreateArgs {
     /// Pin the vCPUs to host logical CPUs (native backend): off, auto or a list such as 0,2,4,6
     #[arg(long)]
     cpu_pinning: Option<CpuPinning>,
+    /// Nested virtualization (native backend): the guest can run its own hypervisor (KVM, Hyper-V, WSL2)
+    #[arg(long)]
+    nested: bool,
     /// Memory, e.g. 2G or 512M
     #[arg(long)]
     memory: Option<String>,
@@ -333,6 +336,9 @@ struct SetArgs {
     /// Pin the vCPUs to host logical CPUs (native backend): off, auto or a list such as 0,2,4,6
     #[arg(long)]
     cpu_pinning: Option<CpuPinning>,
+    /// Nested virtualization on or off (native backend: the guest can run its own hypervisor)
+    #[arg(long, value_parser = parse_on_off)]
+    nested: Option<bool>,
     #[arg(long)]
     memory: Option<String>,
     #[arg(long)]
@@ -842,6 +848,7 @@ fn run(cli: Cli) -> Result<()> {
                 cpus: a.cpus,
                 cpu_model: a.cpu_model,
                 cpu_pinning: a.cpu_pinning,
+                nested: a.nested,
                 memory_mib: a.memory.as_deref().map(parse_memory_mib).transpose()?,
                 disk_size: Some(parse_size(&a.disk_size).map_err(anyhow::Error::msg)?),
                 disk_format: Some(a.disk_format),
@@ -889,6 +896,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("CPU model:   {}", c.hardware.cpu_model.id());
             if !c.hardware.cpu_pinning.is_off() {
                 println!("CPU pinning: {}", c.hardware.cpu_pinning);
+            }
+            if c.hardware.nested {
+                println!("Nested virt: on");
             }
             println!("Firmware:    {}", c.hardware.firmware.label());
             let accel = if c.display.accel3d { ", 3D" } else { "" };
@@ -988,6 +998,7 @@ fn run(cli: Cli) -> Result<()> {
                 cpus: a.cpus,
                 cpu_model: a.cpu_model,
                 cpu_pinning: a.cpu_pinning,
+                nested: a.nested,
                 iso: a.iso,
                 no_iso: a.no_iso,
                 kernel: a.kernel,

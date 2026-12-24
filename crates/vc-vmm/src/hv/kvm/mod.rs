@@ -22,11 +22,16 @@
 //!   [`HvVcpu::run`] re-enters right away after one; a kick then makes that
 //!   KVM_RUN finish the instruction and return before running the guest.
 //! * `CLI; HLT` never leaves KVM_RUN (in-kernel local APIC); a once-a-second
-//!   kick of vCPU 0 finds it and reports [`VcpuExit::Halted`] like WHPX.
+//!   kick of vCPU 0 finds it and reports [`VcpuExit::Halted`] (as on WHPX).
 //! * Hyper-V enlightenments ([`hyperv`]) are KVM's own emulation: the
 //!   leaves of `KVM_GET_SUPPORTED_HV_CPUID` (filtered) replace KVM's
 //!   kvmclock leaves, SynIC v2 is enabled on every vCPU, and snapshots
 //!   carry the synthetic MSRs and the VM clock (`KVM_GET_CLOCK`).
+//! * Nested virtualization ([`VmOptions::nested`]): KVM offers VMX/SVM in its
+//!   supported CPUID when its module parameter `nested` is on; the bit is
+//!   hidden unless the VM asks for it (KVM then refuses CR4.VMXE and
+//!   EFER.SVME as well). Snapshots carry the VMX/SVM MSRs and
+//!   `KVM_GET_NESTED_STATE`, a running nested guest included.
 //! * User-mode calls of the VMware backdoor (guest tools) are an `IN` from
 //!   ring 3, which faults before KVM sees it unless the module parameter
 //!   `kvm.enable_vmware_backdoor=1` is set; kernel-mode calls always work.
@@ -43,7 +48,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 
 use self::sys::{ioctl_ptr, ioctl_val, CpuidEntry2};
-use super::cpumodel::{self, CpuModel, CpuidTable};
+use super::cpumodel::{self, vmx, CpuModel, CpuidTable};
 use super::hyperv::{self, HvFeatures};
 use super::{
     BackdoorRegs, CpuidChange, CpuidPatch, DeliveryMode, ExitHandler, HvProbe, HvVcpu, HvVm, Hypervisor, Interrupt,
@@ -92,9 +97,9 @@ impl Hypervisor for Kvm {
 const HALT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// With the in-kernel local APIC, a `CLI; HLT` blocks inside `KVM_RUN` for
-/// good (no exit). WHPX reports it, and the VM loop powers off. To match,
-/// vCPU 0 is kicked once a second; [`HvVcpu::run`] then checks whether it
-/// sits halted with interrupts off. Ends with the VM.
+/// good (no exit). To let the VM loop power off, vCPU 0 is kicked once a
+/// second; [`HvVcpu::run`] then checks whether it sits halted with
+/// interrupts off. Ends with the VM. WHPX needs the same.
 fn spawn_halt_watch(inner: std::sync::Weak<Inner>) {
     let _ = std::thread::Builder::new().name("kvm-halt-watch".into()).spawn(move || loop {
         std::thread::sleep(HALT_WATCH_INTERVAL);
@@ -164,6 +169,34 @@ fn processor_vendor() -> Option<&'static str> {
     })
 }
 
+/// Nested virtualization: VMX or SVM in the supported CPUID (KVM leaves
+/// them out if its `nested` parameter is off).
+fn nested_support(kvm: &File) -> Result<String, String> {
+    let cpuid = supported_cpuid(kvm).map_err(|e| format!("{e:#}"))?;
+    if lookup(&cpuid, 1, 0)[cpumodel::ECX] & cpumodel::VMX_BIT != 0 {
+        // The system ioctl reads feature MSRs as a new vCPU would see them.
+        let mut m = sys::Msrs::new(&[sys::MsrEntry { index: vmx::PROCBASED_CTLS2, reserved: 0, data: 0 }]);
+        let read = sys::check_extension(kvm, sys::CAP_GET_MSR_FEATURES) > 0
+            && ioctl_ptr(kvm, sys::GET_MSRS, &mut m).is_ok_and(|n| n == 1);
+        return Ok(if read { vmx::summary(m.entries[0].data) } else { "VT-x".into() });
+    }
+    if lookup(&cpuid, cpumodel::EXT_FEATURES, 0)[cpumodel::ECX] & cpumodel::SVM_BIT != 0 {
+        let npt = lookup(&cpuid, cpumodel::SVM_FEATURES, 0)[cpumodel::EDX] & 1 != 0;
+        return Ok(if npt { "AMD-V with NPT" } else { "AMD-V" }.into());
+    }
+    for module in ["kvm_intel", "kvm_amd"] {
+        if let Ok(v) = std::fs::read_to_string(format!("/sys/module/{module}/parameters/nested")) {
+            if matches!(v.trim(), "N" | "n" | "0") {
+                return Err(format!(
+                    "it is turned off in the {module} module (load it with nested=1, e.g. \
+                     \"options {module} nested=1\" in /etc/modprobe.d/kvm.conf)"
+                ));
+            }
+        }
+    }
+    Err("KVM offers neither VMX nor SVM to guests".into())
+}
+
 /// The guest TSC frequency KVM uses by default (that of the host).
 fn tsc_hz(kvm: &File) -> Option<u64> {
     let vm = create_vm_fd(kvm).ok()?;
@@ -213,6 +246,7 @@ fn probe() -> HvProbe {
         tsc_frequency_hz: tsc_hz(&kvm),
         enlightenments: hyperv_leaves(&kvm).map_or_else(HvFeatures::default, |l| features_of(&l)),
         apic_frequency_hz: Some(APIC_HZ),
+        nested: nested_support(&kvm),
     }
 }
 
@@ -266,8 +300,18 @@ struct Inner {
     xsave_size: usize,
     /// Hyper-V enlightenments are on (synthetic MSRs in snapshots).
     hyperv: bool,
+    /// Nested virtualization is on: which MSRs it brings, and the size of
+    /// KVM's nested state (0: this kernel cannot save it).
+    nested: Option<Nested>,
     /// CPUID table of vCPU 0 as set with KVM_SET_CPUID2.
     cpuid: Vec<CpuidEntry2>,
+}
+
+/// Nested virtualization of a VM.
+#[derive(Debug, Clone, Copy)]
+struct Nested {
+    vmx: bool,
+    state_size: usize,
 }
 
 /// A vCPU's file descriptor and its shared `kvm_run` page.
@@ -356,6 +400,25 @@ impl VcpuFd {
         Ok(())
     }
 
+    /// KVM's nested state, cut to the size it reports.
+    fn nested_state(&self, max: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u64; max.max(sys::NESTED_STATE_HEADER).div_ceil(8)];
+        // flags (u16), format (u16), size (u32): the size of the buffer goes in.
+        buf[0] = (max as u64) << 32;
+        ioctl_ptr(&self.fd, sys::GET_NESTED_STATE, buf.as_mut_ptr()).context("KVM_GET_NESTED_STATE")?;
+        let size = (buf[0] >> 32) as usize;
+        if size < sys::NESTED_STATE_HEADER || size > max {
+            bail!("KVM_GET_NESTED_STATE returned {size} bytes");
+        }
+        Ok(words_to_bytes(&buf, size))
+    }
+
+    /// The vCPU is executing its nested guest.
+    fn in_nested_guest(&self, max: usize) -> bool {
+        self.nested_state(max)
+            .is_ok_and(|s| u16::from_le_bytes([s[0], s[1]]) & sys::NESTED_GUEST_MODE != 0)
+    }
+
     fn mp_state(&self) -> Result<u32> {
         self.get(sys::GET_MP_STATE, "KVM_GET_MP_STATE")
     }
@@ -428,7 +491,16 @@ impl Inner {
         } else {
             (false, false)
         };
-        apply_model(&mut cpuid, opts.cpu_model);
+        let nested = if opts.nested {
+            nested_support(&kvm).map_err(|e| anyhow!("nested virtualization: {e}"))?;
+            Some(Nested {
+                vmx: lookup(&cpuid, 1, 0)[cpumodel::ECX] & cpumodel::VMX_BIT != 0,
+                state_size: sys::check_extension(&kvm, sys::CAP_NESTED_STATE).max(0) as usize,
+            })
+        } else {
+            None
+        };
+        apply_model(&mut cpuid, opts.cpu_model, opts.nested);
         apply_patches(&mut cpuid, &opts.cpuid);
         // The in-kernel local APIC always has x2APIC mode.
         apply_patches(&mut cpuid, &[super::x2apic_cpuid(true)]);
@@ -458,7 +530,14 @@ impl Inner {
             if run == libc::MAP_FAILED {
                 bail!("mmap of kvm_run failed: {}", std::io::Error::last_os_error());
             }
-            vcpus.push(VcpuFd { fd, run: run as *mut sys::KvmRun, run_size, thread: Mutex::new(None) });
+            let v = VcpuFd { fd, run: run as *mut sys::KvmRun, run_size, thread: Mutex::new(None) };
+            if nested.is_some_and(|n| n.vmx) {
+                // Firmware allows VMX and locks the setting (Windows insists
+                // on it); without firmware the VMM does.
+                v.set_msr(MSR_FEATURE_CONTROL, FEATURE_CONTROL_LOCKED | FEATURE_CONTROL_VMX)
+                    .context("IA32_FEATURE_CONTROL")?;
+            }
+            vcpus.push(v);
         }
         Ok(Inner {
             vm,
@@ -467,6 +546,7 @@ impl Inner {
             level_routes: Mutex::new(Vec::new()),
             xsave_size,
             hyperv,
+            nested,
             cpuid: vcpu_cpuid(&cpuid, 0, opts.cpus),
         })
     }
@@ -560,15 +640,18 @@ fn cpuid_entry(function: u32, index: u32, flags: u32, [eax, ebx, ecx, edx]: [u32
     CpuidEntry2 { function, index, flags, eax, ebx, ecx, edx, padding: [0; 3] }
 }
 
-/// Masks KVM's table to a CPU model; leaf 0xD gets the XSAVE area size of
+/// Masks KVM's table to a CPU model and hides VMX/SVM unless the VM is to
+/// nest; leaf 0xD gets the XSAVE area size of
 /// the remaining components (KVM keeps EBX current with XCR0 itself, and
 /// derives the XCR0 bits XSETBV and KVM_SET_XSAVE accept from this leaf).
-fn apply_model(entries: &mut [CpuidEntry2], model: CpuModel) {
+fn apply_model(entries: &mut [CpuidEntry2], model: CpuModel, nested: bool) {
+    for e in entries.iter_mut() {
+        let host = [e.eax, e.ebx, e.ecx, e.edx];
+        let masked = cpumodel::mask(model, e.function, e.index, host);
+        [e.eax, e.ebx, e.ecx, e.edx] = cpumodel::apply_nested(nested, e.function, host, masked);
+    }
     if model.is_host() {
         return;
-    }
-    for e in entries.iter_mut() {
-        [e.eax, e.ebx, e.ecx, e.edx] = cpumodel::mask(model, e.function, e.index, [e.eax, e.ebx, e.ecx, e.edx]);
     }
     let component = |i: u32| lookup(entries, 0xD, i);
     let xsave = component(0);
@@ -804,6 +887,23 @@ fn saved_msrs(hyperv: bool) -> impl Iterator<Item = u32> {
         .chain([MSR_TSC_DEADLINE])
 }
 
+const MSR_FEATURE_CONTROL: u32 = 0x3A;
+const FEATURE_CONTROL_LOCKED: u64 = 1 << 0;
+/// VMXON outside SMX.
+const FEATURE_CONTROL_VMX: u64 = 1 << 2;
+/// AMD: VM_CR, the host save area and the TSC ratio.
+const SVM_MSRS: [u32; 3] = [0xC001_0114, 0xC001_0117, 0xC000_0104];
+
+/// VMX capability MSRs in snapshots, set before anything else so that the
+/// nested hypervisor finds the controls it started with. Left out are the
+/// ones KVM derives itself and does not let user space write: the non-"true"
+/// controls and the CR0/CR4 bits that may be 1.
+fn vmx_capability_msrs() -> impl Iterator<Item = u32> {
+    (vmx::BASIC..=vmx::VMFUNC).filter(|m| {
+        !(vmx::PINBASED_CTLS..=vmx::ENTRY_CTLS).contains(m) && ![vmx::CR0_FIXED1, vmx::CR4_FIXED1].contains(m)
+    })
+}
+
 fn pod_bytes<T: Copy>(v: &T) -> Vec<u8> {
     // SAFETY: T is a plain #[repr(C)] kernel structure without padding
     // that matters (bytes are only stored and given back to KVM).
@@ -874,6 +974,25 @@ impl HvVm for KvmVm {
 
     fn cpuid(&self, leaf: u32, subleaf: u32) -> Result<[u32; 4]> {
         Ok(lookup(&self.inner.cpuid, leaf, subleaf))
+    }
+
+    fn vmx_capabilities(&self) -> Vec<(u32, u64)> {
+        match (self.inner.nested, self.inner.vcpus.first()) {
+            (Some(Nested { vmx: true, .. }), Some(v)) => {
+                (vmx::BASIC..=vmx::VMFUNC).filter_map(|m| v.msr(m).ok().map(|d| (m, d))).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn check_save(&self) -> Result<()> {
+        if self.inner.nested.is_some_and(|n| n.state_size == 0) {
+            bail!(
+                "live snapshots of a VM with nested virtualization need Linux 4.20 or newer \
+                 (KVM_CAP_NESTED_STATE); shut the VM down first"
+            );
+        }
+        Ok(())
     }
 
     fn interrupt(&self, irq: &Interrupt) -> Result<()> {
@@ -974,6 +1093,15 @@ impl HvVm for KvmVm {
         w.bytes(&format!("kvm-lapic:{vp}"), &v.get_bytes(sys::GET_LAPIC, sys::LAPIC_SIZE, "KVM_GET_LAPIC")?)?;
         w.bytes(&format!("kvm-events:{vp}"), &v.get_bytes(sys::GET_VCPU_EVENTS, sys::EVENTS_SIZE, "KVM_GET_VCPU_EVENTS")?)?;
         w.bytes(&format!("kvm-debugregs:{vp}"), &v.get_bytes(sys::GET_DEBUGREGS, sys::DEBUGREGS_SIZE, "KVM_GET_DEBUGREGS")?)?;
+        if let Some(n) = self.inner.nested {
+            let msrs: Vec<(u32, u64)> = if n.vmx {
+                vmx_capability_msrs().chain([MSR_FEATURE_CONTROL]).filter_map(|i| v.msr(i).ok().map(|d| (i, d))).collect()
+            } else {
+                SVM_MSRS.into_iter().filter_map(|i| v.msr(i).ok().map(|d| (i, d))).collect()
+            };
+            w.json(&format!("kvm-nested-msrs:{vp}"), &json!(msrs))?;
+            w.bytes(&format!("kvm-nested:{vp}"), &v.nested_state(n.state_size)?)?;
+        }
         w.json(&format!("kvm-cpu:{vp}"), &json!({ "msrs": msrs, "mp_state": v.mp_state()? }))?;
         if std::env::var_os("VC_TRACE_STATE").is_some() {
             eprintln!("[state] vCPU {vp}: {} MSRs, {}", msrs.len(), self.debug_cpu(vp));
@@ -987,8 +1115,24 @@ impl HvVm for KvmVm {
         let msrs: Vec<(u32, u64)> = serde_json::from_value(cpu["msrs"].clone())?;
         let mp_state: u32 = serde_json::from_value(cpu["mp_state"].clone())?;
         // The order follows what KVM needs: the APIC base (in the special
-        // registers) before the local APIC, the TSC deadline after it.
+        // registers) before the local APIC, the TSC deadline after it. The
+        // VMX capabilities can only change outside VMX operation; entering
+        // it (or the nested guest) needs them, IA32_FEATURE_CONTROL and
+        // CR4.VMXE/EFER.SVME, and replaces the general registers.
+        let nested = r.has(&format!("kvm-nested:{vp}"));
+        if nested {
+            let msrs: Vec<(u32, u64)> = serde_json::from_value(r.json(&format!("kvm-nested-msrs:{vp}"))?)?;
+            for &(index, data) in &msrs {
+                v.set_msr(index, data).map_err(|e| {
+                    crate::vmstate::CpuMismatch(format!("KVM refuses the nested virtualization state ({e:#}, value {data:#x})"))
+                })?;
+            }
+        }
         v.set_sregs(pod_from(&r.bytes(&format!("kvm-sregs:{vp}"))?)?)?;
+        if nested {
+            let state = r.bytes(&format!("kvm-nested:{vp}"))?;
+            v.set_bytes(sys::SET_NESTED_STATE, state.len(), &state, "KVM_SET_NESTED_STATE")?;
+        }
         v.set_regs(pod_from(&r.bytes(&format!("kvm-regs:{vp}"))?)?)?;
         v.set_bytes(sys::SET_XSAVE, self.inner.xsave_size, &r.bytes(&format!("kvm-xsave:{vp}"))?, "KVM_SET_XSAVE")?;
         v.set_bytes(sys::SET_XCRS, sys::XCRS_SIZE, &r.bytes(&format!("kvm-xcrs:{vp}"))?, "KVM_SET_XCRS")?;
@@ -1116,7 +1260,7 @@ impl HvVcpu for KvmVcpu {
                     // wait-for-SIPI
                     Some(libc::EINTR) | Some(libc::EAGAIN) => {
                         v.immediate_exit().store(0, Ordering::SeqCst);
-                        if self.vp == 0 && halted_for_good(v) {
+                        if self.vp == 0 && halted_for_good(v, inner.nested) {
                             return Ok(VcpuExit::Halted);
                         }
                         Ok(VcpuExit::Continue)
@@ -1134,10 +1278,13 @@ impl HvVcpu for KvmVcpu {
 
 /// HLT with interrupts disabled: only an NMI or INIT could wake the vCPU,
 /// which the device model never sends to the boot CPU (see
-/// [`spawn_halt_watch`]).
-fn halted_for_good(v: &VcpuFd) -> bool {
+/// [`spawn_halt_watch`]). A halted nested guest is different: interrupts
+/// wake its hypervisor whatever its own RFLAGS say.
+fn halted_for_good(v: &VcpuFd, nested: Option<Nested>) -> bool {
     const RFLAGS_IF: u64 = 1 << 9;
-    v.mp_state().is_ok_and(|s| s == sys::MP_STATE_HALTED) && v.regs().is_ok_and(|r| r.rflags & RFLAGS_IF == 0)
+    v.mp_state().is_ok_and(|s| s == sys::MP_STATE_HALTED)
+        && v.regs().is_ok_and(|r| r.rflags & RFLAGS_IF == 0)
+        && !nested.is_some_and(|n| v.in_nested_guest(n.state_size))
 }
 
 impl KvmVcpu {
@@ -1371,11 +1518,15 @@ mod tests {
             ]
         };
         let mut t = host();
-        apply_model(&mut t, CpuModel::Host);
+        apply_model(&mut t, CpuModel::Host, true);
         assert_eq!(t, host());
+        apply_model(&mut t, CpuModel::Host, false);
+        assert_eq!(lookup(&t, 1, 0)[2], !cpumodel::VMX_BIT, "no VT-x unless asked for");
+        assert_eq!(lookup(&t, 0x8000_0001, 0)[2], !cpumodel::SVM_BIT);
+        assert_eq!(lookup(&t, 7, 0), lookup(&host(), 7, 0));
 
         let mut v3 = host();
-        apply_model(&mut v3, CpuModel::X86_64V3);
+        apply_model(&mut v3, CpuModel::X86_64V3, false);
         assert_eq!(lookup(&v3, 0xD, 0), [0x7, 832, 832, 0]);
         assert_eq!(lookup(&v3, 0xD, 1), [1, 0, 0, 0]);
         assert_eq!(lookup(&v3, 0xD, 5), [0; 4]);
@@ -1385,13 +1536,21 @@ mod tests {
         assert_eq!(lookup(&v3, 1, 7), lookup(&v3, 1, 0), "leaf 1 has no subleaves");
 
         let mut v4 = host();
-        apply_model(&mut v4, CpuModel::X86_64V4);
+        apply_model(&mut v4, CpuModel::X86_64V4, false);
         assert_eq!(lookup(&v4, 0xD, 0), [0xE7, 2688, 2688, 0]);
 
         let mut v2 = host();
-        apply_model(&mut v2, CpuModel::X86_64V2);
+        apply_model(&mut v2, CpuModel::X86_64V2, true);
+        assert_ne!(lookup(&v2, 1, 0)[2] & cpumodel::VMX_BIT, 0, "nesting works with every model");
         assert_eq!(lookup(&v2, 0xD, 0), [0; 4], "no XSAVE: XSETBV and KVM_SET_XSAVE take x87/SSE only");
         assert_eq!(lookup(&v2, 1, 0)[2] & (1 << 26 | 1 << 28), 0);
+    }
+
+    #[test]
+    fn restored_vmx_msrs_leave_out_what_kvm_derives() {
+        let msrs: Vec<u32> = vmx_capability_msrs().collect();
+        assert_eq!(msrs, [0x480, 0x485, 0x486, 0x488, 0x48A, 0x48B, 0x48C, 0x48D, 0x48E, 0x48F, 0x490, 0x491]);
+        assert_eq!((sys::GET_NESTED_STATE, sys::SET_NESTED_STATE), (0xC080_AEBE, 0x4080_AEBF));
     }
 
     #[test]

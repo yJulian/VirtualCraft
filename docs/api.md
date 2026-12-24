@@ -155,7 +155,7 @@ secrets**; `config.vnc.password_set` tells whether a VNC password exists),
 from starting).
 
 ### `vm.create` (job)
-`{name, os?, cpus?, memory_mib?, disk_size?, disk_format?, iso?, kernel?, initrd?, cmdline?, firmware?, headless?, backend?, gpu?, cpu_model?, cpu_pinning?, video?, accel3d?, monitors?, tpm?, network?, network_name?, forwards?, wait?}`
+`{name, os?, cpus?, memory_mib?, disk_size?, disk_format?, iso?, kernel?, initrd?, cmdline?, firmware?, headless?, backend?, gpu?, cpu_model?, cpu_pinning?, nested?, video?, accel3d?, monitors?, tpm?, network?, network_name?, forwards?, wait?}`
 
 Defaults are those of `virtualcraft-cli create`. `disk_size` is bytes or a
 string such as `"32G"` (0: no disk; default 16 GiB, VHDX). `forwards` is a list of
@@ -166,7 +166,7 @@ always created in the library's VM directory. Result of the job:
 
 ### `vm.update`
 `{vm, set:{…}}` → `{vm: VM, notes, warning}`. `set` may contain: `name, cpus,
-cpu_model, cpu_pinning, memory_mib, iso, no_iso, kernel, initrd, cmdline,
+cpu_model, cpu_pinning, nested, memory_mib, iso, no_iso, kernel, initrd, cmdline,
 backend, gpu, video, accel3d, monitors, tpm, audio_input, enlightenments,
 secure_boot, balloon, balloon_auto, balloon_min_mib, headless, graphical,
 network, network_name, vnc, vnc_listen, vnc_port, vnc_password (write-only),

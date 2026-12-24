@@ -16,6 +16,12 @@
 //! on masked features behind CPUID's back: WHPX through the partition's
 //! processor features, KVM because `KVM_SET_CPUID2` limits XCR0 and CR4.
 //!
+//! Nested virtualization is a setting of its own, orthogonal to the models:
+//! VT-x and AMD-V are hidden by every model (`host` included) and shown by
+//! every model once the VM asks for them ([`apply_nested`]). What the nested
+//! hypervisor can use beyond CPUID (the VMX capability MSRs) is the host's
+//! and part of the fingerprint.
+//!
 //! Saved states carry a [`CpuFingerprint`] of the exposed feature set; a
 //! state restores on any host of the same vendor whose feature set for the
 //! model contains it ([`compatible`]).
@@ -31,6 +37,12 @@ pub const EDX: usize = 3;
 const REG_NAMES: [&str; 4] = ["EAX", "EBX", "ECX", "EDX"];
 
 pub const EXT_FEATURES: u32 = 0x8000_0001;
+/// AMD's SVM revision and features.
+pub const SVM_FEATURES: u32 = 0x8000_000A;
+/// VT-x: leaf 1 ECX bit 5.
+pub const VMX_BIT: u32 = 1 << 5;
+/// AMD-V: leaf 0x8000_0001 ECX bit 2.
+pub const SVM_BIT: u32 = 1 << 2;
 
 /// One CPUID feature bit (names as in Linux's `/proc/cpuinfo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +190,7 @@ const OTHER_NAMES: &[Feature] = &[
     f("xgetbv1", 0xD, 1, EAX, 2),
     f("xsaves", 0xD, 1, EAX, 3),
     f("xfd", 0xD, 1, EAX, 4),
+    f("svm", EXT_FEATURES, 0, ECX, 2),
     f("sse4a", EXT_FEATURES, 0, ECX, 6),
     f("3dnowprefetch", EXT_FEATURES, 0, ECX, 8),
     f("xop", EXT_FEATURES, 0, ECX, 11),
@@ -295,6 +308,74 @@ pub fn mask(model: CpuModel, leaf: u32, subleaf: u32, host: [u32; 4]) -> [u32; 4
     })
 }
 
+/// Shows VT-x/AMD-V as the host offers it (`on`), or hides it, in the
+/// result a CPU model gives for a leaf (`masked`).
+pub fn apply_nested(on: bool, leaf: u32, host: [u32; 4], mut masked: [u32; 4]) -> [u32; 4] {
+    let bit = match leaf {
+        1 => VMX_BIT,
+        EXT_FEATURES => SVM_BIT,
+        SVM_FEATURES if !on => return [0; 4],
+        _ => return masked,
+    };
+    masked[ECX] &= !bit;
+    if on {
+        masked[ECX] |= host[ECX] & bit;
+    }
+    masked
+}
+
+/// Whether a guest sees VT-x or AMD-V.
+pub fn shows_nested(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> bool {
+    cpuid(1, 0)[ECX] & VMX_BIT != 0 || cpuid(EXT_FEATURES, 0)[ECX] & SVM_BIT != 0
+}
+
+/// VMX capability MSRs (`IA32_VMX_*`).
+pub mod vmx {
+    pub const BASIC: u32 = 0x480;
+    pub const PINBASED_CTLS: u32 = 0x481;
+    pub const ENTRY_CTLS: u32 = 0x484;
+    pub const MISC: u32 = 0x485;
+    pub const CR0_FIXED0: u32 = 0x486;
+    pub const CR0_FIXED1: u32 = 0x487;
+    pub const CR4_FIXED0: u32 = 0x488;
+    pub const CR4_FIXED1: u32 = 0x489;
+    pub const VMCS_ENUM: u32 = 0x48A;
+    pub const PROCBASED_CTLS2: u32 = 0x48B;
+    pub const EPT_VPID_CAP: u32 = 0x48C;
+    pub const TRUE_PINBASED_CTLS: u32 = 0x48D;
+    pub const TRUE_ENTRY_CTLS: u32 = 0x490;
+    pub const VMFUNC: u32 = 0x491;
+
+    /// What a nested hypervisor gets, e.g. `VT-x with EPT, unrestricted guest`.
+    pub fn summary(procbased_ctls2: u64) -> String {
+        let on = |bit: u32| procbased_ctls2 >> (32 + bit) & 1 != 0;
+        let names: Vec<&str> =
+            [(1, "EPT"), (5, "VPID"), (7, "unrestricted guest")].iter().filter(|f| on(f.0)).map(|f| f.1).collect();
+        if names.is_empty() {
+            "VT-x without EPT".into()
+        } else {
+            format!("VT-x with {}", names.join(", "))
+        }
+    }
+
+    /// Whether a hypervisor that read `saved` from a capability MSR can go
+    /// on with `now`: nothing it may rely on is gone, nothing new is forced.
+    pub fn covers(msr: u32, saved: u64, now: u64) -> bool {
+        let subset = |a: u64, b: u64| a & !b == 0;
+        match msr {
+            // Low half: controls that must be 1; high half: those that may be.
+            PINBASED_CTLS..=ENTRY_CTLS | PROCBASED_CTLS2 | TRUE_PINBASED_CTLS..=TRUE_ENTRY_CTLS => {
+                subset(now & 0xFFFF_FFFF, saved) && subset(saved >> 32, now >> 32)
+            }
+            CR0_FIXED0 | CR4_FIXED0 => subset(now, saved),
+            CR0_FIXED1 | CR4_FIXED1 | EPT_VPID_CAP | VMFUNC => subset(saved, now),
+            VMCS_ENUM => saved <= now,
+            // VMCS revision and size, timer rate, list limits.
+            _ => saved == now,
+        }
+    }
+}
+
 /// The largest XSAVE area (standard format) for the components in `xcr0`,
 /// from their leaf 0xD subleaves (size in EAX, offset in EBX).
 pub fn xsave_max_size(xcr0: u64, component: impl Fn(u32) -> [u32; 4]) -> u32 {
@@ -338,6 +419,18 @@ pub struct CpuFingerprint {
     pub vendor: String,
     /// `[leaf, subleaf, eax, ebx, ecx, edx]`.
     pub leaves: Vec<[u32; 6]>,
+    /// VMX capability MSRs a nested hypervisor saw (`[index, value]`); empty
+    /// without nested virtualization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vmx: Vec<(u32, u64)>,
+}
+
+impl CpuFingerprint {
+    /// The guest saw VT-x or AMD-V.
+    pub fn nested(&self) -> bool {
+        let get = |leaf, _| self.leaves.iter().find(|l| l[0] == leaf).map_or([0; 4], |l| [l[2], l[3], l[4], l[5]]);
+        shows_nested(get)
+    }
 }
 
 /// Vendor string of leaf 0.
@@ -348,9 +441,12 @@ pub fn vendor(leaf0: [u32; 4]) -> String {
 
 /// The fingerprint of what `cpuid` (the guest's view) returns.
 pub fn fingerprint(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> CpuFingerprint {
+    let svm = (cpuid(EXT_FEATURES, 0)[ECX] & SVM_BIT != 0).then_some((SVM_FEATURES, 0));
     let leaves = FINGERPRINT_LEAVES
         .iter()
-        .map(|&(leaf, subleaf)| {
+        .copied()
+        .chain(svm)
+        .map(|(leaf, subleaf)| {
             let mut r = cpuid(leaf, subleaf);
             match (leaf, subleaf) {
                 (1, _) => {
@@ -371,12 +467,16 @@ pub fn fingerprint(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> CpuFingerprint {
                     r[EAX] = 0;
                     r[EBX] = 0;
                 }
+                (SVM_FEATURES, _) => {
+                    r[EAX] = 0; // revision
+                    r[EBX] = 0; // number of ASIDs
+                }
                 _ => {}
             }
             [leaf, subleaf, r[0], r[1], r[2], r[3]]
         })
         .collect();
-    CpuFingerprint { vendor: vendor(cpuid(0, 0)), leaves }
+    CpuFingerprint { vendor: vendor(cpuid(0, 0)), leaves, vmx: Vec::new() }
 }
 
 fn feature_name(leaf: u32, subleaf: u32, reg: usize, bit: u32) -> String {
@@ -412,6 +512,18 @@ pub fn compatible(saved: &CpuFingerprint, now: &CpuFingerprint) -> Result<(), St
         }
     }
     if lacking.is_empty() {
+        // A nested hypervisor read these once; it may be running guests.
+        for &(msr, value) in &saved.vmx {
+            let Some(&(_, here)) = now.vmx.iter().find(|m| m.0 == msr) else {
+                return Err(format!("this host lacks the VMX capability MSR {msr:#x} the saved state's nested hypervisor uses"));
+            };
+            if !vmx::covers(msr, value, here) {
+                return Err(format!(
+                    "this host's VT-x differs from what the saved state's nested hypervisor uses \
+                     (MSR {msr:#x}: {value:#x} saved, {here:#x} here)"
+                ));
+            }
+        }
         Ok(())
     } else {
         Err(format!("this host lacks CPU features the saved state uses: {}", lacking.join(", ")))
@@ -553,6 +665,72 @@ mod tests {
             assert_eq!(cpuid(1, 0)[EAX], u32::MAX);
             assert_eq!(cpuid(7, 0)[EAX], u32::MAX);
         }
+    }
+
+    #[test]
+    fn nested_virtualization_is_orthogonal_to_the_models() {
+        for model in CpuModel::ALL {
+            for (leaf, bit) in [(1, VMX_BIT), (EXT_FEATURES, SVM_BIT)] {
+                let host = everything(leaf, 0);
+                let model_view = mask(*model, leaf, 0, host);
+                let off = apply_nested(false, leaf, host, model_view);
+                let on = apply_nested(true, leaf, host, model_view);
+                assert_eq!(off[ECX] & bit, 0, "{model:?} hides it by default");
+                assert_eq!(on[ECX], off[ECX] | bit, "{model:?} shows only this bit on top");
+                // Never more than the host has.
+                assert_eq!(apply_nested(true, leaf, [0; 4], model_view)[ECX] & bit, 0);
+            }
+            let svm = everything(SVM_FEATURES, 0);
+            assert_eq!(apply_nested(false, SVM_FEATURES, svm, svm), [0; 4]);
+            assert_eq!(apply_nested(true, SVM_FEATURES, svm, svm), svm);
+            assert_eq!(apply_nested(false, 7, everything(7, 0), everything(7, 0)), everything(7, 0));
+        }
+    }
+
+    #[test]
+    fn fingerprints_cover_what_a_nested_hypervisor_uses() {
+        let view = |on: bool| {
+            move |l: u32, s: u32| {
+                let mut host = everything(l, s);
+                if l == EXT_FEATURES {
+                    host[ECX] &= !SVM_BIT; // Intel
+                }
+                apply_nested(on, l, host, mask(CpuModel::X86_64V3, l, s, host))
+            }
+        };
+        let off = fingerprint(view(false));
+        let mut on = fingerprint(view(true));
+        assert!(!off.nested() && on.nested());
+        assert!(!serde_json::to_string(&off).unwrap().contains("vmx"), "unchanged without nesting");
+        // VT-x may appear, but not go away under a running guest.
+        assert!(compatible(&off, &on).is_ok());
+        assert!(compatible(&on, &off).unwrap_err().contains("vmx"));
+
+        on.vmx = vec![(vmx::BASIC, 7), (vmx::PROCBASED_CTLS2, 0b0110 << 32), (vmx::CR4_FIXED0, 0x2000)];
+        assert!(compatible(&on, &on).is_ok());
+        let json = serde_json::to_value(&on).unwrap();
+        assert_eq!(serde_json::from_value::<CpuFingerprint>(json).unwrap(), on);
+        let with = |i: usize, v: u64| {
+            let mut f = on.clone();
+            f.vmx[i].1 = v;
+            f
+        };
+        assert!(compatible(&on, &with(1, 0b1110 << 32)).is_ok(), "more controls allowed");
+        assert!(compatible(&on, &with(1, 0b0010 << 32)).unwrap_err().contains("0x48b"), "one control gone");
+        assert!(compatible(&on, &with(1, 0b0110 << 32 | 1)).is_err(), "a control became mandatory");
+        assert!(compatible(&on, &with(0, 8)).is_err(), "other VMCS revision");
+        assert!(compatible(&on, &with(2, 0x2001)).is_err());
+        let mut none = on.clone();
+        none.vmx.clear();
+        assert!(compatible(&on, &none).is_err());
+        // States from before the setting recorded no MSRs.
+        assert!(compatible(&none, &on).is_ok());
+
+        // AMD: the SVM features are a CPUID leaf.
+        let amd = fingerprint(|l, s| if l == 1 { [0; 4] } else { everything(l, s) });
+        assert!(amd.nested());
+        assert_eq!(amd.leaves.last().unwrap()[0], SVM_FEATURES);
+        assert_eq!(vmx::summary(0xA2 << 32), "VT-x with EPT, VPID, unrestricted guest");
     }
 
     #[test]

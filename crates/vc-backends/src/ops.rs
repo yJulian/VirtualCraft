@@ -53,6 +53,11 @@ pub fn check_cpu_settings(cfg: &VmConfig, notes: &mut Vec<String>) -> Result<()>
             ));
         }
     }
+    if cfg.hardware.nested {
+        if let Err(e) = crate::nested_support() {
+            notes.push(format!("warning: nested virtualization is not possible on this host: {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -79,6 +84,7 @@ pub struct CreateSpec {
     pub cpus: Option<u32>,
     pub cpu_model: Option<CpuModel>,
     pub cpu_pinning: Option<CpuPinning>,
+    pub nested: bool,
     pub memory_mib: Option<u64>,
     /// Size of the new disk in bytes (`None`: 16 GiB, 0: no disk).
     pub disk_size: Option<u64>,
@@ -143,6 +149,7 @@ pub fn create_vm(lib: &mut Library, backends: &Backends, a: &CreateSpec) -> Resu
     if let Some(p) = &a.cpu_pinning {
         cfg.hardware.cpu_pinning = p.clone();
     }
+    cfg.hardware.nested = a.nested;
     check_cpu_settings(&cfg, &mut notes)?;
     if let Some(v) = a.video {
         cfg.display.adapter = v;
@@ -218,6 +225,7 @@ pub struct VmPatch {
     pub cpus: Option<u32>,
     pub cpu_model: Option<CpuModel>,
     pub cpu_pinning: Option<CpuPinning>,
+    pub nested: Option<bool>,
     pub memory_mib: Option<u64>,
     pub iso: Option<PathBuf>,
     pub no_iso: bool,
@@ -263,6 +271,7 @@ impl VmPatch {
         self.name.is_none()
             && self.cpus.is_none()
             && self.cpu_model.is_none()
+            && self.nested.is_none()
             && self.cpu_pinning.is_none()
             && self.memory_mib.is_none()
             && self.iso.is_none()
@@ -406,7 +415,10 @@ pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<P
     if let Some(p) = &a.cpu_pinning {
         c.hardware.cpu_pinning = p.clone();
     }
-    if a.cpu_model.is_some() || a.cpu_pinning.is_some() || a.cpus.is_some() {
+    if let Some(on) = a.nested {
+        c.hardware.nested = on;
+    }
+    if a.cpu_model.is_some() || a.cpu_pinning.is_some() || a.cpus.is_some() || a.nested.is_some() {
         check_cpu_settings(c, &mut out.notes)?;
     }
     if let Some(on) = a.secure_boot {

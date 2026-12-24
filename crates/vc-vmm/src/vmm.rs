@@ -312,6 +312,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink, tpm_k
         audio_input: cfg.hardware.audio_input,
         enlightenments: cfg.hardware.enlightenments,
         cpu_model: cfg.hardware.cpu_model,
+        nested: cfg.hardware.nested,
         cpu_pinning: crate::pinning::plan(&cfg.hardware.cpu_pinning, cfg.hardware.cpus.max(1))?,
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         balloon: cfg.hardware.balloon.then_some(cfg.hardware.free_page_reporting),
@@ -409,9 +410,9 @@ pub fn run(args: VmmArgs) -> Result<()> {
         let bundle = VmBundle::open(&args.bundle).unwrap_or(bundle.clone());
         let mut spec = build_spec(&bundle, sink.clone(), args.tpm_key.as_ref())?;
         if let Some(path) = &resume {
-            // The guest continues on the processor model it was saved with.
-            match crate::vmstate::SavedCpu::read(path) {
-                Ok(cpu) if cpu.model != spec.cpu_model => {
+            // The guest continues on the processor it was saved with.
+            if let Ok(cpu) = crate::vmstate::SavedCpu::read(path) {
+                if cpu.model != spec.cpu_model {
                     eprintln!(
                         "CPU model {} of the saved state (the VM is set to {} for its next boot)",
                         cpu.model.id(),
@@ -419,7 +420,15 @@ pub fn run(args: VmmArgs) -> Result<()> {
                     );
                     spec.cpu_model = cpu.model;
                 }
-                _ => {}
+                if cpu.nested != spec.nested {
+                    let state = |on| if on { "on" } else { "off" };
+                    eprintln!(
+                        "Nested virtualization {} as in the saved state (the VM is set to {} for its next boot)",
+                        state(cpu.nested),
+                        state(spec.nested)
+                    );
+                    spec.nested = cpu.nested;
+                }
             }
         }
         let mut vm = Vm::new(&spec)?;
