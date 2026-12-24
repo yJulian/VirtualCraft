@@ -539,6 +539,14 @@ enum DiskCommand {
     },
     /// Merges a differencing chain into a standalone dynamic VHDX
     Flatten { source: PathBuf, output: PathBuf },
+    /// Imports a qcow2 image as a sparse VHDX or RAW file (backing files, external data and encryption are refused)
+    ImportQcow2 {
+        source: PathBuf,
+        output: PathBuf,
+        /// Write a RAW image instead of a VHDX
+        #[arg(long)]
+        raw: bool,
+    },
 }
 
 /// What a `disk` tool command works on.
@@ -1407,6 +1415,12 @@ fn run(cli: Cli) -> Result<()> {
             DiskCommand::Compact { target, index } => disk_tool(&lib, &target, index, vc_core::disktools::DiskOp::Compact, None)?,
             DiskCommand::Convert { target, index, to, output } => {
                 disk_tool(&lib, &target, index, vc_core::disktools::DiskOp::Convert { to }, output)?
+            }
+            DiskCommand::ImportQcow2 { source, output, raw } => {
+                let target = if raw { vc_disk::tools::ImportTarget::Raw } else { vc_disk::tools::ImportTarget::Vhdx };
+                vc_disk::tools::import_qcow2(&source, &output, target, &mut progress_printer("Importing"))?;
+                eprintln!();
+                println!("{} written.", output.display());
             }
             DiskCommand::Flatten { source, output } => {
                 vc_disk::tools::flatten(&source, &output, &mut progress_printer("Flattening"))?;
