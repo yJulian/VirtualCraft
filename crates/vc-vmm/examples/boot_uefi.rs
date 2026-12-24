@@ -289,6 +289,8 @@ fn main() -> anyhow::Result<()> {
             audio: env("VC_AUDIO").is_some(),
             audio_input: env("VC_AUDIO_INPUT").is_some(),
             enlightenments: env("VC_ENLIGHTENMENTS").is_some(),
+            cpu_model: env("VC_CPU_MODEL").map_or(Ok(Default::default()), |m| m.parse()).map_err(anyhow::Error::msg)?,
+            cpu_pinning: None,
             usb_xhci: false,
             // VC_BALLOON=1: virtio-balloon with free page reporting, 0: balloon only
             balloon: env("VC_BALLOON").map(|v| v != "0"),

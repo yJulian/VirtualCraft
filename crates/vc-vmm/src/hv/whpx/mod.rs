@@ -9,6 +9,7 @@
 //! Hyper-V enlightenments ([`hyperv`]) are the partition's synthetic
 //! processor features: the Windows hypervisor implements them itself.
 
+pub mod features;
 pub mod partition;
 pub mod sys;
 
@@ -20,6 +21,7 @@ use serde_json::json;
 
 use self::partition::{Partition, PartitionOptions};
 use self::sys::{exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
+use super::cpumodel::{self, CpuModel, CpuidTable};
 use super::hyperv::{self, HvFeatures};
 use super::{
     BackdoorRegs, CpuidChange, CpuidPatch, DeliveryMode, ExitHandler, HvProbe, HvVcpu, HvVm, Hypervisor, Interrupt,
@@ -37,6 +39,7 @@ impl Hypervisor for Whpx {
 
     fn create_vm(&self, opts: &VmOptions) -> Result<Arc<dyn HvVm>> {
         let mut cpuid = opts.cpuid.clone();
+        let processor_features = model_features(opts.cpu_model)?;
         let synthetic = if opts.enlightenments {
             let bank = sys::api().ok().map_or(0, supported_synthetic_features) & WANTED_SYNTHETIC;
             if bank & sys::synthetic::HV1 == 0 {
@@ -49,11 +52,11 @@ impl Hypervisor for Whpx {
         };
         // x2APIC emulation where the host has it; older hosts refuse the
         // mode, then the partition is built again with xAPIC.
-        let (partition, x2apic) = match create_partition(opts, &cpuid, synthetic, true) {
+        let (partition, x2apic) = match create_partition(opts, &cpuid, synthetic, processor_features, true) {
             Ok(p) => (p, true),
             Err(e) if opts.cpus <= super::MAX_XAPIC_VCPUS => {
                 eprintln!("WHPX: no x2APIC emulation ({e:#}), using xAPIC");
-                (create_partition(opts, &cpuid, synthetic, false)?, false)
+                (create_partition(opts, &cpuid, synthetic, processor_features, false)?, false)
             }
             Err(e) => return Err(e.context(format!("{} vCPUs need the x2APIC emulation", opts.cpus))),
         };
@@ -62,8 +65,61 @@ impl Hypervisor for Whpx {
             partition.create_vcpu(vp)?;
         }
         cpuid.push(super::x2apic_cpuid(x2apic));
-        Ok(Arc::new(WhpxVm { partition, cpuid: cpuid.into(), x2apic, enlightened: synthetic != 0 }))
+        Ok(Arc::new(WhpxVm {
+            partition,
+            cpuid: cpuid.into(),
+            x2apic,
+            enlightened: synthetic != 0,
+            model: opts.cpu_model,
+        }))
     }
+
+    fn host_cpuid(&self) -> Result<CpuidTable> {
+        // A scratch partition with one vCPU and all features asks the
+        // hypervisor what a guest would see.
+        let p = Partition::new(&PartitionOptions {
+            cpus: 1,
+            local_apic: None,
+            extended_exits: 0,
+            exception_bitmap: 0,
+            cpuid_exit_leaves: Vec::new(),
+            synthetic_features: 0,
+            processor_features: None,
+        })?;
+        p.create_vcpu(0)?;
+        let leaves = cpumodel::HOST_LEAVES.iter().copied().chain((2..19).map(|i| (0xD, i)));
+        let mut entries = Vec::new();
+        for (leaf, subleaf) in leaves {
+            if !entries.iter().any(|e: &(u32, u32, [u32; 4])| e.0 == leaf && e.1 == subleaf) {
+                entries.push((leaf, subleaf, p.cpuid_output(0, leaf, subleaf)?));
+            }
+        }
+        Ok(CpuidTable { entries })
+    }
+}
+
+/// The partition's processor features for a CPU model (`None`: the
+/// host's, as without a model).
+fn model_features(model: CpuModel) -> Result<Option<(sys::ProcessorFeaturesBanks, u64)>> {
+    if model.is_host() {
+        return Ok(None);
+    }
+    let api = sys::api().map_err(anyhow::Error::msg)?;
+    let mut banks = sys::ProcessorFeaturesBanks { banks_count: 2, ..Default::default() };
+    let mut written = 0u32;
+    // SAFETY: buffer of the documented size with BanksCount filled in.
+    let hr = unsafe {
+        (api.get_capability)(
+            sys::capability::PROCESSOR_FEATURES_BANKS,
+            &mut banks as *mut _ as *mut c_void,
+            std::mem::size_of::<sys::ProcessorFeaturesBanks>() as u32,
+            &mut written,
+        )
+    };
+    sys::check(hr, "WHvGetCapability(ProcessorFeaturesBanks)").context("CPU models need Windows 10 2004 or later")?;
+    let xsave = capability::<u64>(api, sys::capability::PROCESSOR_XSAVE_FEATURES).unwrap_or(0);
+    let ([bank0, bank1], xsave) = features::for_model(model, [banks.bank0, banks.bank1], xsave);
+    Ok(Some((sys::ProcessorFeaturesBanks { banks_count: 2, reserved: 0, bank0, bank1 }, xsave)))
 }
 
 /// The Hyper-V interfaces a VM asks the Windows hypervisor for. Not
@@ -147,8 +203,16 @@ fn recommendations(bank: u64) -> CpuidPatch {
     }
 }
 
-fn create_partition(opts: &VmOptions, cpuid: &[CpuidPatch], synthetic: u64, x2apic: bool) -> Result<Partition> {
-    let mut cpuid_exit_leaves: Vec<u32> = cpuid.iter().map(|p| p.leaf).chain([1]).collect();
+fn create_partition(
+    opts: &VmOptions,
+    cpuid: &[CpuidPatch],
+    synthetic: u64,
+    processor_features: Option<(sys::ProcessorFeaturesBanks, u64)>,
+    x2apic: bool,
+) -> Result<Partition> {
+    let model_leaves = if opts.cpu_model.is_host() { &[][..] } else { features::MASKED_LEAVES };
+    let mut cpuid_exit_leaves: Vec<u32> =
+        cpuid.iter().map(|p| p.leaf).chain([1]).chain(model_leaves.iter().copied()).collect();
     cpuid_exit_leaves.sort_unstable();
     cpuid_exit_leaves.dedup();
     Partition::new(&PartitionOptions {
@@ -160,6 +224,7 @@ fn create_partition(opts: &VmOptions, cpuid: &[CpuidPatch], synthetic: u64, x2ap
         exception_bitmap: 1 << sys::VECTOR_GP,
         cpuid_exit_leaves,
         synthetic_features: synthetic,
+        processor_features,
     })
 }
 
@@ -218,6 +283,7 @@ struct WhpxVm {
     x2apic: bool,
     /// The partition has Hyper-V synthetic processor features.
     enlightened: bool,
+    model: CpuModel,
 }
 
 /// Synthetic registers of an enlightened vCPU, in restore order (guest OS
@@ -354,6 +420,11 @@ impl HvVm for WhpxVm {
         self.x2apic
     }
 
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> Result<[u32; 4]> {
+        let host = self.partition.cpuid_output(0, leaf, subleaf)?;
+        Ok(guest_cpuid(self.model, &self.cpuid, leaf, subleaf, host))
+    }
+
     fn interrupt(&self, irq: &Interrupt) -> Result<()> {
         // WHV_INTERRUPT_TYPE (the destination is a full 32-bit APIC ID)
         let kind = match irq.mode {
@@ -378,6 +449,8 @@ impl HvVm for WhpxVm {
         let p = &self.partition;
         let regs: Vec<(u32, u64, u64)> = SAVED_REGISTERS
             .iter()
+            // Without XSAVE (CPU model x86-64-v2) XCR0 reads as 1 but cannot be set.
+            .filter(|&&name| name != reg::XCR0 || cpumodel::xcr0_mask(self.model) != 0)
             .filter_map(|&name| p.get_register(vp, name).ok().map(|v| (name, v.low, v.high)))
             .collect();
         if std::env::var_os("VC_TRACE_STATE").is_some() {
@@ -490,6 +563,7 @@ impl HvVm for WhpxVm {
             partition: self.partition.clone(),
             cpuid: self.cpuid.clone(),
             vp,
+            model: self.model,
             exit: RunVpExitContext::default(),
             pic: PicDelivery::default(),
             trace: trace_limit(),
@@ -507,6 +581,7 @@ const VMWARE_MAGIC: u64 = 0x564D_5868;
 struct WhpxVcpu {
     partition: Arc<Partition>,
     cpuid: Arc<[CpuidPatch]>,
+    model: CpuModel,
     vp: u32,
     emulator: Emulator,
     exit: RunVpExitContext,
@@ -549,7 +624,7 @@ impl HvVcpu for WhpxVcpu {
             exit_reason::MEMORY_ACCESS => {
                 emulate(&self.emulator, &mut EmuContext { partition: p, vp, exits }, exit, false)?
             }
-            exit_reason::X64_CPUID => handle_cpuid(p, vp, &self.cpuid, exit)?,
+            exit_reason::X64_CPUID => handle_cpuid(p, vp, self.model, &self.cpuid, exit)?,
             exit_reason::EXCEPTION => handle_exception(p, vp, exits, exit)?,
             exit_reason::X64_MSR_ACCESS => {
                 // Unknown MSRs read as 0, writes are ignored.
@@ -731,11 +806,17 @@ fn handle_exception(p: &Partition, vp: u32, exits: &dyn ExitHandler, exit: &RunV
     p.set_register(vp, reg::PENDING_INTERRUPTION, sys::pending_exception(e.exception_type, error_code))
 }
 
-fn handle_cpuid(p: &Partition, vp: u32, patches: &[CpuidPatch], exit: &RunVpExitContext) -> Result<()> {
+/// The guest's CPUID result from the hypervisor's: the CPU model's mask,
+/// then every change of the leaf in order (the VMM's, then the backend's own).
+fn guest_cpuid(model: CpuModel, patches: &[CpuidPatch], leaf: u32, subleaf: u32, host: [u32; 4]) -> [u32; 4] {
+    let masked = cpumodel::mask(model, leaf, subleaf, host);
+    patches.iter().filter(|patch| patch.leaf == leaf).fold(masked, |r, patch| patch.change.apply(r))
+}
+
+fn handle_cpuid(p: &Partition, vp: u32, model: CpuModel, patches: &[CpuidPatch], exit: &RunVpExitContext) -> Result<()> {
     let c = *exit.cpuid();
     let host = [c.default_result_rax, c.default_result_rbx, c.default_result_rcx, c.default_result_rdx].map(|v| v as u32);
-    // Every change of the leaf, in order (the VMM's, then the backend's own).
-    let result = patches.iter().filter(|patch| patch.leaf == c.rax as u32).fold(host, |r, patch| patch.change.apply(r));
+    let result = guest_cpuid(model, patches, c.rax as u32, c.rcx as u32, host);
     p.set_registers(
         vp,
         &[reg::RAX, reg::RBX, reg::RCX, reg::RDX, reg::RIP],

@@ -220,6 +220,145 @@ labeled_enum! {
     default = None
 }
 
+labeled_enum! {
+    /// The processor a VM sees (native VMM): the host's own feature set or a
+    /// baseline of the x86-64 psABI microarchitecture levels, which hides
+    /// newer features so that live snapshots restore on other hosts with
+    /// the same processor vendor.
+    pub enum CpuModel {
+        Host => ("host", "Host (all features of this processor)") | "max" | "passthrough",
+        X86_64V2 => ("x86-64-v2", "x86-64-v2 (SSE4.2, POPCNT; most portable)"),
+        X86_64V3 => ("x86-64-v3", "x86-64-v3 (AVX2, BMI2, FMA)"),
+        X86_64V4 => ("x86-64-v4", "x86-64-v4 (AVX-512)"),
+    }
+    default = Host
+}
+
+impl CpuModel {
+    pub fn is_host(&self) -> bool {
+        *self == CpuModel::Host
+    }
+}
+
+/// Which host logical processors run the vCPUs (native VMM).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CpuPinning {
+    /// The host scheduler decides (default).
+    #[default]
+    Off,
+    /// One host logical processor per vCPU, picked by the VMM: separate
+    /// cores first, SMT siblings last.
+    Auto,
+    /// Host logical processor of each vCPU, in vCPU order (numbered across
+    /// all processor groups on Windows).
+    Cpus(Vec<u32>),
+}
+
+impl CpuPinning {
+    pub fn is_off(&self) -> bool {
+        *self == CpuPinning::Off
+    }
+
+    /// Parses `off`, `auto` or a list such as `0,2,4,6` or `0-3,8-11`.
+    pub fn parse(s: &str) -> Result<CpuPinning, String> {
+        let s = s.trim();
+        match s.to_ascii_lowercase().as_str() {
+            "" | "off" | "none" => return Ok(CpuPinning::Off),
+            "auto" => return Ok(CpuPinning::Auto),
+            _ => {}
+        }
+        let mut cpus = Vec::new();
+        for part in s.split(',').map(str::trim) {
+            let num = |t: &str| t.trim().parse::<u32>().map_err(|_| format!("'{}' is not a host CPU number", t.trim()));
+            match part.split_once('-') {
+                Some((a, b)) => {
+                    let (a, b) = (num(a)?, num(b)?);
+                    if a > b || b - a >= MAX_CPUS {
+                        return Err(format!("invalid range '{part}'"));
+                    }
+                    cpus.extend(a..=b);
+                }
+                None => cpus.push(num(part)?),
+            }
+            if cpus.len() > MAX_CPUS as usize {
+                return Err(format!("more than {MAX_CPUS} host CPUs listed"));
+            }
+        }
+        Ok(CpuPinning::Cpus(cpus))
+    }
+
+    /// Checks the pinning against the VM's vCPU count and the number of
+    /// host logical processors.
+    pub fn validate(&self, vcpus: u32, host_cpus: u32) -> Result<(), String> {
+        match self {
+            CpuPinning::Off => Ok(()),
+            CpuPinning::Auto if vcpus > host_cpus => {
+                Err(format!("{vcpus} vCPUs cannot be pinned to {host_cpus} host logical processors"))
+            }
+            CpuPinning::Auto => Ok(()),
+            CpuPinning::Cpus(list) => {
+                if list.len() != vcpus as usize {
+                    return Err(format!("{} host CPUs listed for {vcpus} vCPUs (one per vCPU)", list.len()));
+                }
+                if let Some(c) = list.iter().find(|&&c| c >= host_cpus) {
+                    return Err(format!(
+                        "host CPU {c} does not exist (this host has 0 to {})",
+                        host_cpus.saturating_sub(1)
+                    ));
+                }
+                let mut sorted = list.clone();
+                sorted.sort_unstable();
+                if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
+                    return Err(format!("host CPU {} is listed twice", w[0]));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for CpuPinning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CpuPinning::Off => f.write_str("off"),
+            CpuPinning::Auto => f.write_str("auto"),
+            CpuPinning::Cpus(l) => f.write_str(&l.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")),
+        }
+    }
+}
+
+impl std::str::FromStr for CpuPinning {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        CpuPinning::parse(s)
+    }
+}
+
+/// `"auto"` or a list of host CPU numbers in `vm.toml`.
+impl Serialize for CpuPinning {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            CpuPinning::Cpus(l) => l.serialize(s),
+            other => s.serialize_str(&other.to_string()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CpuPinning {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            List(Vec<u32>),
+            Text(String),
+        }
+        match Repr::deserialize(d)? {
+            Repr::List(l) => Ok(CpuPinning::Cpus(l)),
+            Repr::Text(t) => CpuPinning::parse(&t).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 /// Complete description of a virtual machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VmConfig {
@@ -604,9 +743,13 @@ pub struct Hardware {
     /// Machine type passed to the backend (e.g. `q35`).
     #[serde(default = "default_machine")]
     pub machine: String,
-    /// CPU model override; `None` lets the backend pick the best model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_model: Option<String>,
+    /// Processor model the guest sees (native VMM); `host` passes the
+    /// host's features through.
+    #[serde(default, skip_serializing_if = "CpuModel::is_host")]
+    pub cpu_model: CpuModel,
+    /// vCPU-to-host-processor pinning (native VMM); off by default.
+    #[serde(default, skip_serializing_if = "CpuPinning::is_off")]
+    pub cpu_pinning: CpuPinning,
     /// Host GPU share for the guest (Hyper-V GPU partitioning).
     #[serde(default, skip_serializing_if = "is_default_gpu")]
     pub gpu: GpuMode,
@@ -673,7 +816,8 @@ impl Default for Hardware {
             memory_mib: 2048,
             firmware: Firmware::default(),
             machine: default_machine(),
-            cpu_model: None,
+            cpu_model: CpuModel::Host,
+            cpu_pinning: CpuPinning::Off,
             gpu: GpuMode::None,
             tpm: false,
             secure_boot: false,
@@ -886,6 +1030,45 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: VmConfig = toml::from_str(&text).unwrap();
         assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn cpu_model_and_pinning_are_skipped_by_default_and_roundtrip() {
+        let mut cfg = VmConfig::new("C", OsType::Linux);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("cpu_model") && !text.contains("cpu_pinning"));
+        cfg.hardware.cpu_model = CpuModel::X86_64V3;
+        cfg.hardware.cpu_pinning = CpuPinning::Cpus(vec![0, 2]);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("cpu_model = \"x86-64-v3\""), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), cfg);
+        cfg.hardware.cpu_pinning = CpuPinning::Auto;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("cpu_pinning = \"auto\""), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), cfg);
+        assert_eq!("max".parse::<CpuModel>().unwrap(), CpuModel::Host);
+        assert!("skylake".parse::<CpuModel>().is_err());
+    }
+
+    #[test]
+    fn cpu_pinning_parsing_and_validation() {
+        assert_eq!(CpuPinning::parse(" ").unwrap(), CpuPinning::Off);
+        assert_eq!(CpuPinning::parse("AUTO").unwrap(), CpuPinning::Auto);
+        assert_eq!(CpuPinning::parse("0, 2,4,6").unwrap(), CpuPinning::Cpus(vec![0, 2, 4, 6]));
+        assert_eq!(CpuPinning::parse("0-2,8").unwrap(), CpuPinning::Cpus(vec![0, 1, 2, 8]));
+        assert!(CpuPinning::parse("1,x").is_err());
+        assert!(CpuPinning::parse("3-1").is_err());
+        assert!(CpuPinning::parse("0-4000000000").is_err());
+        assert_eq!(CpuPinning::Cpus(vec![0, 2, 4, 6]).to_string(), "0,2,4,6");
+
+        let list = CpuPinning::Cpus(vec![0, 2, 4, 6]);
+        assert!(list.validate(4, 8).is_ok());
+        assert!(list.validate(4, 6).unwrap_err().contains("host CPU 6 does not exist"));
+        assert!(list.validate(2, 8).unwrap_err().contains("one per vCPU"));
+        assert!(CpuPinning::Cpus(vec![1, 1]).validate(2, 8).unwrap_err().contains("twice"));
+        assert!(CpuPinning::Auto.validate(8, 8).is_ok());
+        assert!(CpuPinning::Auto.validate(9, 8).is_err());
+        assert!(CpuPinning::Off.validate(300, 1).is_ok());
     }
 
     #[test]

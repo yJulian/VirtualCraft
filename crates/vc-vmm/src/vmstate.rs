@@ -13,6 +13,57 @@ use crate::bus::MmioDevice;
 use crate::devices::ioapic::IOAPIC_BASE;
 use crate::state::{StateReader, StateWriter};
 use crate::vm::Vm;
+use crate::hv::cpumodel::{self, CpuFingerprint, CpuModel};
+
+/// The processor a saved state was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedCpu {
+    pub model: CpuModel,
+    /// Absent in states from before CPU models.
+    pub features: Option<CpuFingerprint>,
+}
+
+impl SavedCpu {
+    fn from_machine(machine: &Value) -> Result<SavedCpu> {
+        let cpu = &machine["cpu"];
+        let model = match cpu["model"].as_str() {
+            Some(m) => m.parse().map_err(|e: String| anyhow::anyhow!("saved state: {e}"))?,
+            None => CpuModel::Host,
+        };
+        let features = match cpu.get("features") {
+            Some(f) => Some(serde_json::from_value(f.clone()).context("saved state: CPU features")?),
+            None => None,
+        };
+        Ok(SavedCpu { model, features })
+    }
+
+    /// Reads the processor of the state at `path` (cheap: one section).
+    pub fn read(path: &Path) -> Result<SavedCpu> {
+        SavedCpu::from_machine(&StateReader::open(path)?.json("machine")?)
+    }
+}
+
+/// A saved state needs CPU features this host cannot give the guest: the
+/// VM must not start from it (a cold boot would lose it).
+#[derive(Debug)]
+pub struct CpuMismatch(pub String);
+
+impl std::fmt::Display for CpuMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CpuMismatch {}
+
+/// Checks before a start whether this host can continue the state at
+/// `path` with a VM of these settings (CPU model from the state).
+pub fn check_resume_cpu(path: &Path, cpus: u32, enlightenments: bool) -> Result<()> {
+    let saved = SavedCpu::read(path)?;
+    let Some(features) = saved.features else { return Ok(()) };
+    let now = crate::vm::cpu_fingerprint(cpus, enlightenments, saved.model)?;
+    cpumodel::compatible(&features, &now).map_err(|e| CpuMismatch(e).into())
+}
 
 /// A disk image the VMM can close and reopen while the VM is paused: a
 /// live snapshot renames the file underneath.
@@ -103,6 +154,10 @@ impl Vm {
             // older states, which never had it).
             machine["enlightenments"] = json!(true);
         }
+        // The processor model (part of the hardware) and the feature set the
+        // guest saw (compared by `compatible`, not equality). Older states
+        // have neither: `host`, unchecked.
+        machine["cpu"] = json!({ "model": s.cpu_model.id(), "features": s.cpu_fingerprint });
         machine
     }
 
@@ -181,6 +236,22 @@ impl Vm {
                 saved["hypervisor"].as_str().unwrap_or("?"),
                 s.hv.hypervisor()
             );
+        }
+        let saved_cpu = SavedCpu::from_machine(&saved)?;
+        if saved_cpu.model != s.cpu_model {
+            bail!(
+                "the saved state has CPU model {}, this VM was built with {}",
+                saved_cpu.model.id(),
+                s.cpu_model.id()
+            );
+        }
+        if let Some(features) = &saved_cpu.features {
+            cpumodel::compatible(features, &s.cpu_fingerprint).map_err(CpuMismatch)?;
+        }
+        for m in [&mut saved, &mut now] {
+            if let Some(o) = m.as_object_mut() {
+                o.remove("cpu");
+            }
         }
         if let Some(devices) = now["devices"].as_array_mut() {
             if saved["devices"].as_array().is_some_and(|d| !d.iter().any(|n| n == &balloon)) {
@@ -279,5 +350,23 @@ impl Vm {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_cpu_defaults_to_host_for_old_states() {
+        let old = json!({ "hypervisor": "WHPX", "cpus": 2 });
+        assert_eq!(SavedCpu::from_machine(&old).unwrap(), SavedCpu { model: CpuModel::Host, features: None });
+
+        let fp = cpumodel::fingerprint(|leaf, _| if leaf == 7 { [0, 1 << 5, 0, 0] } else { [0; 4] });
+        let new = json!({ "cpu": { "model": "x86-64-v3", "features": fp } });
+        let saved = SavedCpu::from_machine(&new).unwrap();
+        assert_eq!(saved, SavedCpu { model: CpuModel::X86_64V3, features: Some(fp) });
+
+        assert!(SavedCpu::from_machine(&json!({ "cpu": { "model": "pentium" } })).is_err());
     }
 }

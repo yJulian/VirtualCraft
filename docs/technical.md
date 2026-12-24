@@ -15,6 +15,7 @@ the development tools. For an overview see the [README](../README.md).
     - [Internal and host-only networks](#internal-and-host-only-networks)
   - [Hypervisor layer (`vc_vmm::hv`)](#hypervisor-layer-vc_vmmhv)
     - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
+    - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
   - [Linux hosts (KVM) – experimental](#linux-hosts-kvm--experimental)
   - [Hyper-V backend (deprecated, GPU partitioning only)](#hyper-v-backend-deprecated-gpu-partitioning-only)
 - [Formats](#formats)
@@ -135,7 +136,7 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Area | Implementation |
 |---|---|
 | Hypervisor | `hv` traits (see below); WHPX: `WinHvPlatform.dll` / `WinHvEmulation.dll` (loaded dynamically), partition, memory mapping, vCPU threads |
-| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP with up to 256 vCPUs via the hypervisor's local APIC emulation in x2APIC mode (WHPX `X2Apic` emulation, xAPIC with at most 255 vCPUs on hosts without it; KVM's in-kernel x2APIC with `KVM_CAP_X2APIC_API`), CPUID changes (`hv::CpuidPatch`; the x2APIC bit follows the backend, not the host), MSR exits; Hyper-V enlightenments (`hardware.enlightenments`, on for new Windows VMs, `virtualcraft-cli set <vm> --enlightenments on`): APIC assist (EOI avoidance), relaxed timing, PV spinlock hints, PV TLB flush and IPI hypercalls – implemented by the hypervisor itself (see below) |
+| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP with up to 256 vCPUs via the hypervisor's local APIC emulation in x2APIC mode (WHPX `X2Apic` emulation, xAPIC with at most 255 vCPUs on hosts without it; KVM's in-kernel x2APIC with `KVM_CAP_X2APIC_API`), CPUID changes (`hv::CpuidPatch`; the x2APIC bit follows the backend, not the host), CPU models `host` and `x86-64-v2`/`v3`/`v4` as CPUID and XSAVE feature masks (`hardware.cpu_model`, `--cpu-model`; see below), optional vCPU pinning to host CPUs (`hardware.cpu_pinning`, `--cpu-pinning auto|0,2,4,6`), MSR exits; Hyper-V enlightenments (`hardware.enlightenments`, on for new Windows VMs, `virtualcraft-cli set <vm> --enlightenments on`): APIC assist (EOI avoidance), relaxed timing, PV spinlock hints, PV TLB flush and IPI hypercalls – implemented by the hypervisor itself (see below) |
 | Timers | TSC/APIC frequency from the hypervisor (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time); with enlightenments the Hyper-V reference TSC page, frequency MSRs and synthetic timers (direct mode, SynIC) |
 | Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT; for BIOS boots two cascaded 8259 PICs (with ELCR) whose output is injected into the boot CPU as ExtINT (WHPX: pending-event register and interrupt-window exits) |
 | ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects (MADT: local APIC entries for APIC IDs below 255, local x2APIC + x2APIC NMI entries from 255; `ACPI0007` devices for all), `\_S5`, fixed power button – own AML generator; for BIOS guests ACPI 2.0 style tables (RSDP 1.0 + RSDT, FADT revision 3, `Processor` objects in `\_PR`, xAPIC entries only, so at most 255 CPUs) as Windows XP/2003 expect; SMBIOS 3.0 (system, chassis, CPUs, memory) |
@@ -262,6 +263,54 @@ PV TLB flush / cluster IPI hypercalls. The VMM implements none of it: the hyperv
   plus the partition's reference time; KVM saves the synthetic MSRs (incl. the timers' config/count) and the VM
   clock (`KVM_GET_CLOCK`), which drives KVM's reference time. The guest clock continues where the snapshot was
   taken. A state with enlightenments only restores into a VM with them.
+
+#### CPU models and vCPU pinning (`hv::cpumodel`, `pinning`)
+
+```powershell
+virtualcraft-cli host                                   # lists the CPU models this host can run
+virtualcraft-cli set Alpine --cpu-model x86-64-v3 --cpu-pinning auto
+virtualcraft-cli set Alpine --cpu-pinning 0,2,4,6       # one host logical CPU per vCPU (or 0-3, or off)
+```
+
+* **Models** (`hardware.cpu_model`): `host` (default) passes on what the hypervisor offers; `x86-64-v2`,
+  `x86-64-v3` and `x86-64-v4` are allowlists of the psABI microarchitecture levels. v2: SSE3 to SSE4.2,
+  POPCNT, CX16, LAHF and the x86-64 baseline, no XSAVE (the guest uses FXSAVE). v3: plus AVX, AVX2, BMI1/2,
+  FMA, F16C, LZCNT, MOVBE, XSAVE, and – not part of the level but in every Haswell and Zen – AES, PCLMULQDQ,
+  RDRAND, FSGSBASE, SMEP, RDTSCP, 1 GiB pages, XSAVEOPT. v4: plus AVX-512 F/DQ/CD/BW/VL, RDSEED, ADX, SMAP,
+  CLFLUSHOPT, CLWB. Everything a model lists is required: a host without it refuses to start the VM
+  (`Backend::check` and the VMM). Platform bits stay (hypervisor, x2APIC, TSC deadline, HTT, the speculation
+  control and mitigation bits of leaf 7 EDX); everything else in leaves 1, 7.0, 7.1 and 0x8000_0001 is
+  cleared – PCID, ERMS, TSX, PKU, SHA, AVX-VNNI included. Vendor, family/model/stepping, caches and topology
+  stay the host's. Masks only clear bits, so a guest never sees a feature the host lacks.
+* **XSAVE**: leaf 0xD shows only the model's components (v3: x87/SSE/AVX, XCR0 0x7, 832 bytes; v4: plus
+  opmask/ZMM, 0xE7; standard format only – no XSAVEC/XSAVES) and the hypervisor enforces it. WHPX: the
+  partition's processor features (`ProcessorFeaturesBanks`, `ProcessorXsaveFeatures`) are reduced to the model
+  before setup, so the hypervisor's own CPUID agrees and XSETBV with a hidden component (or CR4.OSXSAVE under
+  v2) raises #GP; the VMM's CPUID exits for leaves 1, 7, 0xD and 0x8000_0001 apply the same mask on top.
+  KVM: the masked table goes to `KVM_SET_CPUID2` (0xD.0 ECX recomputed from the remaining components), from
+  which KVM derives the XCR0 bits XSETBV, `KVM_SET_XSAVE` and `KVM_SET_XCRS` accept and the CR4 bits it
+  allows. `cargo run -p vc-vmm --example cpu_model_probe -- x86-64-v3` shows the CPUID a model gives and
+  tries XSETBV in a tiny guest.
+* **Snapshots**: the machine description of a saved state records the model and a fingerprint of the
+  exposed feature set (vendor plus the feature registers of leaves 1, 7.0, 7.1, 0xD.0/1, 0x8000_0001;
+  signature, sizes and the OSXSAVE/OSPKE mirror bits left out). Restoring rebuilds the VM with the saved
+  model and continues only if this host's feature set for it contains the saved one and the vendor matches
+  – a v2/v3 state restores on other hardware of the same vendor, a `host` state only on an equal or bigger
+  processor. Otherwise the start is refused with the missing features named, and the snapshot stays
+  pending (no cold boot). States from before CPU models restore as `host` without a check.
+* **Pinning** (`hardware.cpu_pinning`, off by default): a list with one host logical CPU per vCPU, or `auto`
+  (the first thread of every core, faster cores first on hybrid CPUs – Windows' efficiency class – then the
+  SMT siblings). Validated against the vCPU count and the host's logical processors (all processor groups on
+  Windows, numbered group 0 first). Each vCPU thread pins itself before it runs the guest:
+  `SetThreadGroupAffinity` on Windows (hosts with more than 64 logical CPUs included),
+  `sched_setaffinity` on Linux; the VM's `process.log` shows the affinity read back
+  (`GetThreadGroupAffinity` / `sched_getaffinity`).
+* Tested on an i7-1360P (no AVX-512, so `x86-64-v4` is refused) with Alpine (musl) and Ubuntu's glibc
+  (`ld.so --help`: v3 searched under x86-64-v3, only v2 under x86-64-v2), WHPX and KVM: `/proc/cpuinfo`
+  without avx/xsave under v2, avx2 but no avx512/pcid/erms/sha_ni under v3, `x86/fpu: Enabled xstate
+  features 0x7, context size is 832 bytes, using 'standard' format`, live snapshot round trips for both
+  models, x2APIC and Hyper-V enlightenments with v3, pinning checked with `taskset -p` (KVM) and the
+  affinity log line (WHPX), and a state whose fingerprint was edited to need AVX-512F refused on both.
 
 ### Linux hosts (KVM) – experimental
 

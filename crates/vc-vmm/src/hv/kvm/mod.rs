@@ -43,6 +43,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 
 use self::sys::{ioctl_ptr, ioctl_val, CpuidEntry2};
+use super::cpumodel::{self, CpuModel, CpuidTable};
 use super::hyperv::{self, HvFeatures};
 use super::{
     BackdoorRegs, CpuidChange, CpuidPatch, DeliveryMode, ExitHandler, HvProbe, HvVcpu, HvVm, Hypervisor, Interrupt,
@@ -78,6 +79,12 @@ impl Hypervisor for Kvm {
         let inner = Arc::new(Inner::create(opts)?);
         spawn_halt_watch(Arc::downgrade(&inner));
         Ok(Arc::new(KvmVm { inner }))
+    }
+
+    fn host_cpuid(&self) -> Result<CpuidTable> {
+        let kvm = open_kvm().context("/dev/kvm")?;
+        let entries = supported_cpuid(&kvm)?.iter().map(|e| (e.function, e.index, [e.eax, e.ebx, e.ecx, e.edx])).collect();
+        Ok(CpuidTable { entries })
     }
 }
 
@@ -259,6 +266,8 @@ struct Inner {
     xsave_size: usize,
     /// Hyper-V enlightenments are on (synthetic MSRs in snapshots).
     hyperv: bool,
+    /// CPUID table of vCPU 0 as set with KVM_SET_CPUID2.
+    cpuid: Vec<CpuidEntry2>,
 }
 
 /// A vCPU's file descriptor and its shared `kvm_run` page.
@@ -419,6 +428,7 @@ impl Inner {
         } else {
             (false, false)
         };
+        apply_model(&mut cpuid, opts.cpu_model);
         apply_patches(&mut cpuid, &opts.cpuid);
         // The in-kernel local APIC always has x2APIC mode.
         apply_patches(&mut cpuid, &[super::x2apic_cpuid(true)]);
@@ -457,6 +467,7 @@ impl Inner {
             level_routes: Mutex::new(Vec::new()),
             xsave_size,
             hyperv,
+            cpuid: vcpu_cpuid(&cpuid, 0, opts.cpus),
         })
     }
 
@@ -547,6 +558,36 @@ fn features_of(leaves: &[(u32, [u32; 4])]) -> HvFeatures {
 
 fn cpuid_entry(function: u32, index: u32, flags: u32, [eax, ebx, ecx, edx]: [u32; 4]) -> CpuidEntry2 {
     CpuidEntry2 { function, index, flags, eax, ebx, ecx, edx, padding: [0; 3] }
+}
+
+/// Masks KVM's table to a CPU model; leaf 0xD gets the XSAVE area size of
+/// the remaining components (KVM keeps EBX current with XCR0 itself, and
+/// derives the XCR0 bits XSETBV and KVM_SET_XSAVE accept from this leaf).
+fn apply_model(entries: &mut [CpuidEntry2], model: CpuModel) {
+    if model.is_host() {
+        return;
+    }
+    for e in entries.iter_mut() {
+        [e.eax, e.ebx, e.ecx, e.edx] = cpumodel::mask(model, e.function, e.index, [e.eax, e.ebx, e.ecx, e.edx]);
+    }
+    let component = |i: u32| lookup(entries, 0xD, i);
+    let xsave = component(0);
+    let size = cpumodel::xsave_max_size(xsave[0] as u64 | (xsave[3] as u64) << 32, component);
+    if let Some(e) = entries.iter_mut().find(|e| e.function == 0xD && e.index == 0 && e.eax != 0) {
+        e.ebx = size;
+        e.ecx = size;
+    }
+}
+
+/// The entry CPUID would return for a leaf and subleaf (0 where KVM has
+/// none).
+fn lookup(entries: &[CpuidEntry2], leaf: u32, subleaf: u32) -> [u32; 4] {
+    entries
+        .iter()
+        .find(|e| {
+            e.function == leaf && (e.flags & sys::CPUID_FLAG_SIGNIFICANT_INDEX == 0 || e.index == subleaf)
+        })
+        .map_or([0; 4], |e| [e.eax, e.ebx, e.ecx, e.edx])
 }
 
 /// Applies the VMM's CPUID changes to every subleaf of their leaves; a
@@ -829,6 +870,10 @@ impl HvVm for KvmVm {
 
     fn x2apic(&self) -> bool {
         true
+    }
+
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> Result<[u32; 4]> {
+        Ok(lookup(&self.inner.cpuid, leaf, subleaf))
     }
 
     fn interrupt(&self, irq: &Interrupt) -> Result<()> {
@@ -1305,6 +1350,48 @@ mod tests {
         let irq = Interrupt { mode: DeliveryMode::Fixed, logical: false, level_triggered: false, destination: 0x1_2345, vector: 0x50 };
         let m = msi_message(&irq);
         assert_eq!((m.address_lo, m.address_hi), (0xFEE4_5000, 0x1_2300));
+    }
+
+    #[test]
+    fn cpu_models_mask_the_table_and_size_the_xsave_area() {
+        let sig = sys::CPUID_FLAG_SIGNIFICANT_INDEX;
+        let host = || {
+            vec![
+                leaf(1, 0, [0x906EA, 0, u32::MAX, u32::MAX]),
+                cpuid_entry(7, 0, sig, [1, u32::MAX, u32::MAX, u32::MAX]),
+                cpuid_entry(7, 1, sig, [u32::MAX; 4]),
+                cpuid_entry(0xD, 0, sig, [0x2E7, 2696, 2696, 0]),
+                cpuid_entry(0xD, 1, sig, [0xF, 2700, 0x1800, 0]),
+                cpuid_entry(0xD, 2, sig, [256, 576, 0, 0]),
+                cpuid_entry(0xD, 5, sig, [64, 1088, 0, 0]),
+                cpuid_entry(0xD, 6, sig, [512, 1152, 0, 0]),
+                cpuid_entry(0xD, 7, sig, [1024, 1664, 0, 0]),
+                cpuid_entry(0xD, 9, sig, [8, 2688, 0, 0]),
+                leaf(0x8000_0001, 0, [0, 0, u32::MAX, u32::MAX]),
+            ]
+        };
+        let mut t = host();
+        apply_model(&mut t, CpuModel::Host);
+        assert_eq!(t, host());
+
+        let mut v3 = host();
+        apply_model(&mut v3, CpuModel::X86_64V3);
+        assert_eq!(lookup(&v3, 0xD, 0), [0x7, 832, 832, 0]);
+        assert_eq!(lookup(&v3, 0xD, 1), [1, 0, 0, 0]);
+        assert_eq!(lookup(&v3, 0xD, 5), [0; 4]);
+        assert_eq!(lookup(&v3, 7, 0)[1] & (1 << 16), 0, "no AVX-512 in v3");
+        assert_ne!(lookup(&v3, 7, 0)[1] & (1 << 5), 0, "AVX2 in v3");
+        assert_eq!(lookup(&v3, 7, 1), [0; 4]);
+        assert_eq!(lookup(&v3, 1, 7), lookup(&v3, 1, 0), "leaf 1 has no subleaves");
+
+        let mut v4 = host();
+        apply_model(&mut v4, CpuModel::X86_64V4);
+        assert_eq!(lookup(&v4, 0xD, 0), [0xE7, 2688, 2688, 0]);
+
+        let mut v2 = host();
+        apply_model(&mut v2, CpuModel::X86_64V2);
+        assert_eq!(lookup(&v2, 0xD, 0), [0; 4], "no XSAVE: XSETBV and KVM_SET_XSAVE take x87/SSE only");
+        assert_eq!(lookup(&v2, 1, 0)[2] & (1 << 26 | 1 << 28), 0);
     }
 
     #[test]

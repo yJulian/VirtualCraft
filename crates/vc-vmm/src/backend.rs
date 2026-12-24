@@ -121,6 +121,12 @@ impl Backend for NativeBackend {
         if cfg.disks.len() + cfg.boot.iso.is_some() as usize > 16 {
             problems.push("At most 16 disks are supported natively".into());
         }
+        if let Err(e) = cfg.hardware.cpu_pinning.validate(cfg.hardware.cpus, crate::pinning::host_cpu_count()) {
+            problems.push(format!("CPU pinning: {e}"));
+        }
+        if info.ready {
+            problems.extend(cpu_problems(vm));
+        }
         problems
     }
 
@@ -163,6 +169,65 @@ impl Backend for NativeBackend {
             },
         )
     }
+}
+
+/// The CPU model against this host, and whether a pending live snapshot can
+/// continue here (its own CPU model and feature set).
+fn cpu_problems(vm: &VmBundle) -> Vec<String> {
+    let cfg = &vm.config;
+    let mut problems = Vec::new();
+    if let Some(path) = vc_core::snapshot::pending_resume_state(vm).ok().flatten() {
+        if let Err(e) = resume_check(&path, cfg.hardware.cpus.max(1), cfg.hardware.enlightenments) {
+            problems.push(format!(
+                "The restored live snapshot cannot continue on this host: {e}. \
+                 Restore it on a host with these features or restore another snapshot."
+            ));
+        }
+        return problems;
+    }
+    let model = cfg.hardware.cpu_model;
+    if !model.is_host() {
+        match host_cpuid() {
+            Ok(table) => {
+                if let Err(e) = crate::hv::cpumodel::check(model, |l, s| table.get(l, s)) {
+                    problems.push(format!("CPU model: {e}"));
+                }
+            }
+            Err(e) => problems.push(format!("CPU model {}: {e}", model.id())),
+        }
+    }
+    problems
+}
+
+/// The hypervisor's CPUID for guests, asked once per process (the GUI
+/// checks the selected VM on every frame).
+fn host_cpuid() -> Result<&'static crate::hv::cpumodel::CpuidTable, String> {
+    static TABLE: std::sync::OnceLock<Result<crate::hv::cpumodel::CpuidTable, String>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| crate::hv::host().host_cpuid().map_err(|e| format!("{e:#}"))).as_ref().map_err(Clone::clone)
+}
+
+/// [`crate::vmstate::check_resume_cpu`], remembered per state file and
+/// settings (it builds a scratch hypervisor VM).
+fn resume_check(path: &std::path::Path, cpus: u32, enlightenments: bool) -> Result<(), String> {
+    type Key = (PathBuf, Option<std::time::SystemTime>, u32, bool);
+    static CACHE: std::sync::Mutex<Option<(Key, Result<(), String>)>> = std::sync::Mutex::new(None);
+    let key: Key =
+        (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok(), cpus, enlightenments);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((k, result)) = cache.as_ref() {
+        if *k == key {
+            return result.clone();
+        }
+    }
+    let result = crate::vmstate::check_resume_cpu(path, cpus, enlightenments).map_err(|e| format!("{e:#}"));
+    *cache = Some((key, result.clone()));
+    result
+}
+
+/// The CPU models this host can run, with the features each one lacks
+/// (empty: supported).
+pub fn cpu_models() -> Result<Vec<(vc_core::CpuModel, Vec<&'static str>)>, String> {
+    Ok(host_cpuid()?.supported_models())
 }
 
 /// Notes about features the native backend ignores for this VM.

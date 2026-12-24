@@ -308,6 +308,8 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         audio: cfg.hardware.audio,
         audio_input: cfg.hardware.audio_input,
         enlightenments: cfg.hardware.enlightenments,
+        cpu_model: cfg.hardware.cpu_model,
+        cpu_pinning: crate::pinning::plan(&cfg.hardware.cpu_pinning, cfg.hardware.cpus.max(1))?,
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         balloon: cfg.hardware.balloon.then_some(cfg.hardware.free_page_reporting),
         windows_guest: cfg.os == OsType::Windows,
@@ -382,8 +384,10 @@ pub fn run(args: VmmArgs) -> Result<()> {
         crate::vnc_host::start(current.clone(), &bundle, port)?;
     }
 
-    // A restored live snapshot: continue where it was taken.
-    let mut resume = vc_core::snapshot::take_resume_state(&bundle).unwrap_or_else(|e| {
+    // A restored live snapshot: continue where it was taken. The marker is
+    // cleared once the state is loaded (or found unusable), but stays when
+    // this host's processor cannot continue it: a cold boot would lose it.
+    let mut resume = vc_core::snapshot::pending_resume_state(&bundle).unwrap_or_else(|e| {
         eprintln!("Snapshot state unreadable, cold boot: {e:#}");
         None
     });
@@ -391,11 +395,32 @@ pub fn run(args: VmmArgs) -> Result<()> {
     loop {
         // The config may have changed meanwhile (e.g. the setup disc is gone).
         let bundle = VmBundle::open(&args.bundle).unwrap_or(bundle.clone());
-        let spec = build_spec(&bundle, sink.clone())?;
+        let mut spec = build_spec(&bundle, sink.clone())?;
+        if let Some(path) = &resume {
+            // The guest continues on the processor model it was saved with.
+            match crate::vmstate::SavedCpu::read(path) {
+                Ok(cpu) if cpu.model != spec.cpu_model => {
+                    eprintln!(
+                        "CPU model {} of the saved state (the VM is set to {} for its next boot)",
+                        cpu.model.id(),
+                        spec.cpu_model.id()
+                    );
+                    spec.cpu_model = cpu.model;
+                }
+                _ => {}
+            }
+        }
         let mut vm = Vm::new(&spec)?;
         if let Some(path) = resume.take() {
             let t = Instant::now();
-            match vm.restore_state(&path) {
+            let result = vm.restore_state(&path);
+            if let Err(e) = &result {
+                if e.downcast_ref::<crate::vmstate::CpuMismatch>().is_some() {
+                    bail!("the live snapshot cannot continue on this host: {e:#}");
+                }
+            }
+            let _ = vc_core::snapshot::take_resume_state(&bundle);
+            match result {
                 Ok(()) => eprintln!("Resumed from snapshot state in {:.1} s", t.elapsed().as_secs_f64()),
                 Err(e) => {
                     eprintln!("Snapshot state could not be loaded, cold boot instead: {e:#}");

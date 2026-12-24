@@ -34,6 +34,13 @@ pub struct SettingsEditor {
     tags_text: String,
     /// Automatic snapshots beyond "Keep" that wait for the next start.
     auto_pending: usize,
+    /// The CPU pinning field as typed (the setting is parsed from it).
+    pinning_text: String,
+}
+
+/// How the pinning field shows a setting (empty: off).
+fn pinning_text(p: &vc_core::CpuPinning) -> String {
+    if p.is_off() { String::new() } else { p.to_string() }
 }
 
 const GIB: u64 = 1 << 30;
@@ -164,6 +171,7 @@ impl SettingsEditor {
             groups: Vec::new(),
             tags_text: vc_core::config::join_tags(&vm.config.tags),
             auto_pending: 0,
+            pinning_text: pinning_text(&vm.config.hardware.cpu_pinning),
         };
         e.check_tools();
         e
@@ -201,6 +209,14 @@ impl SettingsEditor {
         if running {
             ui.label(RichText::new("The VM is running – settings can only be changed while it is powered off.").weak());
         }
+        // The pinning field follows the setting unless it holds a draft that
+        // does not parse yet (changes from the CLI, Discard).
+        if vc_core::CpuPinning::parse(&self.pinning_text).is_ok_and(|p| p != self.cfg.hardware.cpu_pinning) {
+            self.pinning_text = pinning_text(&self.cfg.hardware.cpu_pinning);
+        }
+        let pinning_error = vc_core::CpuPinning::parse(&self.pinning_text)
+            .and_then(|p| p.validate(self.cfg.hardware.cpus, vc_backends::host_cpu_count()))
+            .err();
         // Save and Discard stay visible at the bottom, however far the page scrolls.
         let dirty = self.cfg != self.original;
         egui::TopBottomPanel::bottom("settings-actions")
@@ -208,11 +224,17 @@ impl SettingsEditor {
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     let save = crate::chrome::primary_button("Save").min_size(egui::vec2(90.0, 30.0));
-                    if ui.add_enabled(editable && dirty, save).clicked() {
+                    let save = ui.add_enabled(editable && dirty && pinning_error.is_none(), save);
+                    if let Some(e) = &pinning_error {
+                        save.clone().on_disabled_hover_text(format!("CPU pinning: {e}"));
+                    }
+                    if save.clicked() {
                         action = Some(SettingsAction::Save(self.cfg.clone()));
                     }
-                    if ui.add_enabled(dirty, egui::Button::new("Discard").min_size(egui::vec2(90.0, 30.0))).clicked() {
+                    let discard = egui::Button::new("Discard").min_size(egui::vec2(90.0, 30.0));
+                    if ui.add_enabled(dirty || pinning_error.is_some(), discard).clicked() {
                         self.cfg = self.original.clone();
+                        self.pinning_text = pinning_text(&self.cfg.hardware.cpu_pinning);
                     }
                     if dirty {
                         ui.label(RichText::new("Unsaved changes").color(egui::Color32::from_rgb(230, 180, 60)));
@@ -277,6 +299,41 @@ impl SettingsEditor {
                 egui::Grid::new("set-hw").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                     ui.label("CPUs");
                     ui.add(egui::Slider::new(&mut c.hardware.cpus, 1..=vc_core::config::MAX_CPUS).logarithmic(true));
+                    ui.end_row();
+                    ui.label("CPU model").on_hover_text(
+                        "The processor features the guest sees (native backend). Host passes everything through; the \
+                         x86-64 levels hide newer features so that live snapshots also continue on other hosts with a \
+                         processor of the same vendor.",
+                    );
+                    ui.horizontal(|ui| {
+                        combo!(ui, "set-cpu-model", c.hardware.cpu_model, vc_core::CpuModel);
+                        if let Ok(models) = vc_backends::cpu_models() {
+                            if let Some((_, missing)) = models.iter().find(|(m, l)| *m == c.hardware.cpu_model && !l.is_empty()) {
+                                ui.label(
+                                    RichText::new(format!("this host lacks {}", missing.join(", ")))
+                                        .color(egui::Color32::from_rgb(230, 180, 60)),
+                                );
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    let host_cpus = vc_backends::host_cpu_count();
+                    ui.label("CPU pinning").on_hover_text(format!(
+                        "Host logical CPU of each vCPU (native backend): empty for none, \"auto\" (separate cores first), \
+                         or one number per vCPU such as 0,2,4,6 or 0-3. This host has CPUs 0 to {}.",
+                        host_cpus - 1
+                    ));
+                    ui.horizontal(|ui| {
+                        let edit = egui::TextEdit::singleline(&mut self.pinning_text).hint_text("off").desired_width(160.0);
+                        if ui.add(edit).changed() {
+                            if let Ok(p) = vc_core::CpuPinning::parse(&self.pinning_text) {
+                                c.hardware.cpu_pinning = p;
+                            }
+                        }
+                        if let Some(e) = &pinning_error {
+                            ui.label(RichText::new(e).color(egui::Color32::from_rgb(230, 90, 80)));
+                        }
+                    });
                     ui.end_row();
                     ui.label("Memory");
                     ui.add(egui::DragValue::new(&mut c.hardware.memory_mib).range(64..=1_048_576).speed(64).suffix(" MiB"));

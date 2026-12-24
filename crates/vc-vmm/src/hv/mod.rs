@@ -23,6 +23,7 @@ use anyhow::Result;
 
 use crate::state::{StateReader, StateWriter};
 
+pub mod cpumodel;
 pub mod hyperv;
 
 #[cfg(windows)]
@@ -70,6 +71,11 @@ pub trait Hypervisor: Sync {
 
     /// Creates an empty VM: no memory, vCPUs in their reset state.
     fn create_vm(&self, opts: &VmOptions) -> Result<std::sync::Arc<dyn HvVm>>;
+
+    /// The CPUID results the hypervisor gives a guest before the VMM changes
+    /// them (at least [`cpumodel::HOST_LEAVES`]), for checking CPU models
+    /// before a VM exists.
+    fn host_cpuid(&self) -> Result<cpumodel::CpuidTable>;
 }
 
 /// The hypervisor of this host.
@@ -99,6 +105,10 @@ impl Hypervisor for Unsupported {
     }
 
     fn create_vm(&self, _opts: &VmOptions) -> Result<std::sync::Arc<dyn HvVm>> {
+        anyhow::bail!("no hypervisor backend for this host yet")
+    }
+
+    fn host_cpuid(&self) -> Result<cpumodel::CpuidTable> {
         anyhow::bail!("no hypervisor backend for this host yet")
     }
 }
@@ -133,6 +143,9 @@ pub struct VmOptions {
     /// 0x4000_0000-0x4000_00FF (`cpuid` must not patch that range) and
     /// turns on what [`HvProbe::enlightenments`] reports.
     pub enlightenments: bool,
+    /// Feature set of the guest processor ([`cpumodel`]): the backend masks
+    /// CPUID and keeps the guest from turning on what the model hides.
+    pub cpu_model: cpumodel::CpuModel,
 }
 
 /// One CPUID leaf (subleaf 0 and every other) as the guest sees it.
@@ -287,6 +300,10 @@ pub trait HvVm: Send + Sync {
     /// The local APICs offer x2APIC mode (and CPUID says so).
     fn x2apic(&self) -> bool;
 
+    /// What CPUID returns to vCPU 0 for a leaf and subleaf, with every
+    /// change of the VMM and the backend applied.
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> Result<[u32; 4]>;
+
     /// Sends an interrupt message to the local APICs.
     fn interrupt(&self, irq: &Interrupt) -> Result<()>;
 
@@ -347,6 +364,9 @@ impl HvVm for NullVm {
     }
     fn x2apic(&self) -> bool {
         false
+    }
+    fn cpuid(&self, _leaf: u32, _subleaf: u32) -> Result<[u32; 4]> {
+        Ok([0; 4])
     }
     fn interrupt(&self, _irq: &Interrupt) -> Result<()> {
         Ok(())

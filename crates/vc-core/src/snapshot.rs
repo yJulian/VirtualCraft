@@ -272,6 +272,13 @@ pub fn create_live(vm: &VmBundle, name: &str, live: &mut dyn LiveVm) -> Result<S
     take(vm, name, Some(live))
 }
 
+/// Path of the machine state the next start will resume from, without
+/// clearing it (checks before a start).
+pub fn pending_resume_state(vm: &VmBundle) -> Result<Option<PathBuf>> {
+    let tree = load(vm)?;
+    Ok(tree.resume.and_then(|id| tree.get(id)).and_then(|s| s.state.as_ref()).map(|p| vm.resolve(p)))
+}
+
 /// Path of the machine state the next start should resume from (set by
 /// restoring a live snapshot). Reading it clears it: it applies once.
 pub fn take_resume_state(vm: &VmBundle) -> Result<Option<PathBuf>> {
@@ -623,7 +630,10 @@ mod tests {
         assert_eq!(take_resume_state(&vm).unwrap(), None, "nothing to resume before a restore");
         restore(&vm, s.id).unwrap();
         assert_eq!(read(&vm), b"live.");
+        assert_eq!(pending_resume_state(&vm).unwrap(), Some(state.clone()));
+        assert_eq!(pending_resume_state(&vm).unwrap(), Some(state.clone()), "peeking keeps it");
         assert_eq!(take_resume_state(&vm).unwrap(), Some(state.clone()));
+        assert_eq!(pending_resume_state(&vm).unwrap(), None);
         assert_eq!(take_resume_state(&vm).unwrap(), None, "resumes only once");
 
         restore(&vm, s.id).unwrap();

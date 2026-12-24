@@ -26,7 +26,9 @@ machine with one command.
 - **UEFI or BIOS** – OVMF and SeaBIOS are built in; boot straight from an installation ISO.
 - **Windows 11 ready** – UEFI **Secure Boot** and an emulated **TPM 2.0**, on by default for Windows guests.
 - **Live snapshots** – snapshot a running VM, including its memory, and resume exactly there later.
-  Snapshots form a tree; automatic snapshots on a schedule are optional.
+  Snapshots form a tree; automatic snapshots on a schedule are optional. With a baseline CPU model
+  (x86-64-v2/v3/v4) they also continue on other machines with
+  a processor of the same vendor; vCPUs can be pinned to host cores.
 - **Networking** – built-in NAT with port forwarding, bridged mode, and **internal** and **host-only**
   networks between VMs, without drivers or admin rights.
 - **A comfortable desktop** – the guest resolution follows the window, up to 4 monitors, clipboard sharing,

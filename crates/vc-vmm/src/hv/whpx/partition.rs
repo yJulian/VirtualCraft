@@ -29,6 +29,10 @@ pub struct PartitionOptions {
     pub exception_bitmap: u64,
     /// Hyper-V interfaces for the guest ([`sys::synthetic`] bits; 0: none).
     pub synthetic_features: u64,
+    /// Processor and XSAVE features of the guest instead of all the host's
+    /// (CPU models): the hypervisor then also refuses the hidden ones, e.g.
+    /// XSETBV with masked components.
+    pub processor_features: Option<(sys::ProcessorFeaturesBanks, u64)>,
 }
 
 impl Partition {
@@ -52,6 +56,10 @@ impl Partition {
             let banks = sys::SyntheticFeaturesBanks { banks_count: 1, reserved: 0, bank0: opts.synthetic_features };
             p.set_property(sys::property::SYNTHETIC_PROCESSOR_FEATURES_BANKS, &banks)
                 .context("Hyper-V enlightenments (synthetic processor features)")?;
+        }
+        if let Some((banks, xsave)) = &opts.processor_features {
+            p.set_property(sys::property::PROCESSOR_FEATURES_BANKS, banks).context("processor features of the CPU model")?;
+            p.set_property(sys::property::PROCESSOR_XSAVE_FEATURES, xsave).context("XSAVE features of the CPU model")?;
         }
         if !opts.cpuid_exit_leaves.is_empty() {
             // SAFETY: slice of u32 leaves as documented for CpuidExitList.
@@ -162,6 +170,16 @@ impl Partition {
             unsafe { (self.api.create_virtual_processor)(self.handle, index, 0) },
             "WHvCreateVirtualProcessor",
         )
+    }
+
+    /// What CPUID returns to a vCPU (the hypervisor's result, without the
+    /// changes a CPUID exit makes).
+    pub fn cpuid_output(&self, vp: u32, leaf: u32, subleaf: u32) -> Result<[u32; 4]> {
+        let f = self.api.get_virtual_processor_cpuid_output.context("WHvGetVirtualProcessorCpuidOutput is missing (Windows too old?)")?;
+        let mut out = [0u32; 4];
+        // SAFETY: handle is valid, out has room for WHV_CPUID_OUTPUT.
+        check(unsafe { f(self.handle, vp, leaf, subleaf, &mut out) }, "WHvGetVirtualProcessorCpuidOutput")?;
+        Ok(out)
     }
 
     pub fn run(&self, vp: u32, exit: &mut RunVpExitContext) -> Result<()> {
