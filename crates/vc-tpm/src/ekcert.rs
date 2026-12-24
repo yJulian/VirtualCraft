@@ -143,10 +143,8 @@ impl EkCa {
         std::fs::create_dir_all(dir)?;
         let ca = EkCa::create();
         let stored = Stored { key: ca.key.to_bytes().to_vec(), certificate: ca.certificate.clone() };
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&stored)?)?;
         std::fs::write(dir.join(CA_CERT_FILE), ca.certificate_pem())?;
-        std::fs::rename(&tmp, &path)?;
+        crate::seal::write_atomic(&path, serde_json::to_string_pretty(&stored)?.as_bytes())?;
         Ok(ca)
     }
 

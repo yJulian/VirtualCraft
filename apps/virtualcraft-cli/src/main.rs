@@ -1,6 +1,7 @@
 //! `virtualcraft-cli` – manage, run, pack and transport VirtualCraft VMs.
 
 mod console;
+mod tpm;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,10 @@ enum Command {
         /// Connect to the serial console right afterwards
         #[arg(long, short)]
         console: bool,
+        /// Read the passphrase of an encrypted TPM state from standard input
+        /// (one line) if it is needed, instead of asking on the terminal
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     /// Shuts a VM down (with --force: power off immediately)
     Stop {
@@ -175,6 +180,10 @@ enum Command {
         path: PathBuf,
         #[arg(long, short)]
         console: bool,
+        /// Read the passphrase of an encrypted TPM state from standard input
+        /// (one line) if it is needed, instead of asking on the terminal
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     /// Registers an existing VM bundle (*.vcvm) in the library
     Add { bundle: PathBuf },
@@ -188,6 +197,10 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// Encryption of the TPM state (keys of the guest, e.g. BitLocker's), so
+    /// that a copied VM does not give them away
+    #[command(subcommand)]
+    Tpm(tpm::TpmCommand),
     /// Shows the CA certificate that signs the EK certificates of native
     /// TPMs (for attestation verifiers that should trust them)
     TpmCa,
@@ -493,6 +506,10 @@ enum TemplateCommand {
     Clones { template: String },
     /// Turns a linked clone into an independent VM (copies the shared data into its disks)
     Full { vm: String },
+    /// Drops the record of a clone that is gone for good (its drive is destroyed, ...). Unreachable clones keep protecting the template until then
+    ForgetClone { template: String, clone_id: String },
+    /// Rebuilds a lost or damaged template.json from the disks and the clones in the library
+    Rescan { template: String },
 }
 
 #[derive(Subcommand)]
@@ -789,6 +806,10 @@ fn ensure_stopped(vm: &VmBundle) -> Result<()> {
     Ok(())
 }
 
+fn encrypted_tpm(vm: &VmBundle) -> bool {
+    matches!(vc_core::tpmkey::status(vm), Ok(vc_core::tpmkey::Status::Encrypted { .. }))
+}
+
 /// Copies `src` into the bundle's `dir` folder and returns the relative path.
 fn copy_into_bundle(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
     let name = src.file_name().context("invalid file name")?;
@@ -959,7 +980,7 @@ fn run(cli: Cli) -> Result<()> {
                     continue;
                 }
                 // One VM failing must not keep the others from starting.
-                match backends.start_noted(&b) {
+                match backends.start_noted(&b, None) {
                     Ok((kind, warning)) => {
                         println!("“{}” started ({}).", b.config.name, kind.label());
                         if let Some(w) = warning {
@@ -1072,7 +1093,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("Bundle:      {}", b.root.display());
             println!("Status:      {}", runtime::state(&b).label());
             if c.template {
-                println!("Template:    yes ({} linked clone(s))", vc_core::template::clones(&b).len());
+                println!("Template:    yes ({} linked clone(s))", vc_core::template::clones(&b).map_or_else(|e| format!("list unavailable: {e}"), |c| c.len().to_string()));
             }
             if let Some(l) = &c.linked_base {
                 println!("Linked to:   template “{}” ({})", l.template_name, l.template_root.display());
@@ -1099,7 +1120,9 @@ fn run(cli: Cli) -> Result<()> {
             if c.hardware.gpu != GpuMode::None {
                 println!("GPU:         {}", c.hardware.gpu.label());
             }
-            println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
+            let tpm_state = vc_core::tpmkey::status(&b);
+            let tpm_state = tpm_state.map_or_else(|e| format!("{e:#}"), |s| s.label());
+            println!("TPM:         {}", if c.hardware.tpm { format!("TPM 2.0, {tpm_state}") } else { "off".into() });
             println!("Secure Boot: {}", if c.hardware.secure_boot { "on" } else { "off" });
             println!("Hyper-V PV:  {}", if c.hardware.enlightenments { "enlightenments on" } else { "off" });
             if c.hardware.audio {
@@ -1333,9 +1356,9 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Command::Start { vm, console } => {
+        Command::Start { vm, console, passphrase_stdin } => {
             let b = lib.find(&vm)?;
-            let (kind, warning) = backends.start_noted(&b)?;
+            let (kind, warning) = tpm::with_passphrase(&b, passphrase_stdin, |p| backends.start_noted(&b, p))?;
             if let Some(w) = warning {
                 eprintln!("{w}");
             }
@@ -1578,6 +1601,9 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!();
             lib.add(&c.root)?;
             println!("Cloned “{}” → “{}” ({})", b.config.name, c.config.name, c.root.display());
+            if c.config.hardware.tpm && encrypted_tpm(&b) {
+                println!("The clone has a new, unencrypted TPM (virtualcraft-cli tpm encrypt “{}”).", c.config.name);
+            }
         }
 
         Command::Pack { vm, output, compress } => {
@@ -1590,6 +1616,9 @@ fn run(cli: Cli) -> Result<()> {
             let m = package::pack(&b, &output, &PackOptions { compress }, &mut progress)?;
             eprintln!();
             println!("Package created: {} ({} files, {})", output.display(), m.files.len(), format_size(m.total_size));
+            if b.tpm_state_path().is_file() && !encrypted_tpm(&b) {
+                println!("Note: the package contains the VM's TPM keys unencrypted (see virtualcraft-cli tpm encrypt).");
+            }
         }
 
         Command::Inspect { package: p } => {
@@ -1608,7 +1637,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("Imported: “{}” → {}", b.config.name, b.root.display());
         }
 
-        Command::Run { path, console } => {
+        Command::Run { path, console, passphrase_stdin } => {
             let bundle = if path.extension().is_some_and(|e| e == package::PACKAGE_EXTENSION) {
                 let m = package::inspect(&path)?;
                 match lib.bundles().into_iter().find(|b| b.config.id == m.vm_id) {
@@ -1624,7 +1653,7 @@ fn run(cli: Cli) -> Result<()> {
                 b
             };
             if runtime::state(&bundle) == VmState::Stopped {
-                let (kind, warning) = backends.start_noted(&bundle)?;
+                let (kind, warning) = tpm::with_passphrase(&bundle, passphrase_stdin, |p| backends.start_noted(&bundle, p))?;
                 if let Some(w) = warning {
                     eprintln!("{w}");
                 }
@@ -1665,6 +1694,8 @@ fn run(cli: Cli) -> Result<()> {
                 println!(".vcraft files now open with {}.", gui.display());
             }
         }
+
+        Command::Tpm(cmd) => tpm::run(&lib, cmd)?,
 
         Command::TpmCa => {
             let ca = vc_tpm::EkCa::load_or_create(lib.base_dir())?;
@@ -1763,7 +1794,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             TemplateCommand::Unmark { vm } => {
                 let mut b = lib.find(&vm)?;
-                vc_core::template::unmark(&mut b)?;
+                vc_core::template::unmark_in(&mut b, &lib.bundles())?;
                 println!("“{}” is a normal VM again.", b.config.name);
             }
             TemplateCommand::Clone { template, name, dir } => {
@@ -1778,13 +1809,25 @@ fn run(cli: Cli) -> Result<()> {
                 if !t.config.template {
                     bail!("“{}” is not a template", t.config.name);
                 }
-                let list = vc_core::template::clones(&t);
+                let list = vc_core::template::clones(&t)?;
                 if list.is_empty() {
                     println!("No linked clones.");
                 }
-                for c in list {
-                    println!("{}  {}  {}", &c.vm.to_string()[..8], c.name, c.root.display());
+                for s in list {
+                    let note = s.unreachable.map(|w| format!("  [unreachable: {w}]")).unwrap_or_default();
+                    println!("{}  {}  {}{note}", &s.clone.vm.to_string()[..8], s.clone.name, s.clone.root.display());
                 }
+            }
+            TemplateCommand::ForgetClone { template, clone_id } => {
+                let t = lib.find(&template)?;
+                eprintln!("Warning: if this clone still exists somewhere (unplugged drive, offline share), the template is no longer protected against it.");
+                let c = vc_core::template::forget_clone(&t, &clone_id)?;
+                println!("Forgot the clone “{}” ({}).", c.name, c.root.display());
+            }
+            TemplateCommand::Rescan { template } => {
+                let mut t = lib.find(&template)?;
+                let n = vc_core::template::rescan(&mut t, &lib.bundles())?;
+                println!("Rebuilt the clone list of “{}” from the library: {n} clone(s). Clones outside the library are not recorded.", t.config.name);
             }
             TemplateCommand::Full { vm } => {
                 let mut b = lib.find(&vm)?;
@@ -1797,14 +1840,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Remove { vm, delete_files } => {
             let b = lib.find(&vm)?;
             ensure_stopped(&b)?;
+            lib.remove_vm(&b.root, delete_files)?;
             if delete_files {
-                vc_core::template::release_for_removal(&b)?;
-            } else {
-                vc_core::template::guard_removal(&b)?;
-            }
-            lib.remove(&b.root)?;
-            if delete_files {
-                std::fs::remove_dir_all(&b.root)?;
                 println!("“{}” removed and files deleted.", b.config.name);
             } else {
                 println!("“{}” removed from the library (files kept: {}).", b.config.name, b.root.display());

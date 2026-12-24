@@ -5,7 +5,7 @@
 //! MyVM.vcvm/
 //! ├── vm.toml          configuration
 //! ├── disks/           disk images (vhdx, raw)
-//! ├── nvram/           UEFI variable store, TPM state
+//! ├── nvram/           UEFI variable store, TPM state (and its key, if encrypted)
 //! ├── snapshots/       machine state (memory, devices) of live snapshots
 //! └── .runtime/        transient state of a running VM (never packaged)
 //! ```

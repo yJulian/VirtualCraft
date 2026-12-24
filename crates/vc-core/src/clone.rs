@@ -11,7 +11,8 @@
 //! address from it) and a new creation time. Not carried over: snapshots,
 //! the runtime directory, logs, and the **TPM state** – a clone must not
 //! share the TPM identity (keys, BitLocker/Hello bindings) of the original,
-//! so it starts with a fresh TPM. It also starts with fresh UEFI variables:
+//! so it starts with a fresh TPM (not encrypted, also when the original's
+//! is: see [`crate::tpmkey`]). It also starts with fresh UEFI variables:
 //! copied ones made OVMF drop clones into the UEFI shell, and installed
 //! systems boot through the removable-media path (`\EFI\BOOT\BOOTX64.EFI`)
 //! that Windows and Linux installers always set up. Linked clones always
@@ -77,6 +78,7 @@ pub fn clone_vm(src: &VmBundle, name: &str, mode: CloneMode, dest_dir: &Path, pr
 
     let mut config = src.config.clone();
     config.id = Uuid::new_v4();
+    config.hardware.tpm_key_vm = None;
     config.name = name.to_string();
     config.template = false;
     config.linked_base = None;

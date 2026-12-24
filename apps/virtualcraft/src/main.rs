@@ -21,6 +21,7 @@ mod jobs;
 mod keymap;
 mod mic;
 mod settings;
+mod tpm_dialog;
 mod usage;
 mod usb_menu;
 
@@ -148,6 +149,8 @@ struct App {
     create: Option<CreateDialog>,
     clone: Option<CloneDialog>,
     cloud: Option<CloudDialog>,
+
+    tpm: Option<Box<tpm_dialog::TpmDialog>>,
     /// Settings editors by bundle; an unsaved one survives switching VMs.
     settings: HashMap<PathBuf, SettingsEditor>,
     display: Option<DisplayView>,
@@ -188,6 +191,8 @@ impl App {
             create: None,
             clone: None,
             cloud: None,
+
+            tpm: None,
             settings: HashMap::new(),
             display: None,
             consoles: HashMap::new(),
@@ -332,6 +337,7 @@ impl App {
             match result {
                 Err(_) if cancelled => self.toast(format!("{title}: cancelled (it resumes where it stopped when started again)"), false),
                 Ok(JobDone::Message(m)) => self.toast(m, false),
+                Ok(JobDone::AskTpm(dialog)) => self.tpm = Some(dialog),
                 Ok(JobDone::Register { root, message }) => {
                     match self.lib.add(&root) {
                         Ok(()) => self.toast(message, false),
@@ -352,10 +358,23 @@ impl App {
     // ---------------------------------------------------------------- actions
 
     fn start_vm(&mut self, ctx: &egui::Context, vm: VmBundle) {
+        self.start_vm_with(ctx, vm, None);
+    }
+
+    /// Starts a VM, with the passphrase of its encrypted TPM state if the
+    /// first attempt asked for it.
+    fn start_vm_with(&mut self, ctx: &egui::Context, vm: VmBundle, passphrase: Option<vc_core::tpmkey::Passphrase>) {
         let backends = self.backends.clone();
         let name = vm.config.name.clone();
         self.spawn(ctx, format!("Start “{name}”"), move |_| {
-            let (kind, warning) = backends.start_noted(&vm)?;
+            let started = backends.start_noted(&vm, passphrase.as_ref().map(|p| p.as_str()));
+            let (kind, warning) = match started {
+                Ok(s) => s,
+                Err(e) => match tpm_dialog::TpmDialog::for_start(vm, &e) {
+                    Some(dialog) => return Ok(JobDone::AskTpm(dialog)),
+                    None => return Err(e),
+                },
+            };
             Ok(JobDone::Message(match warning {
                 Some(w) => format!("“{name}” started ({}). {w}", kind.label()),
                 None => format!("“{name}” started ({})", kind.label()),
@@ -826,7 +845,7 @@ impl App {
                 Ok(()) => self.toast(format!("“{}” is a template now. Create linked clones with “Clone …”.", vm.config.name), false),
                 Err(e) => self.toast(format!("{e:#}"), true),
             },
-            ListAction::EndTemplate(mut vm) => match vc_core::template::unmark(&mut vm) {
+            ListAction::EndTemplate(mut vm) => match vc_core::template::unmark_in(&mut vm, &self.lib.bundles()) {
                 Ok(()) => self.toast(format!("“{}” is a normal VM again", vm.config.name), false),
                 Err(e) => self.toast(format!("{e:#}"), true),
             },
@@ -1128,7 +1147,13 @@ impl App {
                     }
                     kv_grid(ui, "ov-hw", vec![
                         ("Display", display),
-                        ("TPM", if c.hardware.tpm { "TPM 2.0".into() } else { "off".into() }),
+                        ("TPM", match tpm_dialog::status(ui.ctx(), vm) {
+                            _ if !c.hardware.tpm => "off".into(),
+                            Ok(vc_core::tpmkey::Status::Plain) => "TPM 2.0".into(),
+                            Ok(vc_core::tpmkey::Status::Encrypted { .. }) => "TPM 2.0, encrypted".into(),
+                            Ok(s) => s.label(),
+                            Err(e) => e,
+                        }),
                         ("GPU", c.hardware.gpu.label().into()),
                         ("Network", c.network.mode.label().into()),
                         ("Backend", c.backend.kind.label().into()),
@@ -1446,6 +1471,9 @@ impl App {
                 });
                 self.settings.remove(&vm.root);
             }
+            SettingsAction::Tpm(action) => {
+                self.tpm = Some(Box::new(tpm_dialog::TpmDialog::new(vm.clone(), action, self.lib.is_portable())));
+            }
             SettingsAction::DiskTool { index, op } => {
                 let mut b = vm.clone();
                 self.spawn(ctx, op.title(), move |p| {
@@ -1520,6 +1548,24 @@ impl App {
             }
         }
 
+        if let Some(dialog) = &mut self.tpm {
+            match dialog.show(ctx) {
+                Some(tpm_dialog::Outcome::Go(req)) => {
+                    self.tpm = None;
+                    if req.action == tpm_dialog::Action::Start {
+                        self.start_vm_with(ctx, req.vm, req.current);
+                    } else {
+                        self.spawn(ctx, format!("TPM of “{}”", req.vm.config.name), move |_| match req.run() {
+                            Ok(message) => Ok(JobDone::Message(message)),
+                            Err(e) => req.retry(&e).map(JobDone::AskTpm).ok_or(e),
+                        });
+                    }
+                }
+                Some(tpm_dialog::Outcome::Cancel) => self.tpm = None,
+                None => {}
+            }
+        }
+
         self.group_dialog_ui(ctx);
 
         if let Some(confirm) = &mut self.confirm {
@@ -1573,13 +1619,7 @@ impl App {
             if act {
                 match self.confirm.take().unwrap() {
                     Confirm::Remove { root, name, delete_files } => {
-                        let guard = VmBundle::open(&root).map_or(Ok(()), |b| if delete_files { vc_core::template::release_for_removal(&b) } else { vc_core::template::guard_removal(&b) });
-                        let result = guard.and_then(|_| self.lib.remove(&root)).and_then(|_| {
-                            if delete_files {
-                                std::fs::remove_dir_all(&root)?;
-                            }
-                            Ok(())
-                        });
+                        let result = self.lib.remove_vm(&root, delete_files);
                         match result {
                             Ok(()) => self.toast(format!("“{name}” removed"), false),
                             Err(e) => self.toast(format!("{e:#}"), true),

@@ -289,6 +289,7 @@ pub fn take_resume_state(vm: &VmBundle) -> Result<Option<PathBuf>> {
 }
 
 fn take(vm: &VmBundle, name: &str, mut live: Option<&mut dyn LiveVm>) -> Result<Snapshot> {
+    crate::template::refuse_if_template(vm, "take a snapshot of")?;
     if live.is_none() {
         ensure_stopped(vm)?;
     }
@@ -409,8 +410,16 @@ fn freeze(
     Ok(snapshot)
 }
 
+/// Copies a file over another one, which is either the old or the complete
+/// new one if this is interrupted.
+fn replace_with_copy(from: &Path, to: &Path) -> Result<()> {
+    let data = zeroize::Zeroizing::new(fs::read(from).with_context(|| format!("read {}", from.display()))?);
+    vc_tpm::seal::write_atomic(to, &data)
+}
+
 /// Returns the VM to the state of snapshot `id`; the current state is lost.
 pub fn restore(vm: &VmBundle, id: Uuid) -> Result<()> {
+    crate::template::refuse_if_template(vm, "restore a snapshot of")?;
     ensure_stopped(vm)?;
     let mut tree = load(vm)?;
     let snapshot = tree.get(id).context("snapshot not found")?.clone();
@@ -425,10 +434,10 @@ pub fn restore(vm: &VmBundle, id: Uuid) -> Result<()> {
         vc_disk::vhdx::create_differencing(&disk, &layer)?;
     }
     if let Some(nvram) = &snapshot.nvram {
-        fs::copy(vm.resolve(nvram), vm.nvram_dir().join(NVRAM_FILE)).context("restore UEFI variable store")?;
+        replace_with_copy(&vm.resolve(nvram), &vm.nvram_dir().join(NVRAM_FILE)).context("restore UEFI variable store")?;
     }
     if let Some(tpm) = &snapshot.tpm {
-        fs::copy(vm.resolve(tpm), vm.tpm_state_path()).context("restore TPM state")?;
+        replace_with_copy(&vm.resolve(tpm), &vm.tpm_state_path()).context("restore TPM state")?;
     }
     tree.current = Some(id);
     tree.resume = snapshot.is_live().then_some(id);
@@ -438,6 +447,7 @@ pub fn restore(vm: &VmBundle, id: Uuid) -> Result<()> {
 /// Deletes snapshot `id`. Its data is merged into whatever builds on it
 /// (later snapshots and/or the current state), so no other state changes.
 pub fn delete(vm: &VmBundle, id: Uuid) -> Result<()> {
+    crate::template::refuse_if_template(vm, "delete a snapshot of")?;
     ensure_stopped(vm)?;
     let mut tree = load(vm)?;
     let snapshot = tree.get(id).context("snapshot not found")?.clone();

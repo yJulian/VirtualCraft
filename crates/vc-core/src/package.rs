@@ -110,6 +110,7 @@ fn embed_name(dir: &str, path: &Path, taken: &[Source]) -> String {
 
 /// Packs a (stopped) VM bundle into a `.vcraft` file.
 pub fn pack(bundle: &VmBundle, output: &Path, opts: &PackOptions, progress: Progress) -> Result<PackageManifest> {
+    crate::tpmkey::check_portable(bundle)?;
     let mut sources = Vec::new();
     walk(&bundle.root, &bundle.root, &mut sources)?;
     // A linked clone is packed as a standalone VM: its disks are flattened.
@@ -397,6 +398,8 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
     fs::rename(&staging, &target)?;
     let mut bundle = VmBundle::open(&target)?;
     if new_identity {
+        // An encrypted TPM state stays bound to the ID it was encrypted for.
+        bundle.config.hardware.tpm_key_vm = crate::tpmkey::origin_for_copy(&bundle)?;
         bundle.config.id = Uuid::new_v4();
         // A copy of a template is a normal VM; its clones belong to the original.
         bundle.config.template = false;

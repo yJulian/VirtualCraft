@@ -195,8 +195,44 @@ impl Library {
         Ok(())
     }
 
-    /// Unregisters a bundle (files are kept).
+    /// Unregisters a bundle (files are kept). A template with linked clones
+    /// stays (see [`crate::template::guard_removal_in`]).
     pub fn remove(&mut self, root: &Path) -> Result<()> {
+        self.check_removable(root, false)?;
+        self.unregister(root)
+    }
+
+    /// Removes a VM from the library and, with `delete_files`, deletes its
+    /// folder. The one place that does this: it refuses a template that
+    /// linked clones depend on, so no caller can forget the check.
+    pub fn remove_vm(&mut self, root: &Path, delete_files: bool) -> Result<()> {
+        self.check_removable(root, delete_files)?;
+        self.unregister(root)?;
+        if delete_files {
+            std::fs::remove_dir_all(root).with_context(|| format!("delete {}", root.display()))?;
+        }
+        Ok(())
+    }
+
+    fn check_removable(&self, root: &Path, delete_files: bool) -> Result<()> {
+        match VmBundle::open(root) {
+            Ok(b) => {
+                let known = self.bundles();
+                if delete_files {
+                    crate::template::release_for_removal_in(&b, &known)
+                } else {
+                    crate::template::guard_removal_in(&b, &known)
+                }
+            }
+            // Unreadable but with a clone list: it may well be a template.
+            Err(_) if root.join(crate::template::TEMPLATE_FILE).exists() => {
+                bail!("{} looks like a template but its vm.toml cannot be read; not removing it", root.display())
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn unregister(&mut self, root: &Path) -> Result<()> {
         let before = self.config.vms.len();
         let base = self.base_dir.clone();
         self.config.vms.retain(|p| {

@@ -103,7 +103,7 @@ impl CloneDialog {
                 ui.label(RichText::new("An independent copy of the current state; the disk files are copied.").weak());
             }
             ui.add_space(4.0);
-            ui.label(RichText::new("The clone gets a new network identity and a fresh TPM (it does not share the original's keys).").weak());
+            ui.label(RichText::new("The clone gets a new network identity and a fresh TPM (it does not share the original's keys and is not encrypted).").weak());
 
             let name = self.name.trim().to_string();
             let duplicate = self.taken.contains(&name);

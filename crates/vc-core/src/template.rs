@@ -61,11 +61,48 @@ pub struct CloneRef {
 }
 
 impl CloneRef {
-    /// Whether the clone still exists and still builds on `template_id`.
-    fn is_alive(&self, template_id: Uuid) -> bool {
-        VmBundle::open(&self.root)
-            .is_ok_and(|b| b.config.id == self.vm && b.config.linked_base.as_ref().is_some_and(|l| l.template_id == template_id))
+    /// What is known about the clone. Fails closed: only a certain answer
+    /// makes a clone [`Presence::Gone`]; an unplugged drive, a share that is
+    /// offline or a damaged `vm.toml` leave it [`Presence::Unreachable`], and
+    /// an unreachable clone keeps protecting the template.
+    fn presence(&self, template_id: Uuid) -> Presence {
+        match fs::metadata(&self.root) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Presence::Gone("the bundle path is no longer a directory".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Missing is only certain if the parent can be listed.
+                return match self.root.parent().map(fs::read_dir) {
+                    Some(Ok(_)) => Presence::Gone("the bundle folder does not exist".into()),
+                    _ => Presence::Unreachable("its location cannot be read (drive or share not connected?)".into()),
+                };
+            }
+            Err(e) => return Presence::Unreachable(format!("cannot be read: {e}")),
+        }
+        match VmBundle::open(&self.root) {
+            Ok(b) if b.config.id != self.vm => Presence::Gone("the folder now holds a different VM".into()),
+            Ok(b) if b.config.linked_base.as_ref().is_none_or(|l| l.template_id != template_id) => {
+                Presence::Gone("it no longer depends on this template".into())
+            }
+            Ok(_) => Presence::Alive,
+            Err(e) => Presence::Unreachable(format!("its vm.toml cannot be read: {e:#}")),
+        }
     }
+}
+
+enum Presence {
+    Alive,
+    /// Certainly deleted, replaced or independent.
+    Gone(String),
+    Unreachable(String),
+}
+
+/// A clone that still holds on to its template.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloneStatus {
+    pub clone: CloneRef,
+    /// `None`: it was found and builds on the template; else why it could
+    /// not be checked (it protects the template all the same).
+    pub unreachable: Option<String>,
 }
 
 fn state_path(vm: &VmBundle) -> PathBuf {
@@ -74,8 +111,14 @@ fn state_path(vm: &VmBundle) -> PathBuf {
 
 fn load(vm: &VmBundle) -> Result<State> {
     let p = state_path(vm);
-    let text = fs::read_to_string(&p).with_context(|| format!("read {} (is “{}” really a template?)", p.display(), vm.config.name))?;
-    serde_json::from_str(&text).with_context(|| format!("{} is invalid", p.display()))
+    let text = fs::read_to_string(&p).with_context(|| {
+        format!(
+            "read {} – the list of linked clones of “{}” is unavailable, so nothing is removed or changed. Restore the file from a backup, or rebuild it with `template rescan`",
+            p.display(),
+            vm.config.name
+        )
+    })?;
+    serde_json::from_str(&text).with_context(|| format!("{} is damaged (restore it from a backup or rebuild it with `template rescan`)", p.display()))
 }
 
 fn store(vm: &VmBundle, s: &State) -> Result<()> {
@@ -84,6 +127,30 @@ fn store(vm: &VmBundle, s: &State) -> Result<()> {
     fs::write(&tmp, serde_json::to_string_pretty(s)?).with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, &p)?;
     Ok(())
+}
+
+/// Holds the template's state lock (several processes may create clones).
+struct StateLock(#[allow(dead_code)] fs::File);
+
+fn lock_state(vm: &VmBundle) -> Result<StateLock> {
+    let path = vm.root.join("template.lock");
+    for _ in 0..100 {
+        match crate::tpmkey::try_lock(&path) {
+            Ok(Some(f)) => return Ok(StateLock(f)),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return Err(e).with_context(|| format!("lock {}", path.display())),
+        }
+    }
+    bail!("the clone list of “{}” is in use by another process", vm.config.name)
+}
+
+/// Read-modify-write of `template.json` under the lock.
+fn update<R>(vm: &VmBundle, f: impl FnOnce(&mut State) -> Result<R>) -> Result<R> {
+    let _lock = lock_state(vm)?;
+    let mut s = load(vm)?;
+    let r = f(&mut s)?;
+    store(vm, &s)?;
+    Ok(r)
 }
 
 fn set_readonly(path: &Path, on: bool) -> Result<()> {
@@ -126,6 +193,7 @@ pub fn check_startable(vm: &VmBundle) -> Result<()> {
     }
     if vm.config.linked_base.is_some() {
         verify_base(vm)?;
+        refresh_record(vm);
     }
     Ok(())
 }
@@ -167,34 +235,128 @@ pub fn verify_base(vm: &VmBundle) -> Result<()> {
 
 // ---------------------------------------------------------------- queries
 
-/// The live linked clones of a template.
-pub fn clones(vm: &VmBundle) -> Vec<CloneRef> {
-    load(vm).map(|s| s.clones.into_iter().filter(|c| c.is_alive(vm.config.id)).collect()).unwrap_or_default()
+/// The clones that hold on to the template: found ones and unreachable ones.
+/// Errors when the list itself cannot be read.
+pub fn clones(vm: &VmBundle) -> Result<Vec<CloneStatus>> {
+    let s = load(vm)?;
+    Ok(s.clones
+        .into_iter()
+        .filter_map(|c| match c.presence(vm.config.id) {
+            Presence::Alive => Some(CloneStatus { clone: c, unreachable: None }),
+            Presence::Unreachable(why) => Some(CloneStatus { clone: c, unreachable: Some(why) }),
+            Presence::Gone(_) => None,
+        })
+        .collect())
+}
+
+/// Refuses an operation on a template (it would break its linked clones).
+pub fn refuse_if_template(vm: &VmBundle, what: &str) -> Result<()> {
+    if vm.config.template {
+        bail!("Cannot {what} “{}”: it is a template and its disks must stay as they are. Turn template mode off first (needs no linked clones).", vm.config.name);
+    }
+    Ok(())
 }
 
 /// Refuses to remove or delete a template while linked clones exist (and
-/// names them). Also lifts the write protection of a template without clones
-/// so its files can be deleted.
-pub fn guard_removal(vm: &VmBundle) -> Result<()> {
+/// names them). `known` are the VMs of the library: a clone that was moved
+/// but is registered there is found by its link to the template.
+pub fn guard_removal_in(vm: &VmBundle, known: &[VmBundle]) -> Result<()> {
     if !vm.config.template {
         return Ok(());
     }
-    let live = clones(vm);
-    if !live.is_empty() {
-        let list: Vec<String> = live.iter().map(|c| format!("“{}” ({})", c.name, c.root.display())).collect();
+    let mut list: Vec<String> = clones(vm)?
+        .iter()
+        .map(|c| match &c.unreachable {
+            None => format!("“{}” ({})", c.clone.name, c.clone.root.display()),
+            Some(why) => format!("“{}” ({}; {why}; if it is gone for good: `template forget-clone`)", c.clone.name, c.clone.root.display()),
+        })
+        .collect();
+    for k in known {
+        let linked = k.config.linked_base.as_ref().is_some_and(|l| l.template_id == vm.config.id);
+        if linked && !list.iter().any(|l| l.contains(&k.root.display().to_string())) {
+            list.push(format!("“{}” ({})", k.config.name, k.root.display()));
+        }
+    }
+    if !list.is_empty() {
         bail!(
             "“{}” is the template of {} linked clone(s): {}. Delete them or turn them into full VMs first.",
             vm.config.name,
-            live.len(),
+            list.len(),
             list.join(", ")
         );
     }
     Ok(())
 }
 
+pub fn guard_removal(vm: &VmBundle) -> Result<()> {
+    guard_removal_in(vm, &[])
+}
+
+/// Drops the record of a clone that is gone for good (e.g. its drive was
+/// destroyed). Its disks, if they turn up again, no longer have a base that
+/// is protected – only do this when sure.
+pub fn forget_clone(tpl: &VmBundle, clone_id: &str) -> Result<CloneRef> {
+    update(tpl, |s| {
+        let hits: Vec<usize> =
+            s.clones.iter().enumerate().filter(|(_, c)| c.vm.to_string().starts_with(&clone_id.to_lowercase())).map(|(i, _)| i).collect();
+        match hits.as_slice() {
+            [i] => Ok(s.clones.remove(*i)),
+            [] => bail!("no clone with the ID {clone_id} is recorded"),
+            _ => bail!("the ID {clone_id} matches several clones; give more digits"),
+        }
+    })
+}
+
+/// Rebuilds a lost or damaged `template.json` from the base disks as they are
+/// now plus the clones found in `known` (the library). Clones elsewhere are
+/// not recorded: check before deleting anything.
+pub fn rescan(vm: &mut VmBundle, known: &[VmBundle]) -> Result<usize> {
+    if !vm.config.template {
+        bail!("“{}” is not a template", vm.config.name);
+    }
+    let mut disks = Vec::new();
+    for d in writable(vm) {
+        disks.push(BaseDisk { file: d.file.clone(), id: vc_disk::vhdx::data_write_id(&vm.resolve(&d.file))? });
+    }
+    let found: Vec<CloneRef> = known
+        .iter()
+        .filter(|k| k.config.linked_base.as_ref().is_some_and(|l| l.template_id == vm.config.id))
+        .map(|k| CloneRef { vm: k.config.id, name: k.config.name.clone(), root: k.root.clone() })
+        .collect();
+    let n = found.len();
+    let _lock = lock_state(vm)?;
+    store(vm, &State { disks, clones: found })?;
+    Ok(n)
+}
+
+/// A linked clone that is opened or started in a new place updates its record
+/// in the template (best effort: the template may not be reachable).
+fn refresh_record(vm: &VmBundle) {
+    let Some(base) = &vm.config.linked_base else { return };
+    let Ok(tpl) = VmBundle::open(&base.template_root) else { return };
+    if tpl.config.id != base.template_id {
+        return;
+    }
+    let _ = update(&tpl, |s| {
+        match s.clones.iter_mut().find(|c| c.vm == vm.config.id) {
+            Some(c) if c.root != vm.root || c.name != vm.config.name => {
+                c.root = vm.root.clone();
+                c.name = vm.config.name.clone();
+            }
+            Some(_) => {}
+            None => s.clones.push(CloneRef { vm: vm.config.id, name: vm.config.name.clone(), root: vm.root.clone() }),
+        }
+        Ok(())
+    });
+}
+
 /// [`guard_removal`], then removes the write protection from the files.
 pub fn release_for_removal(vm: &VmBundle) -> Result<()> {
-    guard_removal(vm)?;
+    release_for_removal_in(vm, &[])
+}
+
+pub fn release_for_removal_in(vm: &VmBundle, known: &[VmBundle]) -> Result<()> {
+    guard_removal_in(vm, known)?;
     if vm.config.template {
         for d in writable(vm) {
             let p = vm.resolve(&d.file);
@@ -258,10 +420,14 @@ pub fn mark(vm: &mut VmBundle) -> Result<()> {
 
 /// Turns a template without clones back into a normal VM.
 pub fn unmark(vm: &mut VmBundle) -> Result<()> {
+    unmark_in(vm, &[])
+}
+
+pub fn unmark_in(vm: &mut VmBundle, known: &[VmBundle]) -> Result<()> {
     if !vm.config.template {
         bail!("“{}” is not a template", vm.config.name);
     }
-    guard_removal(vm)?;
+    guard_removal_in(vm, known)?;
     for d in writable(vm) {
         let p = vm.resolve(&d.file);
         if p.is_file() {
@@ -316,6 +482,8 @@ pub fn create_linked(tpl: &VmBundle, name: &str, dest_dir: &Path, progress: Prog
     config.created = Utc::now();
     config.template = false;
     config.startup = Default::default();
+    // The clone has no TPM state; it must not claim the template's key either.
+    config.hardware.tpm_key_vm = None;
     config.linked_base = Some(LinkedBase {
         template_id: tpl.config.id,
         template_name: tpl.config.name.clone(),
@@ -339,6 +507,17 @@ pub fn create_linked(tpl: &VmBundle, name: &str, dest_dir: &Path, progress: Prog
     }
     progress(0, links.len() as u64);
     let dst = VmBundle::create(dest_dir, config)?;
+    // Recorded before it is usable: a crash leaves a record too many, never one too few.
+    let recorded = update(tpl, |s| {
+        s.clones.retain(|c| c.vm != dst.config.id && !matches!(c.presence(tpl.config.id), Presence::Gone(_)));
+        s.clones.push(CloneRef { vm: dst.config.id, name: dst.config.name.clone(), root: dst.root.clone() });
+        Ok(())
+    })
+    .context("record the clone in the template");
+    if let Err(e) = recorded {
+        let _ = fs::remove_dir_all(&dst.root);
+        return Err(e);
+    }
     let result = (|| -> Result<()> {
         for (n, (i, parent)) in links.iter().enumerate() {
             let target = dst.resolve(&dst.config.disks[*i].file);
@@ -349,13 +528,14 @@ pub fn create_linked(tpl: &VmBundle, name: &str, dest_dir: &Path, progress: Prog
         if let Some(c) = &seed {
             cloudimg::reseed(&dst, c)?;
         }
-        let mut s = load(tpl)?;
-        s.clones.retain(|c| c.vm != dst.config.id && c.is_alive(tpl.config.id));
-        s.clones.push(CloneRef { vm: dst.config.id, name: dst.config.name.clone(), root: dst.root.clone() });
-        store(tpl, &s).context("record the clone in the template")
+        Ok(())
     })();
     if let Err(e) = result {
         let _ = fs::remove_dir_all(&dst.root);
+        let _ = update(tpl, |s| {
+            s.clones.retain(|c| c.vm != dst.config.id);
+            Ok(())
+        });
         return Err(e);
     }
     Ok(dst)
@@ -403,10 +583,10 @@ pub fn make_full(vm: &mut VmBundle, progress: Progress) -> Result<()> {
     // The template no longer counts this VM among its clones.
     if let Ok(tpl) = VmBundle::open(&base.template_root) {
         if tpl.config.id == base.template_id {
-            if let Ok(mut s) = load(&tpl) {
+            let _ = update(&tpl, |s| {
                 s.clones.retain(|c| c.vm != vm.config.id);
-                let _ = store(&tpl, &s);
-            }
+                Ok(())
+            });
         }
     }
     Ok(())
@@ -541,7 +721,7 @@ mod tests {
         assert_eq!(hash(&base_disk), before, "base must not change");
 
         // Protection: unmarking and removal list the clones and refuse.
-        assert_eq!(clones(&vm).len(), 2);
+        assert_eq!(clones(&vm).unwrap().len(), 2);
         let err = unmark(&mut vm).unwrap_err().to_string();
         assert!(err.contains("Clone A") && err.contains("Clone B"), "{err}");
         assert!(guard_removal(&vm).unwrap_err().to_string().contains("Clone A"));
@@ -554,7 +734,7 @@ mod tests {
         assert!(a.config.linked_base.is_none());
         assert_eq!(vc_disk::vhdx::parent_of(&a.resolve(&a.config.disks[0].file)).unwrap(), None);
         assert_eq!(&read(&a.resolve(&a.config.disks[0].file), 17), b"AAAAlate data\0\0\0\0");
-        assert_eq!(clones(&vm).len(), 1);
+        assert_eq!(clones(&vm).unwrap().len(), 1);
         assert!(make_full(&mut a, &mut |_, _| {}).is_err());
 
         // Pack flattening of the remaining linked clone.
@@ -587,7 +767,7 @@ mod tests {
 
         // Last clone gone: the template can be released.
         fs::remove_dir_all(&b.root).unwrap();
-        assert!(clones(&vm).is_empty());
+        assert!(clones(&vm).unwrap().is_empty());
         let a_root = a.root.clone();
         unmark(&mut vm).unwrap();
         assert!(!vm.config.template && !state_path(&vm).exists());
@@ -626,6 +806,179 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+
+    fn temp() -> (PathBuf, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("vc-tpl-{}", Uuid::new_v4()));
+        let lib = tmp.join("lib");
+        (tmp, lib)
+    }
+
+    #[test]
+    fn unreachable_clones_keep_protecting_the_template() {
+        let (tmp, lib) = temp();
+        let mut vm = make_vm(&lib, "Base");
+        mark(&mut vm).unwrap();
+        let a = create_linked(&vm, "A", &lib, &mut |_, _| {}).unwrap();
+        let b = create_linked(&vm, "B", &lib, &mut |_, _| {}).unwrap();
+
+        // Damaged vm.toml: cannot be read, so it counts.
+        let good = fs::read(a.config_path()).unwrap();
+        fs::write(a.config_path(), b"this is [not toml").unwrap();
+        let err = guard_removal(&vm).unwrap_err().to_string();
+        assert!(err.contains("“A”") && err.contains("vm.toml cannot be read"), "{err}");
+        assert!(unmark(&mut vm).is_err());
+        // Creating another clone does not drop the unreadable one's record.
+        let c = create_linked(&vm, "C", &lib, &mut |_, _| {}).unwrap();
+        assert_eq!(clones(&vm).unwrap().len(), 3);
+        fs::write(a.config_path(), good).unwrap();
+
+        // A location that cannot be listed (drive missing): unreachable.
+        update(&vm, |s| {
+            s.clones.push(CloneRef { vm: Uuid::new_v4(), name: "Far".into(), root: tmp.join("no-such-drive").join("Far.vcvm") });
+            Ok(())
+        })
+        .unwrap();
+        let far = clones(&vm).unwrap().into_iter().find(|s| s.clone.name == "Far").unwrap();
+        assert!(far.unreachable.is_some());
+        assert!(guard_removal(&vm).unwrap_err().to_string().contains("Far"));
+
+        // Deleted for certain (parent readable, folder gone): not counted.
+        fs::remove_dir_all(&b.root).unwrap();
+        assert!(clones(&vm).unwrap().iter().all(|s| s.clone.name != "B"));
+        // A different VM in the folder, or a clone that became independent: gone.
+        let mut other = c.clone();
+        other.config.linked_base = None;
+        other.save().unwrap();
+        assert!(clones(&vm).unwrap().iter().all(|s| s.clone.name != "C"));
+
+        // The deliberate way out.
+        let id = clones(&vm).unwrap().into_iter().find(|s| s.clone.name == "Far").unwrap().clone.vm.to_string();
+        forget_clone(&vm, &id[..8]).unwrap();
+        assert!(forget_clone(&vm, &id[..8]).is_err());
+        make_full(&mut VmBundle::open(&a.root).unwrap(), &mut |_, _| {}).unwrap();
+        assert!(clones(&vm).unwrap().is_empty());
+        unmark(&mut vm).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_lost_clone_list_blocks_instead_of_allowing_deletion() {
+        let (tmp, lib) = temp();
+        let mut vm = make_vm(&lib, "Base");
+        mark(&mut vm).unwrap();
+        let c = create_linked(&vm, "A", &lib, &mut |_, _| {}).unwrap();
+        for damage in [None, Some("{ broken")] {
+            match damage {
+                None => fs::remove_file(state_path(&vm)).unwrap(),
+                Some(t) => fs::write(state_path(&vm), t).unwrap(),
+            }
+            assert!(clones(&vm).is_err());
+            assert!(guard_removal(&vm).is_err());
+            assert!(release_for_removal(&vm).is_err());
+            assert!(unmark(&mut vm).is_err());
+            assert!(create_linked(&vm, "B", &lib, &mut |_, _| {}).is_err());
+        }
+        // The library knows the clone: rebuilding finds it again.
+        let n = rescan(&mut vm, &[c.clone()]).unwrap();
+        assert_eq!(n, 1);
+        assert!(guard_removal(&vm).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nothing_can_change_the_disks_of_a_template() {
+        let (tmp, lib) = temp();
+        let mut vm = make_vm(&lib, "Base");
+        mark(&mut vm).unwrap();
+        let disk = vm.root.join("disks/disk0.vhdx");
+        let before = hash(&disk);
+        assert!(snapshot::create(&vm, "x").unwrap_err().to_string().contains("template"));
+        assert!(snapshot::restore(&vm, Uuid::new_v4()).unwrap_err().to_string().contains("template"));
+        assert!(snapshot::delete(&vm, Uuid::new_v4()).unwrap_err().to_string().contains("template"));
+        let ops = [
+            crate::disktools::DiskOp::Resize { new_bytes: 64 << 20 },
+            crate::disktools::DiskOp::Compact,
+            crate::disktools::DiskOp::Convert { to: DiskFormat::Raw },
+        ];
+        for op in ops {
+            assert!(crate::disktools::blocker(&vm, 0).unwrap().is_some());
+            assert!(crate::disktools::run(&mut vm.clone(), 0, &op, &mut |_, _| {}).is_err());
+        }
+        assert!(make_full(&mut vm.clone(), &mut |_, _| {}).is_err());
+        assert!(snapshot::load(&vm).unwrap().is_empty());
+        assert_eq!(hash(&disk), before);
+        assert!(crate::autosnap::before_start(&vm).is_none() || snapshot::load(&vm).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_library_removes_vms_only_through_the_guard() {
+        let (tmp, lib_dir) = temp();
+        let mut lib = crate::Library::open_at(tmp.join("home"), true).unwrap();
+        let mut vm = make_vm(&lib_dir, "Base");
+        lib.add(&vm.root).unwrap();
+        mark(&mut vm).unwrap();
+        let c = create_linked(&vm, "A", &lib_dir, &mut |_, _| {}).unwrap();
+        lib.add(&c.root).unwrap();
+        for (delete, f) in [(false, 0), (true, 1)] {
+            let e = lib.remove_vm(&vm.root, delete).unwrap_err().to_string();
+            assert!(e.contains("“A”"), "{e}");
+            let _ = f;
+        }
+        assert!(lib.remove(&vm.root).is_err());
+        assert!(vm.root.exists() && lib.contains(&vm.root));
+        // A clone moved elsewhere and not recorded under the new path is found through the library.
+        update(&vm, |s| {
+            s.clones.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(lib.remove_vm(&vm.root, true).is_err());
+        assert!(vm.root.exists());
+        // Without clones the template can be deleted (write protection lifted).
+        lib.remove_vm(&c.root, true).unwrap();
+        lib.remove_vm(&vm.root, true).unwrap();
+        assert!(!vm.root.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_clone_creation_loses_no_record() {
+        let (tmp, lib) = temp();
+        let mut vm = make_vm(&lib, "Base");
+        mark(&mut vm).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let (vm, lib) = (vm.clone(), lib.clone());
+                std::thread::spawn(move || create_linked(&vm, &format!("C{i}"), &lib, &mut |_, _| {}).unwrap().root)
+            })
+            .collect();
+        let roots: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let recorded = clones(&vm).unwrap();
+        assert_eq!(recorded.len(), 8);
+        for r in roots {
+            assert!(recorded.iter().any(|s| s.clone.root == r));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_clone_that_starts_somewhere_else_updates_its_record() {
+        let (tmp, lib) = temp();
+        let mut vm = make_vm(&lib, "Base");
+        mark(&mut vm).unwrap();
+        let c = create_linked(&vm, "A", &lib, &mut |_, _| {}).unwrap();
+        let new_root = tmp.join("elsewhere").join("A.vcvm");
+        fs::create_dir_all(new_root.parent().unwrap()).unwrap();
+        fs::rename(&c.root, &new_root).unwrap();
+        // Moved and not yet opened: it is not found, and says so when started.
+        let moved = VmBundle::open(&new_root).unwrap();
+        check_startable(&moved).unwrap();
+        let list = clones(&vm).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].clone.root, moved.root);
+        let _ = fs::remove_dir_all(&tmp);
+    }
     #[test]
     fn marking_refuses_unsuitable_vms() {
         let tmp = std::env::temp_dir().join(format!("vc-tpl-{}", Uuid::new_v4()));
