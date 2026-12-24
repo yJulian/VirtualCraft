@@ -8,6 +8,8 @@ use vc_core::{Backend, BackendKind, DiskFormat, GpuMode, VmBundle};
 use vc_hyperv::HyperVBackend;
 use vc_vmm::NativeBackend;
 
+
+pub mod ops;
 pub use vc_hyperv::{hyperv_notes, DEPRECATED as HYPERV_DEPRECATED};
 #[cfg(windows)]
 pub use vc_hyperv::grant_hyperv_access;

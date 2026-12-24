@@ -85,9 +85,7 @@ impl Library {
     /// Opens the library at its default location (see module docs).
     pub fn open_default() -> Result<Self> {
         if let Some(home) = std::env::var_os("VIRTUALCRAFT_HOME") {
-            let mut lib = Self::open_at(PathBuf::from(home), false)?;
-            lib.self_contained = true;
-            return Ok(lib);
+            return Self::open_home(PathBuf::from(home));
         }
         if let Some(dir) = exe_dir().filter(|d| d.join(PORTABLE_MARKER).exists()) {
             return Self::open_at(dir, true);
@@ -97,6 +95,13 @@ impl Library {
             .config_dir()
             .join("VirtualCraft");
         Self::open_at(base, false)
+    }
+
+    /// Opens a self-contained library in `home` (what `VIRTUALCRAFT_HOME` selects).
+    pub fn open_home(home: PathBuf) -> Result<Self> {
+        let mut lib = Self::open_at(home, false)?;
+        lib.self_contained = true;
+        Ok(lib)
     }
 
     /// Opens a library in `base_dir`; in portable mode VMs live next to it.
