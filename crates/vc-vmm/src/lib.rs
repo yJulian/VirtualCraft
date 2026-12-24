@@ -67,6 +67,8 @@ pub mod usb_host;
 pub mod boot;
 pub mod bus;
 pub mod devices;
+#[cfg(feature = "fuzzing")]
+pub mod fuzz;
 pub mod memory;
 mod mptable;
 pub mod vm;

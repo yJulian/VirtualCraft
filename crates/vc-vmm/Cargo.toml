@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+# Fuzz targets (`fuzz/`, docs/technical.md "Fuzzing"): devices driven by arbitrary guest actions.
+fuzzing = []
 default = ["bundled-firmware"]
 # Embed OVMF and SeaBIOS from firmware/ (firmware boots without extra files)
 bundled-firmware = []
