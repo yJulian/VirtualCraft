@@ -159,6 +159,9 @@ pub struct VmCounters {
     pub net_rx_packets: u64,
     pub net_tx_bytes: u64,
     pub net_tx_packets: u64,
+    /// Process the VM runs in; not the one that was started if that only
+    /// supervises it (sandbox).
+    pub pid: Option<u32>,
     /// Balloon device of the VM, if it has one.
     pub balloon: Option<BalloonInfo>,
 }
@@ -225,6 +228,7 @@ impl VmCounters {
             net_rx_packets: n("net_rx_packets")?,
             net_tx_bytes: n("net_tx_bytes")?,
             net_tx_packets: n("net_tx_packets")?,
+            pid: v.get("pid").and_then(Value::as_u64).map(|p| p as u32),
             balloon: v.get("balloon").map(BalloonInfo::from_json),
         })
     }
@@ -363,7 +367,8 @@ impl Sampler {
         self.from_vmm = vm.is_some();
         self.net_available = vm.is_some();
         self.balloon = vm.as_ref().and_then(|v| v.balloon.clone());
-        let cur = Raw { at: Instant::now(), vm, process: process_metrics(info.pid) };
+        let pid = vm.as_ref().and_then(|v| v.pid).unwrap_or(info.pid);
+        let cur = Raw { at: Instant::now(), vm, process: process_metrics(pid) };
         if let Some(prev) = self.prev.replace(cur.clone()) {
             // The VMM's own CPU count is authoritative when we have it.
             let n = cur.vm.as_ref().map_or(cpus, |v| v.cpus);

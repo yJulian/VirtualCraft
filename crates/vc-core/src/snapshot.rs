@@ -146,7 +146,7 @@ pub trait LiveVm {
     fn reopen_disks(&mut self) -> Result<()>;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SnapshotDisk {
     /// The disk's path in `vm.toml`.
     pub disk: PathBuf,
@@ -211,7 +211,21 @@ pub fn load(vm: &VmBundle) -> Result<SnapshotTree> {
     }
 }
 
-fn save(vm: &VmBundle, tree: &SnapshotTree) -> Result<()> {
+/// Writes `snapshots.toml` in place of [`save`] (see [`save_through`]).
+pub type Saver = fn(&SnapshotTree) -> Result<()>;
+
+static SAVER: std::sync::OnceLock<Saver> = std::sync::OnceLock::new();
+
+/// Makes this process hand the snapshot tree to `saver` instead of writing
+/// it: the sandboxed VM process may not write the bundle's top folder.
+pub fn save_through(saver: Saver) {
+    let _ = SAVER.set(saver);
+}
+
+pub fn save(vm: &VmBundle, tree: &SnapshotTree) -> Result<()> {
+    if let Some(saver) = SAVER.get() {
+        return saver(tree);
+    }
     let path = tree_path(vm);
     if tree.is_empty() {
         if path.exists() {

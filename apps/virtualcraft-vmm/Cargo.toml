@@ -19,3 +19,6 @@ libc.workspace = true
 
 [build-dependencies]
 winresource.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

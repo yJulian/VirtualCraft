@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
@@ -23,18 +23,20 @@ impl Drop for Endpoint {
     }
 }
 
+/// The endpoint opened before the sandbox closed.
+static PREPARED: Mutex<Option<(PathBuf, Result<UnixListener>)>> = Mutex::new(None);
+
+/// Opens the endpoint for a later [`listen`]: the sandboxed VM process can
+/// no longer do it, nor may it have threads before.
+pub fn prepare(path: &Path) {
+    *PREPARED.lock().unwrap() = Some((path.to_path_buf(), bind(path)));
+}
+
 /// Opens the endpoint and serves its clients on a thread of its own.
 pub fn listen(path: &Path, hub: Arc<Hub>) -> Result<Endpoint> {
-    if let Some(dir) = path.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).context("create the socket's folder")?;
-    }
-    // Left over from a VM process that was killed.
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
-        let _ = std::fs::remove_file(path);
-    }
-    let listener = UnixListener::bind(path).with_context(|| format!("open {}", path.display()))?;
+    let prepared = PREPARED.lock().unwrap().take_if(|(p, _)| p == path);
+    let listener = prepared.map_or_else(|| bind(path), |(_, l)| l)?;
     let endpoint = Endpoint { path: path.to_path_buf() };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).context("restrict the socket")?;
     std::thread::Builder::new().name("vsock-accept".into()).spawn(move || {
         for stream in listener.incoming() {
             match stream {
@@ -50,6 +52,19 @@ pub fn listen(path: &Path, hub: Arc<Hub>) -> Result<Endpoint> {
         }
     })?;
     Ok(endpoint)
+}
+
+fn bind(path: &Path) -> Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).context("create the socket's folder")?;
+    }
+    // Left over from a VM process that was killed.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path).with_context(|| format!("open {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).context("restrict the socket")?;
+    Ok(listener)
 }
 
 /// Whether the client belongs to the user of this process (or is root, who

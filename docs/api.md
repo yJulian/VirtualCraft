@@ -152,8 +152,9 @@ A **VM** summary: `{id, name, state, state_detail, os, cpus, memory_mib, backend
 ### `vm.get`
 `{vm}` → the summary plus `config` (the VM's settings as in `vm.toml`, **without
 secrets**; `config.vnc.password_set` tells whether a VNC password exists),
-`tpm` (`enabled`, `state.encryption`: `none`, `encrypted` [with `passphrase`, `account_store`], `interrupted`, `unknown`), `runtime` (`null` or `{backend, pid, accelerator, started, serial, vnc}`;
-`vnc` is `host:port`, never with a password) and `problems` (what would keep it
+`tpm` (`enabled`, `state.encryption`: `none`, `encrypted` [with `passphrase`, `account_store`], `interrupted`, `unknown`), `runtime` (`null` or `{backend, pid, accelerator, started, serial, vnc, sandbox}`;
+`vnc` is `host:port`, never with a password; `sandbox` is `null` or `{mode, layers:[{name, active, detail}]}`,
+the restrictions of the VM process as it finds them itself, see "Sandbox" in technical.md) and `problems` (what would keep it
 from starting).
 
 ### `vm.create` (job)
@@ -173,7 +174,7 @@ backend, gpu, video, accel3d, monitors, tpm, audio_input, enlightenments,
 rng, vsock, guest_crash (`report`, `pause`, `power-off`, `off`), secure_boot, balloon, balloon_auto, balloon_min_mib, headless, graphical,
 network, network_name, vnc, vnc_listen, vnc_port, vnc_password (write-only),
 group, tag (comma separated), autostart, autostart_delay, autostart_order,
-on_host_shutdown, auto_snapshot, auto_snapshot_hours, auto_snapshot_keep`. Only
+on_host_shutdown, sandbox (`auto`, `strict`, `off`), auto_snapshot, auto_snapshot_hours, auto_snapshot_keep`. Only
 labels and policies (group, tags, autostart, auto snapshots …) can change while the
 VM runs; everything else needs it powered off (`invalid_state`), exactly like
 `virtualcraft-cli set`. A rejected change leaves the VM untouched. If VNC is enabled

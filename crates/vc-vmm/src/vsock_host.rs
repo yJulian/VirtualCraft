@@ -75,7 +75,9 @@ impl Drop for Security {
 
 impl Security {
     fn current_user() -> Result<Security> {
-        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{})", current_sid()?));
+        let sids = [Some(current_sid()?), crate::sandbox::own_sid()];
+        let entries: String = sids.into_iter().flatten().map(|s| format!("(A;;GA;;;{s})")).collect();
+        let sddl = HSTRING::from(format!("D:P{entries}"));
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sd` receives a LocalAlloc block that `Security` frees.
         unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None) }

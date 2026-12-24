@@ -7,7 +7,7 @@ use eframe::egui::{self, RichText};
 use vc_core::disktools::{self, DiskOp};
 use vc_core::{
     BackendKind, BootOrder, ClipboardMode, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
-    GuestCrashAction, HostShutdown, NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
+    GuestCrashAction, HostShutdown, NetworkMode, NicModel, PortForward, Protocol, SandboxMode, VideoAdapter, VmBundle, VmConfig,
 };
 
 pub enum SettingsAction {
@@ -746,6 +746,15 @@ impl SettingsEditor {
                 if c.startup.on_host_shutdown != HostShutdown::Nothing {
                     ui.weak("Native backend only. Saving the state keeps the VM's memory; it resumes at its next start. A guest shutdown that takes too long is cut off.");
                 }
+
+                ui.add_space(8.0);
+                ui.heading("Sandbox");
+                egui::Grid::new("set-sandbox").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    ui.label("VM process");
+                    combo!(ui, "set-sandbox-mode", c.sandbox, SandboxMode);
+                    ui.end_row();
+                });
+                ui.weak("Native backend only. Keeps a guest that breaks out of its VM away from your files and programs. Turn it off only to find a problem.");
 
                 ui.add_space(8.0);
                 ui.heading("Automatic snapshots");

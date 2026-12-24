@@ -99,6 +99,19 @@ labeled_enum! {
 }
 
 labeled_enum! {
+    /// How far the VM process is cut off from the host (native backend, see
+    /// "Sandbox" in docs/technical.md). `auto` uses what is proven to work
+    /// with the VM's devices and logs what the host cannot do; `strict`
+    /// wants every layer or the VM does not start.
+    pub enum SandboxMode {
+        Auto => ("auto", "Automatic"),
+        Strict => ("strict", "Strict (or do not start)"),
+        Off => ("off", "Off"),
+    }
+    default = Auto
+}
+
+labeled_enum! {
     /// Text clipboard sharing between host and guest.
     pub enum ClipboardMode {
         Off => ("off", "Off"),
@@ -416,6 +429,15 @@ pub struct VmConfig {
     /// Set on a linked clone: the template whose disks it is built on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_base: Option<LinkedBase>,
+    /// Restrictions of the VM process on the host.
+    #[serde(default, skip_serializing_if = "SandboxMode::is_default")]
+    pub sandbox: SandboxMode,
+}
+
+impl SandboxMode {
+    pub fn is_default(&self) -> bool {
+        *self == SandboxMode::default()
+    }
 }
 
 /// Where a linked clone's base disks come from.
@@ -695,6 +717,7 @@ impl VmConfig {
             auto_snapshot: AutoSnapshot::default(),
             template: false,
             linked_base: None,
+            sandbox: SandboxMode::default(),
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;

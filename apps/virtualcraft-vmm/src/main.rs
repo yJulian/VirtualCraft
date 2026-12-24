@@ -32,11 +32,49 @@ struct Args {
     /// Write stdout/stderr to this file (used when started elevated).
     #[arg(long)]
     log: Option<PathBuf>,
+    /// The confined VM process: its connection to the supervisor.
+    #[arg(long, hide = true)]
+    sandbox_worker: Option<String>,
+    /// Self-test of the sandbox instead of running the VM.
+    #[arg(long, hide = true)]
+    sandbox_test: Option<PathBuf>,
+}
+
+/// Runs a VM on the native VMM: as supervisor or, started by it, as the
+/// confined VM process (`vc_vmm::sandbox`).
+fn run_native(a: Args) -> anyhow::Result<()> {
+    if let Some(channel) = &a.sandbox_worker {
+        vc_vmm::sandbox::enter(channel, &a.bundle, a.sandbox_test.as_deref())?;
+    }
+    let args = |tpm_key| vc_vmm::vmm::VmmArgs {
+        bundle: a.bundle.clone(),
+        monitor_port: a.monitor_port,
+        session_port: a.session_port,
+        serial_port: a.serial_port,
+        vnc_port: a.vnc_port,
+        tpm_key,
+    };
+    let key = a.tpm_key_stdin.then(read_tpm_key).transpose()?;
+    if a.sandbox_worker.is_some() {
+        let key = key.map(|line| vc_core::tpmkey::StateKey::from_line(&line)).transpose()?;
+        return vc_vmm::vmm::run(args(key));
+    }
+    // The log is this process's output already.
+    let mut forward = Vec::new();
+    let mut own = std::env::args().skip(1);
+    while let Some(arg) = own.next() {
+        if arg == "--log" {
+            own.next();
+        } else if !arg.starts_with("--log=") {
+            forward.push(arg);
+        }
+    }
+    vc_vmm::sandbox::start(args(None), forward, key, a.sandbox_test)
 }
 
 /// The TPM key from the launcher's pipe, read without std's buffer, which
 /// would keep a copy.
-fn read_tpm_key() -> anyhow::Result<vc_core::tpmkey::StateKey> {
+fn read_tpm_key() -> anyhow::Result<vc_core::tpmkey::Passphrase> {
     use std::io::Read;
     #[cfg(windows)]
     let handle = std::os::windows::io::AsHandle::as_handle(&std::io::stdin()).try_clone_to_owned()?;
@@ -44,7 +82,7 @@ fn read_tpm_key() -> anyhow::Result<vc_core::tpmkey::StateKey> {
     let handle = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?;
     let mut line = vc_core::tpmkey::Passphrase::new(String::with_capacity(4096));
     std::fs::File::from(handle).take(4096).read_to_string(&mut line)?;
-    vc_core::tpmkey::StateKey::from_line(&line)
+    Ok(line)
 }
 
 #[cfg(windows)]
@@ -70,8 +108,10 @@ fn redirect_output(path: &std::path::Path) -> anyhow::Result<()> {
 /// network (`vc_vmm::netswitch`), started by the first VM on that network.
 fn net_switch() -> Option<anyhow::Result<()>> {
     let mut args = std::env::args().skip(1);
-    (args.next().as_deref() == Some("--net-switch"))
-        .then(|| vc_vmm::netswitch::run_switch(&args.next().unwrap_or_default()))
+    (args.next().as_deref() == Some("--net-switch")).then(|| {
+        vc_vmm::sandbox::enter_switch();
+        vc_vmm::netswitch::run_switch(&args.next().unwrap_or_default())
+    })
 }
 
 #[cfg(windows)]
@@ -83,7 +123,6 @@ fn main() -> anyhow::Result<()> {
     if let Some(log) = &a.log {
         redirect_output(log)?;
     }
-    let tpm_key = a.tpm_key_stdin.then(read_tpm_key).transpose()?;
     if a.hyperv {
         vc_hyperv::proxy::run(vc_hyperv::proxy::ProxyArgs {
             bundle: a.bundle,
@@ -92,14 +131,7 @@ fn main() -> anyhow::Result<()> {
             serial_port: a.serial_port,
         })
     } else {
-        vc_vmm::vmm::run(vc_vmm::vmm::VmmArgs {
-            bundle: a.bundle,
-            monitor_port: a.monitor_port,
-            session_port: a.session_port,
-            serial_port: a.serial_port,
-            vnc_port: a.vnc_port,
-            tpm_key,
-        })
+        run_native(a)
     }
 }
 
@@ -128,13 +160,5 @@ fn main() -> anyhow::Result<()> {
     if a.hyperv {
         anyhow::bail!("Hyper-V VMs only run on Windows hosts");
     }
-    let tpm_key = a.tpm_key_stdin.then(read_tpm_key).transpose()?;
-    vc_vmm::vmm::run(vc_vmm::vmm::VmmArgs {
-        bundle: a.bundle,
-        monitor_port: a.monitor_port,
-        session_port: a.session_port,
-        serial_port: a.serial_port,
-        vnc_port: a.vnc_port,
-        tpm_key,
-    })
+    run_native(a)
 }
