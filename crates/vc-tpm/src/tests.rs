@@ -908,3 +908,22 @@ fn sealed_boxes() {
     let newer = String::from_utf8(a).unwrap().replace("\"version\": 1", "\"version\": 2");
     assert!(format!("{:#}", key.open(Purpose::State, newer.as_bytes()).unwrap_err()).contains("newer"));
 }
+
+/// Commands on NV indices accept any handle that exists in the handle area
+/// (a PCR, a hierarchy); only a defined index may reach the NV code.
+#[test]
+fn nv_commands_refuse_handles_that_are_not_indices() {
+    let mut t = started();
+    // 0x00000006 is a PCR handle: it exists, but is no NV index.
+    for (code, handles, auth) in [
+        (0x169u32, vec![6], false),
+        (0x122, vec![RH_OWNER, 6], true),
+        (0x13B, vec![6], true),
+        (0x14E, vec![RH_OWNER, 6], true),
+        (0x137, vec![RH_OWNER, 6], true),
+        (0x138, vec![RH_OWNER, 6], true),
+    ] {
+        let resp = t.execute(&cmd(code, &handles, auth, &[0, 0, 0, 0]), 0);
+        assert_ne!(rc_of(&resp), 0, "command {code:#x}");
+    }
+}

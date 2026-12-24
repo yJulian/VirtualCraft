@@ -195,6 +195,18 @@ impl Tpm {
 
     /// Executes an NV command.
     pub(crate) fn run_nv(&mut self, code: u32, handles: &[u32], p: &mut Reader, out: &mut Writer) -> Result<(), Rc> {
+        // The handle area only says that a handle exists as something (a PCR, a
+        // session ...); the slot that names the index must be a defined index.
+        let slot = match code {
+            0x169 | 0x13B => Some(0),
+            0x12A => None,
+            _ => Some(1),
+        };
+        if let Some(slot) = slot {
+            if !self.state.nv.contains_key(&handles[slot]) {
+                return Err(rc::handle(rc::HANDLE, slot as u32 + 1));
+            }
+        }
         match code {
             0x12A => self.nv_define_space(handles[0], p)?,
             0x122 => {
