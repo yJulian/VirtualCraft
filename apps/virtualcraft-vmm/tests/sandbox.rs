@@ -19,7 +19,7 @@ const FORBIDDEN: [&str; 8] = [
     "start a program",
     "open a process",
 ];
-const NEEDED: [&str; 2] = ["read vm.toml", "use own folder"];
+const NEEDED: [&str; 3] = ["read vm.toml", "use own folder", "read dropped files"];
 
 struct TempDir(PathBuf);
 
@@ -30,6 +30,8 @@ impl TempDir {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("outside")).unwrap();
         std::fs::write(dir.join("outside/secret.txt"), "secret").unwrap();
+        std::fs::create_dir_all(dir.join("outside/dropped/sub")).unwrap();
+        std::fs::write(dir.join("outside/dropped/sub/file"), "dropped").unwrap();
         TempDir(dir)
     }
 }
@@ -43,10 +45,20 @@ impl Drop for TempDir {
 fn vm(dir: &Path, mode: SandboxMode) -> VmBundle {
     let mut cfg = VmConfig::new("sandbox-test", OsType::Linux);
     cfg.sandbox = mode;
-    VmBundle::create(dir, cfg).unwrap()
+    let vm = VmBundle::create(dir, cfg).unwrap();
+    // What the GUI does when files are dropped on the display.
+    vc_core::runtime::set_dropped_files(&vm.root, &[dir.join("outside/dropped")]).unwrap();
+    vm
 }
 
 fn run(dir: &TempDir, vm: &VmBundle) -> (std::process::Output, Value) {
+    // Some distributions let nobody read the memory of a process that is not
+    // their child. This test allows it, so that only the sandbox is in the way.
+    // SAFETY: a plain call; kernels without that rule refuse it.
+    #[cfg(unix)]
+    unsafe {
+        libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY);
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_virtualcraft-vmm"))
         .args(["--monitor-port", "1", "--session-port", "2", "--serial-port", "3", "--bundle"])
         .arg(&vm.root)
@@ -91,10 +103,6 @@ fn without_the_sandbox_all_of_it_works() {
     assert!(out.status.success());
     assert_eq!(r["sandbox"]["layers"], serde_json::json!([]));
     for what in FORBIDDEN.iter().chain(&NEEDED) {
-        // Some distributions let no process read the memory of its parent.
-        if cfg!(unix) && *what == "open a process" {
-            continue;
-        }
         assert_eq!(r["results"][what], "ok", "{what}");
     }
     assert!(dir.0.join("outside/written.txt").exists());

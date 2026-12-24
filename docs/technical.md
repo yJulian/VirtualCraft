@@ -22,6 +22,7 @@ the development tools. For an overview see the [README](../README.md).
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
     - [Nested virtualization](#nested-virtualization-hardwarenested)
   - [Linux hosts (KVM) – experimental](#linux-hosts-kvm--experimental)
+  - [Sandbox](#sandbox-vc_vmmsandbox)
   - [Hyper-V backend (deprecated, GPU partitioning only)](#hyper-v-backend-deprecated-gpu-partitioning-only)
 - [Formats](#formats)
   - [VM bundle (`Name.vcvm/`)](#vm-bundle-namevcvm)
@@ -142,7 +143,7 @@ crates/
 tests/guest/           guest tests: boots real VMs through the CLI (see Development)
 ```
 
-**Every running VM is its own process** that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
+**Every running VM is its own process** (with a [supervisor](#sandbox-vc_vmmsandbox)) that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
 on `127.0.0.1` (status, pause, shutdown, screenshot, input) and the serial console over TCP. The credentials are
 stored in `<bundle>/.runtime/runtime.json`. This lets the GUI and CLI control native and Hyper-V VMs with the same
 code. A new backend only has to implement `vc_core::Backend::start`.
@@ -530,6 +531,108 @@ Requirements and differences:
 Building for Linux: `cargo build --release` on a Linux machine (the GUI also needs the usual X11/Wayland
 development packages of eframe).
 
+### Sandbox (`vc_vmm::sandbox`)
+
+A guest that finds a bug in the device emulation can take over the process that emulates its devices. The sandbox
+is about what that process can do then. It does not make such a bug less likely, and it is no protection against
+bugs in the hypervisor or the kernel.
+
+The program that `runtime::launch` starts becomes the **supervisor**. It keeps the user's rights and its PID is the
+one in `runtime.json`, but it never sees guest memory, devices or disk contents (except the headers of VHDX files, to
+find their parents). It works out from `vm.toml` which files belong to the VM and starts itself
+once more as the **VM process** (`--sandbox-worker`), which gives up its rights before it opens a disk, a saved
+state or anything else from the guest. If the VM process is killed the supervisor ends too, and the other way
+round. The switch process of internal and host-only networks is confined in the same way.
+
+```powershell
+virtualcraft-cli set <vm> --sandbox auto|strict|off     # also in the GUI settings and in vm.update of the API
+virtualcraft-cli info <vm>                              # running VM: "Sandbox: auto: token (...), files (...), ..."
+```
+
+| `sandbox` in vm.toml | |
+|---|---|
+| `auto` (default) | every layer the system offers; what is missing is named in the log and in `info` |
+| `strict` | the VM does not start if a layer is missing |
+| `off` | one process with all rights of the user, as before |
+
+#### What the VM process needs
+
+| Need | How it gets it |
+|---|---|
+| `vm.toml`, `boot/`, kernel, initrd, ISO, firmware images | read-only |
+| `disks/`, `nvram/`, `snapshots/`, `.runtime/`, writable disks outside the bundle | read and write (snapshots rename disks) |
+| parents of VHDX files, linked clones' bases | read-only; only if the child's linkage really matches the parent |
+| shared folders | the folder, read-only if the share is |
+| another CD, dropped files (chosen while the VM runs) | the supervisor checks `vm.toml` or the list of the drop again and hands over the open file |
+| new shares | need a restart of the VM, as before |
+| `snapshots.toml`, removing the disc of an unattended installation | the supervisor writes; it takes only new snapshots with files inside the bundle |
+| installation-wide CA for the TPM's certificates | read-only, the supervisor creates it |
+| TPM passphrase or key (DPAPI, key store) | unlocked by the launcher, passed on through standard input |
+| WHPX, `/dev/kvm` | directly |
+| monitor, serial console, VNC, port forwards, NAT | sockets of its own |
+| vsock endpoint | Windows: a pipe that names the process's own SID; Linux: bound before the restrictions |
+| framebuffer shared with the GUI, sound (WASAPI), Direct3D 11, clipboard text of the guest tools (goes through the monitor) | directly |
+| switch of a named network | the supervisor starts it |
+| child processes, registry | none |
+| Npcap, UsbDk/WinUSB | see "reduced" below |
+
+#### Layers on Windows
+
+| Layer | |
+|---|---|
+| `token` | Restricted token: administrators group deny-only, no privileges, low integrity. An access must also be allowed to *Everyone*, *Users*, *Authenticated Users*, the logon session or a random SID of this VM, so the user's profile and other processes are out of reach. (WHPX refuses a token without *Authenticated Users*.) |
+| `files` | The supervisor opens the files of the table above. The VM process's imports of the file functions of kernel32 are redirected: Windows first, then the supervisor. Paths are checked on the opened, canonical file. |
+| `processes` | Job with one process, no clipboard, desktop or global atoms; child processes are forbidden; ends with the supervisor |
+| `mitigations` | no dynamic code (allowed with `accel3d`: graphics drivers generate code), no extension points, no DLLs from the network or with low integrity, strict handle checks, no custom fonts |
+
+*Reduced*: with USB passthrough (`hardware.usb_xhci` or `[[usb]]`) or bridged networking, `auto` leaves out the
+token, the file access and most mitigations, because those drivers could not be tested; the log and `info` say so.
+`strict` tries them with everything. `auto` also falls back to this set, and then to no sandbox, if the VM process cannot
+start or reach WHPX. AppContainer is not used: it cannot reach services on the host's loopback address
+(10.0.2.2 of the NAT) without a system-wide exemption and needs a registered profile.
+
+#### Layers on Linux
+
+| Layer | |
+|---|---|
+| `privileges` | `no_new_privs`, all capabilities dropped |
+| `files` | Landlock (kernel 5.13 or newer, enabled): the table above, `/etc`, `/dev/kvm` and a few files in `/proc` and `/sys`; nothing can be executed |
+| `tcp` | Landlock ABI 4 (6.7): listens only on the ports of the VM, connects only with NAT or host-only networking. ABI 6 (6.12) also cuts off abstract Unix sockets and signals |
+| `system calls` | seccomp allowlist for x86-64: no `execve`, no new processes, no `ptrace`, `bpf`, `io_uring`, namespaces or mounts, no executable memory, `ioctl` only for KVM and a few others |
+| `memory` | no core dumps, not readable for other programs of the user (guest memory, TPM key) |
+
+An unlisted system call does not end the VM: it fails with `ENOSYS` and is logged once
+(`Sandbox: system call … not allowed`). glibc and Rust's standard library probe for new calls and fall back, so an
+allowlist survives newer distributions better this way than by killing the process.
+
+#### What remains possible
+
+A hijacked VM process can still
+
+* read, change and destroy its own VM: disks, frozen snapshot layers, UEFI variables, TPM state, writable shares;
+* use the network as the user with NAT: the internet, the LAN and services on the host's loopback address. These
+  include the monitors of other running VMs, which have no password. Windows restricts no network access at all, whatever
+  the VM's network mode; Linux only restricts TCP, not UDP;
+* read what every account of the computer may read (Windows; this usually includes files on data drives with
+  default permissions), or `/etc` as the user (Linux);
+* read the private key of the CA for TPM certificates, if the VM has a TPM;
+* use up memory, CPU time and disk space, play sound and, on Windows, open the microphone;
+* attack the kernel, WHPX/KVM, and with `accel3d` the graphics driver.
+
+On Linux a disk directly in the bundle's folder (instead of `disks/`) makes the whole folder writable, `vm.toml`
+included, which decides what the next start may access. The log warns about it. `.runtime/runtime.json`
+is also writable on Linux.
+
+#### If something does not work
+
+1. `virtualcraft-cli info <vm>` while it runs, or the line `Sandbox:` in `virtualcraft-cli log <vm>`, shows the layers and why one is missing.
+2. Look for `Sandbox: system call` or access errors with "(the sandbox gives the VM process only the files of this VM)".
+3. Try `--sandbox off`. If that helps, the sandbox is the reason, and the log lines are what a bug report needs.
+
+`cargo test -p virtualcraft-vmm --test sandbox` proves the restrictions: the VM process tries to read, list and write
+outside, to change `vm.toml`, to start a program and to open another process; all of it must fail with the sandbox and work
+without it. The guest test `sandbox` covers the features that need the host.
+
 ### Hyper-V backend (deprecated, GPU partitioning only)
 
 > **Deprecated.** VirtualCraft targets WHPX (Windows) and KVM (Linux). Secure Boot and TPM 2.0 run on the
@@ -822,6 +925,7 @@ the serial console:
 | `reboot`, `halt` | guest reboot and `virtualcraft-cli reset`; a halted guest counts as powered off |
 | `nat` | virtio-net: DHCP lease, DNS (if the host has it), 8 MiB to the host and back, a port forward in both directions |
 | `snapshot` | live snapshot, the VM goes on, restore: 64 MiB of RAM, a running process, the disk |
+| `sandbox` | shares, CD change, TPM, vsock, VNC, screenshot, a second VM on an internal network, saving at host shutdown and resuming |
 | `uefi-iso`, `bios-iso` | the Alpine ISO through OVMF or SeaBIOS, DVD data, `nat` on the e1000, reboot, ACPI shutdown |
 
 A name with `+hv` is the same case with Hyper-V enlightenments. New cases go into `src/cases.rs`; the harness
@@ -851,12 +955,13 @@ can only read the repository and uses no secrets; actions are pinned to commits.
 Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF without SMM), KVM runs guests,
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
 (Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)),
-nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock, cloud images, templates with linked clones.
+nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock, cloud images, templates with linked clones,
+[sandboxed VM process](#sandbox-vc_vmmsandbox).
 
 Next:
 
 1. In progress ([hardening-plan.md](hardening-plan.md)):
-   headless service; then fuzzing, a sandboxed VMM, large pages and CPU/disk limits
+   headless service; then fuzzing, large pages and CPU/disk limits
 2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
 3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
 4. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space

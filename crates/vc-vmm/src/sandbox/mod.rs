@@ -291,7 +291,13 @@ fn self_test(dir: &Path, vm: &VmBundle) -> Result<()> {
             ensure!(!sub.exists() && !a.exists(), "not deleted");
             Ok(())
         })()),
-        "connect": io(std::net::TcpListener::bind("127.0.0.1:0").map(drop)),
+        "read dropped files": show((|| {
+            let plan = crate::filedrop::collect(&[dir.join("dropped")])?;
+            let file = plan.entries.iter().find(|e| !e.dir).context("no file found")?;
+            ensure!(io::read_to_string(open_read(&file.path)?)? == "dropped", "other contents");
+            Ok(())
+        })()),
+        "listen": io(std::net::TcpListener::bind("127.0.0.1:0").map(drop)),
     });
     println!("{}", serde_json::json!({ "sandbox": status(), "results": results }));
     Ok(())
