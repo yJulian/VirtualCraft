@@ -534,7 +534,8 @@ after 15, without them still 750 (one run). Whole free areas (free page reportin
 
 Windows has no large pages here. `MEM_LARGE_PAGES` needs the privilege "Lock pages in memory", which accounts lack
 by default and which the sandbox takes from the VM process; such memory could be neither paged out nor given back by the
-balloon. `auto` therefore uses 4 KiB pages and `require` says why it cannot start.
+balloon. `auto` therefore uses 4 KiB pages and `require` says why it cannot start. Aligning the memory to 2 MiB alone gained
+nothing beyond the spread between runs (first fill of 1 GiB 2.24 and 2.17 s, random reads 152 and 153 ns; medians of 5 runs).
 
 * Tested on an i7-1360P. Two busy vCPUs used 1.00 and 0.20 host CPUs at 50 % and 10 % on WHPX, 1.00 and 0.21
   on KVM; 24 MiB took 2.9 s at 8 MiB/s on virtio, NVMe, SATA and IDE.
