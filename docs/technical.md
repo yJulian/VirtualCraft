@@ -23,6 +23,7 @@ the development tools. For an overview see the [README](../README.md).
     - [Nested virtualization](#nested-virtualization-hardwarenested)
   - [Linux hosts (KVM) – experimental](#linux-hosts-kvm--experimental)
   - [Sandbox](#sandbox-vc_vmmsandbox)
+  - [Control channels](#control-channels-vc_corecontrol)
   - [Hyper-V backend (deprecated, GPU partitioning only)](#hyper-v-backend-deprecated-gpu-partitioning-only)
 - [Formats](#formats)
   - [VM bundle (`Name.vcvm/`)](#vm-bundle-namevcvm)
@@ -145,8 +146,8 @@ tests/guest/           guest tests: boots real VMs through the CLI (see Developm
 ```
 
 **Every running VM is its own process** (with a [supervisor](#sandbox-vc_vmmsandbox)) that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
-on `127.0.0.1` (status, pause, shutdown, screenshot, input) and the serial console over TCP. The credentials are
-stored in `<bundle>/.runtime/runtime.json`. This lets the GUI and CLI control native and Hyper-V VMs with the same
+on `127.0.0.1` (status, pause, shutdown, screenshot, input) and the serial console over TCP. Where they are and
+the key they ask for is in `<bundle>/.control/runtime.json` (see [Control channels](#control-channels-vc_corecontrol)). This lets the GUI and CLI control native and Hyper-V VMs with the same
 code. A new backend only has to implement `vc_core::Backend::start`.
 
 ### Native VMM (vc-vmm)
@@ -568,6 +569,7 @@ virtualcraft-cli info <vm>                              # running VM: "Sandbox: 
 | new shares | need a restart of the VM, as before |
 | `snapshots.toml`, removing the disc of an unattended installation | the supervisor writes; it takes only new snapshots with files inside the bundle |
 | installation-wide CA for the TPM's certificates | read-only, the supervisor creates it |
+| key of the control channels | passed on through standard input; the VM process cannot reach the file with it |
 | TPM passphrase or key (DPAPI, key store) | unlocked by the launcher, passed on through standard input |
 | WHPX, `/dev/kvm` | directly |
 | monitor, serial console, VNC, port forwards, NAT | sockets of its own |
@@ -611,8 +613,9 @@ allowlist survives newer distributions better this way than by killing the proce
 A hijacked VM process can still
 
 * read, change and destroy its own VM: disks, frozen snapshot layers, UEFI variables, TPM state, writable shares;
-* use the network as the user with NAT: the internet, the LAN and services on the host's loopback address. These
-  include the monitors of other running VMs, which have no password. Windows restricts no network access at all, whatever
+* use the network as the user with NAT: the internet, the LAN and services on the host's loopback address. The
+  monitors and consoles of other running VMs are among them, but ask for a [key](#control-channels-vc_corecontrol) it
+  does not have; a VNC server without a password asks for nothing. Windows restricts no network access at all, whatever
   the VM's network mode; Linux only restricts TCP, not UDP;
 * read what every account of the computer may read (Windows; this usually includes files on data drives with
   default permissions), or `/etc` as the user (Linux);
@@ -621,8 +624,9 @@ A hijacked VM process can still
 * attack the kernel, WHPX/KVM, and with `accel3d` the graphics driver.
 
 On Linux a disk directly in the bundle's folder (instead of `disks/`) makes the whole folder writable, `vm.toml`
-included, which decides what the next start may access. The log warns about it. `.runtime/runtime.json`
-is also writable on Linux.
+included, which decides what the next start may access, and `.control/` as well. The log warns about it.
+`.runtime/runtime.json` is always writable on Linux, but clients only look there if `.control/runtime.json` is
+missing, and the supervisor removes both when it ends.
 
 #### If something does not work
 
@@ -631,8 +635,92 @@ is also writable on Linux.
 3. Try `--sandbox off`. If that helps, the sandbox is the reason, and the log lines are what a bug report needs.
 
 `cargo test -p virtualcraft-vmm --test sandbox` proves the restrictions: the VM process tries to read, list and write
-outside, to change `vm.toml`, to start a program and to open another process; all of it must fail with the sandbox and work
+outside, to change `vm.toml` or the control file, to read the key of another VM, to start a program and to open another process; all of it must fail with the sandbox and work
 without it. The guest test `sandbox` covers the features that need the host.
+
+### Control channels (`vc_core::control`)
+
+A running VM listens on three TCP ports of `127.0.0.1`: the monitor, the session (the same protocol, for the display
+window) and the serial console. Every program of every user can connect to them, and so can guests: the NAT maps
+its gateway 10.0.2.2 to the host's loopback address. The monitor can do a lot, for example write screenshots to host
+files and insert host files as media, and the serial console may be a root shell. So both ends have to prove that they know
+the **control key**, 256 random bits made for each start.
+
+Protected against: programs of other users, guests, and hijacked VM processes of other VMs. Not protected against:
+programs of the user who started the VM, who could read and change the VM's files anyway, and administrators.
+
+#### Handshake
+
+One JSON object per line, at most 512 bytes; the whole handshake has 5 seconds.
+
+```
+server: {"VirtualCraft-Auth":1,"nonce":<S>,"note":"..."}
+client: {"nonce":<C>,"proof":HMAC-SHA256(key, "client", channel, port, S, C)}
+server: {"proof":HMAC-SHA256(key, "server", channel, port, S, C)}      or {"error":"not authenticated"}
+```
+
+After that the connection carries the plain protocol of the channel. The key never crosses the connection, because
+the port may belong to another program by now. The nonces make a recorded handshake useless; role, channel and port in the proof
+keep it from being used in the other direction or on another channel. Nothing about the VM is sent before. At most
+64 connections per channel may be in the handshake; the oldest makes room for a new one, and a client that
+was displaced tries again. The first ten refusals per channel are in the log.
+
+#### Where the key is
+
+| | |
+|---|---|
+| to the VM process | first line of standard input, before the TPM key. Without it the process does not start; there is no mode without authentication |
+| to a process with administrator rights (Hyper-V backend) | such a start has no standard input: `.control/start.key`, which the process deletes when it has read it. The file is as private as the next one, and only its existence is on the command line |
+| to the clients | `.control/runtime.json` |
+
+`.control/` is made anew at each start and removed at the end. The folder and its files get their permissions when they
+are created: 0700 and 0600 on Linux; user, SYSTEM and administrators without inheritance on Windows. That matters because
+bundles often lie on data drives that every account may read, and with them the confined processes of other VMs. File systems
+without permissions (exFAT, FAT, `/mnt/c` in WSL, network drives of some kinds) are detected: the VM is not kept from
+starting, and `virtualcraft-cli log <vm>` has a line `Control: other accounts may be able to read ...`. (On `/mnt/c` a VM with
+the sandbox does not start anyway, because it is refused access to its own files there.)
+
+Packages, clones and snapshots do not contain `.control/`, and an imported package cannot bring one. The key is
+not in logs, error messages, environment variables or command lines.
+
+`.runtime/runtime.json` has process ID and ports without the key, for older versions.
+
+| Client | VM | |
+|---|---|---|
+| new | started by an older version | works as before, without authentication, until the VM is started again |
+| older | new | sees that the VM runs and does not start it twice; its state is unknown, commands fail and show the greeting with its note |
+| new | new, but the control file is missing, damaged or not readable | refused. The state is unknown, and the process is not ended by its number either |
+
+#### Serial console for other programs
+
+`virtualcraft-cli console <vm>` and the GUI authenticate. PuTTY, telnet or a script cannot; for them the
+console of a VM can be opened:
+
+```powershell
+virtualcraft-cli set <vm> --serial-open true     # serial_open in vm.toml; also in the GUI settings; from the next start
+virtualcraft-cli info <vm>                       # Console: 127.0.0.1:<port> (open to every program)
+```
+
+PuTTY: connection type *Raw*, or `telnet 127.0.0.1 <port>`. Then every program on the computer and the guests of other VMs
+with NAT can use the console as well, so the guest should ask for a password there. The monitor and the session
+always stay closed.
+
+#### What remains possible
+
+* **Guests with NAT** are refused connections to the monitor, session, console and VNC ports of their own VM. Everything else
+  on the host's loopback address stays reachable through 10.0.2.2, which is a feature. The ports of other VMs are
+  part of that: a guest can find them and see that a VirtualCraft VM is there, but no more.
+* **VNC** has its own protocol. *Without a password*, every local program and the guests of other VMs with NAT can see and control
+  the VM, also if it only listens on `127.0.0.1`. Set a password if other users or untrusted guests are around.
+* **Every local program** can take connections up faster than the VM process handles them and so slow down or lock out
+  clients.
+* **VM processes without the token layer** (`sandbox = "off"`, or *reduced* on Windows) have the rights of the user and can read the
+  keys of other VMs once they are hijacked. The same goes for a share that contains other bundles, on file systems
+  without permissions and on Linux; on Windows the supervisor never opens a `.control` folder.
+* **The switch** of internal and host-only networks uses UDP ports on the loopback address without a key.
+* A VM that one user started is *unknown* to others who share its folder; they can neither control nor start it.
+
+`cargo test -p vc-core control` tests the handshake, the guest test `control` real VMs from the host and from a guest.
 
 ### Hyper-V backend (deprecated, GPU partitioning only)
 
@@ -678,7 +766,8 @@ Name.vcvm/
 ├── nvram/         UEFI variables (efivars.fd), TPM state (tpm2.json; tpm-key.json if encrypted)
 ├── snapshots/     machine state of live snapshots (`<id>.vmstate`)
 ├── snapshots.toml snapshot tree (only if the VM has snapshots)
-└── .runtime/      runtime data (runtime.json, logs) – never packed
+├── .runtime/      runtime data (runtime.json without the key, logs) – never packed
+└── .control/      while the VM runs: runtime.json with the control key, only for the user – never packed
 ```
 
 A bundle can be copied to a USB stick and added there via *File → Open VM bundle* or
@@ -1043,6 +1132,7 @@ the serial console:
 | `disks` | virtio (VHDX), NVMe (VHDX) and SATA (RAW): capacity, reading data written by the host, large and small writes, a cold boot, the image content seen from the host |
 | `reboot`, `halt` | guest reboot and `virtualcraft-cli reset`; a halted guest counts as powered off |
 | `nat` | virtio-net: DHCP lease, DNS (if the host has it), 8 MiB to the host and back, a port forward in both directions |
+| `control` | monitor, session and console refuse host programs without a key or with that of another VM; a guest reaches none of its own VM's ports and gets nothing from another VM's; `--serial-open` opens only the console |
 | `snapshot` | live snapshot, the VM goes on, restore: 64 MiB of RAM, a running process, the disk |
 | `sandbox` | shares, CD change, TPM, vsock, VNC, screenshot, a second VM on an internal network, saving at host shutdown and resuming |
 | `uefi-iso`, `bios-iso` | the Alpine ISO through OVMF or SeaBIOS, DVD data, `nat` on the e1000, reboot, ACPI shutdown |

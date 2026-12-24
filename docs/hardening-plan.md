@@ -7,7 +7,7 @@ the README stays high level.
 Items of a wave run in parallel in separate worktrees and are merged into
 `main` one by one. An item starts once those it depends on are merged.
 
-Merged so far: D1, D2, D3, D4, E2, E4, F1, F2.
+Merged so far: D1, D2, D3, D4, E2, E4, E5, F1, F2.
 
 | Wave | Item | Area |
 |---|---|---|
@@ -19,6 +19,7 @@ Merged so far: D1, D2, D3, D4, E2, E4, F1, F2.
 | E | E2 Sandboxed VMM process | `virtualcraft-vmm`, process launch |
 | E | E3 Large pages, CPU and disk limits | `memory.rs`, `hv/`, `blkio.rs` |
 | E | E4 Cloud images and templates with linked clones | `vc-core`, `vc-disk`, GUI, CLI |
+| E | E5 Authenticated control channels | `vc-core/src/control.rs`, `runtime.rs`, NAT |
 | F | F1 Local API | new crate |
 | F | F2 Headless service (Windows service, systemd unit) | CLI, F1 |
 
@@ -36,4 +37,6 @@ handles the VMM needs. F2 builds on the API of F1.
   Bundles are portable, so a state bound to one machine or user needs a way to
   move (pack, clone, copy to another host) and a clear error when the key is
   missing. Writing stays atomic.
+* **E5** never falls back to a connection without authentication on its own:
+  a missing key is an error. Only the serial console can be opened, per VM.
 * **E2** degrades visibly: if a sandbox cannot be set up, the log says so.
