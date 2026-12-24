@@ -474,6 +474,22 @@ pub fn random_bytes() -> [u8; 16] {
 }
 
 labeled_enum! {
+    /// What the VM process does when the guest system reports a crash
+    /// (pvpanic). It is logged and shown in any case but `Off`.
+    pub enum GuestCrashAction {
+        Report => ("report", "Report it and keep the VM running"),
+        Pause => ("pause", "Report it and pause the VM"),
+        PowerOff => ("power-off", "Report it and power the VM off") | "poweroff",
+        Off => ("off", "Nothing (no pvpanic device)"),
+    }
+    default = Report
+}
+
+fn is_default_guest_crash(a: &GuestCrashAction) -> bool {
+    *a == GuestCrashAction::default()
+}
+
+labeled_enum! {
     /// What the VM process does when the host shuts down or signs out.
     pub enum HostShutdown {
         Nothing => ("nothing", "Do nothing (the VM stops with Windows)"),
@@ -790,6 +806,9 @@ pub struct Hardware {
     /// VMs saved before it existed, on for new ones.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rng: bool,
+    /// What happens when the guest system crashes (native VMM, pvpanic device).
+    #[serde(default, skip_serializing_if = "is_default_guest_crash")]
+    pub guest_crash: GuestCrashAction,
     /// Hyper-V enlightenments for the guest (native VMM): reference TSC page,
     /// synthetic timers, APIC assist, PV spinlocks/TLB flush/IPI. On for new
     /// Windows VMs; Linux guests then see Hyper-V instead of VMware.
@@ -833,6 +852,7 @@ impl Default for Hardware {
             balloon_auto: false,
             balloon_min_mib: 0,
             rng: true,
+            guest_crash: GuestCrashAction::default(),
             enlightenments: false,
         }
     }

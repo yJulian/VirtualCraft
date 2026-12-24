@@ -11,6 +11,7 @@
 use anyhow::Result;
 
 use crate::aml::{self, Resources};
+use crate::devices::pvpanic::PVPANIC_PORT;
 use crate::devices::ioapic::{ioapic_id, IOAPIC_BASE};
 use crate::pci;
 use crate::fw_cfg::{FwCfg, TableLoader};
@@ -75,7 +76,7 @@ fn facs() -> Vec<u8> {
 
 /// Legacy devices behind the PIIX ISA bridge. Windows only binds i8042prt,
 /// the RTC and serial drivers to devices described here.
-fn isa_devices() -> Vec<u8> {
+fn isa_devices(pvpanic: bool) -> Vec<u8> {
     let dev = |name: &str, hid: &str, crs: Vec<u8>| {
         let mut d = aml::name("_HID", aml::eisa_id(hid));
         d.extend(aml::name("_CRS", crs));
@@ -88,6 +89,14 @@ fn isa_devices() -> Vec<u8> {
     isa.extend(dev("TMR_", "PNP0100", Resources::default().io_fixed(0x40, 4).irq(0).finish()));
     isa.extend(dev("SPKR", "PNP0800", Resources::default().io_fixed(0x61, 1).finish()));
     isa.extend(dev("COM1", "PNP0501", Resources::default().io_fixed(0x3F8, 8).irq(4).finish()));
+    if pvpanic {
+        let mut d = aml::name("_HID", aml::string("QEMU0001"));
+        // Present and working, but not shown in the user interface: Windows
+        // without the driver does not list an unknown device.
+        d.extend(aml::name("_STA", aml::integer(0x0B)));
+        d.extend(aml::name("_CRS", Resources::default().io_fixed(PVPANIC_PORT, 1).finish()));
+        isa.extend(aml::device("PEVT", &d));
+    }
     isa
 }
 
@@ -132,7 +141,7 @@ fn processor(cpu: u32) -> Vec<u8> {
 /// DSDT: PCI root bridge (resources + INTx routing), ISA devices,
 /// processors, the TPM and `\_S5`. `legacy`: processors as `Processor`
 /// objects in `\_PR` and a revision 1 table (32-bit AML integers).
-fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool, legacy: bool) -> Vec<u8> {
+fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool, pvpanic: bool, legacy: bool) -> Vec<u8> {
     let crs = Resources::default()
         .bus_numbers(0, 0xFF)
         .io_fixed(pci::CONFIG_ADDRESS_PORT, 8)
@@ -158,7 +167,7 @@ fn dsdt(cpus: u32, pci_mem_start: u32, tpm: bool, legacy: bool) -> Vec<u8> {
     pci0.extend(aml::name("_UID", aml::integer(0)));
     pci0.extend(aml::name("_CRS", crs));
     pci0.extend(aml::name("_PRT", aml::package(&prt)));
-    pci0.extend(aml::device("ISA_", &isa_devices()));
+    pci0.extend(aml::device("ISA_", &isa_devices(pvpanic)));
 
     let mut sb = aml::device("PCI0", &pci0);
     // Processor objects for every MADT entry (Windows only starts CPUs it
@@ -308,9 +317,10 @@ pub const PM_IO_BASE_BIOS: u16 = 0x600;
 
 impl AcpiTables {
     /// `pci_mem_start`: start of the 32-bit PCI memory window (end of low RAM);
-    /// `tpm`: describe the TPM 2.0 CRB device; `legacy`: tables for BIOS
+    /// `tpm`: describe the TPM 2.0 CRB device; `pvpanic`: the crash
+    /// reporting port; `legacy`: tables for BIOS
     /// guests (RSDP 1.0 with an RSDT, revision 3 FADT, `Processor` objects).
-    pub fn build(cpus: u32, pci_mem_start: u32, tpm: bool, legacy: bool) -> Self {
+    pub fn build(cpus: u32, pci_mem_start: u32, tpm: bool, pvpanic: bool, legacy: bool) -> Self {
         let mut tables = Vec::new();
         let mut pointers = Vec::new();
         let mut checksums = Vec::new();
@@ -324,7 +334,7 @@ impl AcpiTables {
         };
 
         let facs_off = place(&mut tables, facs(), 64);
-        let dsdt_t = dsdt(cpus, pci_mem_start, tpm, legacy);
+        let dsdt_t = dsdt(cpus, pci_mem_start, tpm, pvpanic, legacy);
         let dsdt_len = dsdt_t.len();
         let dsdt_off = place(&mut tables, dsdt_t, 8);
         checksums.push((false, dsdt_off + 9, dsdt_off, dsdt_len));
@@ -492,10 +502,11 @@ mod tests {
     #[test]
     fn dsdt_declares_every_processor() {
         let count = |t: &[u8], needle: &[u8]| t.windows(needle.len()).filter(|w| *w == needle).count();
-        let d = dsdt(256, 0x8000_0000, false, false);
+        let d = dsdt(256, 0x8000_0000, false, false, false);
         assert_eq!(count(&d, b"ACPI0007"), 256);
         assert_eq!(count(&d, b"C0FF"), 1, "the x2APIC processor has its device");
-        let legacy = dsdt(256, 0x8000_0000, false, true);
+        let legacy = dsdt(256, 0x8000_0000, false, true, true);
+        assert_eq!((count(&d, b"QEMU0001"), count(&legacy, b"QEMU0001")), (0, 1));
         assert_eq!(count(&legacy, b"ACPI0007"), 0);
         assert_eq!(count(&legacy, b"C0FE"), 1);
         assert_eq!(count(&legacy, b"C0FF"), 0, "no Processor object for APIC ID 255");

@@ -172,6 +172,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         bail!("“{}” is already running", vm.config.name);
     }
     fs::create_dir_all(vm.runtime_dir())?;
+    crate::guestcrash::clear(vm);
     let log_path = process_log_path(vm);
     let log = File::create(&log_path)?;
     let mut child = if launch.elevated {

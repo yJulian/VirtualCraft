@@ -15,6 +15,7 @@ the development tools. For an overview see the [README](../README.md).
     - [Internal and host-only networks](#internal-and-host-only-networks)
     - [Guest clock after a restore or a pause](#guest-clock-after-a-restore-or-a-pause)
     - [Random numbers (virtio-rng)](#random-numbers-virtio-rng)
+    - [Guest crashes (pvpanic)](#guest-crashes-pvpanic)
   - [Hypervisor layer (`vc_vmm::hv`)](#hypervisor-layer-vc_vmmhv)
     - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
@@ -244,6 +245,29 @@ The device is function 4 of the PIIX3 (00:01.4), because the 32 device numbers a
 moves. Turning it on does not invalidate a live snapshot taken without it: the resumed guest does not see the
 device until it reboots (`vmstate::may_be_added`, as for the balloon). Removing a device the snapshot has is a
 hardware change.
+
+#### Guest crashes (pvpanic)
+
+The guest's kernel reports a kernel panic or blue screen on I/O port 0x505 (`devices/pvpanic.rs`, ACPI device
+`QEMU0001`). The ISA variant is used because every driver knows it and it needs no PCI slot; its `_STA` hides the
+device, so Windows without the driver does not list an unknown one. Linux has the driver as the module
+`pvpanic-mmio` (`pvpanic` in old kernels) and loads it by itself; Windows needs `pvpanic` from virtio-win
+(**not tested in a Windows guest**).
+
+`[hardware] guest_crash`, `virtualcraft-cli set <vm> --guest-crash <action>` or Settings > Hardware:
+
+| Action | Effect |
+|---|---|
+| `report` (default) | shown and logged, the VM keeps running (and reboots if the guest does so) |
+| `pause` | the same, then the VM is paused with the crash screen; the memory can still be examined or saved |
+| `power-off` | the same, then the VM is powered off |
+| `off` | no pvpanic device |
+
+A guest with a crash kernel (kdump) reports that instead; it is only shown, because the VM has to run on for the
+dump. A crash is written to the log, to `query-status` (`guest-crash`, until the guest reboots) and to
+`.runtime/guest-crash.json`, which GUI and CLI (`list`, `info`) read. The file stays until the next start, so a crash is
+also visible after the VM rebooted or was powered off. Live snapshots from before the device still restore; the
+guest finds it at its next boot.
 
 ### Hypervisor layer (`vc_vmm::hv`)
 

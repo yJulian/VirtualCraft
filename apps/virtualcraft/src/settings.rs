@@ -7,7 +7,7 @@ use eframe::egui::{self, RichText};
 use vc_core::disktools::{self, DiskOp};
 use vc_core::{
     BackendKind, BootOrder, ClipboardMode, DiskFormat, DiskInterface, DisplayMode, Firmware, GpuMode,
-    HostShutdown, NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
+    GuestCrashAction, HostShutdown, NetworkMode, NicModel, PortForward, Protocol, VideoAdapter, VmBundle, VmConfig,
 };
 
 pub enum SettingsAction {
@@ -364,6 +364,12 @@ impl SettingsEditor {
                          of VMware (open-vm-tools and the VMware mouse/balloon drivers stay off).",
                     );
                     ui.checkbox(&mut c.hardware.enlightenments, "Hyper-V enlightenments (native backend; recommended for Windows)");
+                    ui.end_row();
+                    ui.label("Guest crash").on_hover_text(
+                        "pvpanic: the guest system tells VirtualCraft about a kernel panic or blue screen. Linux has the driver \
+                         built in; Windows needs pvpanic from virtio-win.",
+                    );
+                    combo!(ui, "set-guestcrash", c.hardware.guest_crash, GuestCrashAction);
                     ui.end_row();
                     ui.label("Random numbers").on_hover_text(
                         "virtio-rng: random bytes of the host for the guest, so it has good random numbers right after booting. \

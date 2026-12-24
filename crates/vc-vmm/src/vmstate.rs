@@ -11,6 +11,7 @@ use vc_disk::DiskImage;
 
 use crate::bus::MmioDevice;
 use crate::devices::ioapic::IOAPIC_BASE;
+use crate::devices::pvpanic::PVPANIC_PORT;
 use crate::state::{StateReader, StateWriter};
 use crate::vm::Vm;
 use crate::hv::cpumodel::{self, CpuFingerprint, CpuModel};
@@ -132,7 +133,8 @@ impl DiskImage for DiskSlot {
 /// way round, a missing device, is a hardware change.)
 fn may_be_added(device: &str) -> bool {
     use crate::vm::{DEVFN_RNG, SLOT_BALLOON};
-    [SLOT_BALLOON << 3, DEVFN_RNG].iter().any(|devfn| device == format!("pci:{devfn:x}"))
+    device == format!("pio:{PVPANIC_PORT:x}")
+        || [SLOT_BALLOON << 3, DEVFN_RNG].iter().any(|devfn| device == format!("pci:{devfn:x}"))
 }
 
 /// Takes such devices out of the description of this machine.
@@ -218,6 +220,9 @@ impl Vm {
             if let Some(blob) = d.save_blob() {
                 w.bytes(&format!("pci:{devfn:x}:data"), &blob)?;
             }
+        }
+        if let Some(crash) = self.guest_crash() {
+            w.json("guest-crash", &serde_json::to_value(crash)?)?;
         }
         w.json("ioapic", &ioapic.save_state().expect("IOAPIC state"))?;
         s.hv.save_vm(&mut w).context("hypervisor")?;
@@ -316,6 +321,9 @@ impl Vm {
         for vp in 0..s.cpus {
             s.hv.restore_cpu(vp, &mut r).with_context(|| format!("vCPU {vp}"))?;
         }
+        if r.has("guest-crash") {
+            self.set_guest_crash(serde_json::from_value(r.json("guest-crash")?).ok());
+        }
         // The TSC continues where it was saved (the guest's monotonic clock
         // must not jump), so the wall clock is as old as the snapshot.
         self.sync_guest_clock(true);
@@ -373,7 +381,7 @@ mod tests {
     #[test]
     fn states_from_before_a_device_still_fit() {
         let saved = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20"] });
-        let mut now = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20", "pci:a8", "pci:c"] });
+        let mut now = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20", "pci:a8", "pci:c", "pio:505"] });
         forget_added_devices(&saved, &mut now);
         assert_eq!(saved, now);
         // Known to the state: compared as before.

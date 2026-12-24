@@ -13,7 +13,7 @@ use vc_core::package::{self, PackOptions};
 use vc_core::snapshot;
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
-    runtime, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, HostShutdown, Library, VideoAdapter,
+    guestcrash, runtime, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, GuestCrashAction, HostShutdown, Library, VideoAdapter,
     NetworkMode, OsType, VmBundle, VmConfig, VmState, CpuModel, CpuPinning,
 };
 
@@ -350,6 +350,9 @@ struct SetArgs {
     /// Hyper-V enlightenments on or off (native backend: paravirtual clock, timers, APIC assist; default on for Windows)
     #[arg(long, value_parser = parse_on_off)]
     enlightenments: Option<bool>,
+    /// When the guest system crashes (native backend, pvpanic device): report, pause, power-off or off
+    #[arg(long)]
+    guest_crash: Option<GuestCrashAction>,
     /// Random number generator (virtio-rng, fed by the host) on or off
     #[arg(long, value_parser = parse_on_off)]
     rng: Option<bool>,
@@ -416,6 +419,16 @@ struct SetArgs {
     auto_snapshot_keep: Option<u32>,
 }
 
+/// The status column of `list`: a crashed guest matters more than that its
+/// VM is still running.
+fn status_label(vm: &VmBundle) -> String {
+    let state = runtime::state(vm);
+    if state.is_active() && guestcrash::load(vm).is_some_and(|c| !c.rebooted) {
+        return if state == VmState::Paused { "Crash, paused".into() } else { "Guest crashed".into() };
+    }
+    state.label()
+}
+
 impl SetArgs {
     /// Only labels and policies, nothing that needs a powered-off VM.
     fn only_management(&self) -> bool {
@@ -439,6 +452,7 @@ impl SetArgs {
             && self.secure_boot.is_none()
             && self.enlightenments.is_none()
             && self.rng.is_none()
+            && self.guest_crash.is_none()
             && self.balloon.is_none()
             && self.balloon_auto.is_none()
             && self.balloon_min.is_none()
@@ -793,7 +807,7 @@ fn run(cli: Cli) -> Result<()> {
                     .map(|e| match &e.bundle {
                         Ok(b) => serde_json::json!({
                             "name": b.config.name, "id": b.config.id, "path": b.root,
-                            "state": runtime::state(b).label(), "os": b.config.os.id(),
+                            "state": runtime::state(b).label(), "guest_crash": guestcrash::load(b), "os": b.config.os.id(),
                             "cpus": b.config.hardware.cpus, "memory_mib": b.config.hardware.memory_mib,
                             "group": b.config.group, "tags": b.config.tags,
                         }),
@@ -814,7 +828,7 @@ fn run(cli: Cli) -> Result<()> {
                         Ok(b) => println!(
                             "{:<24} {:<14} {:<9} {:>4} {:>8}  {:<8}  {}",
                             b.config.name,
-                            runtime::state(&b).label(),
+                            status_label(&b),
                             b.config.os.id(),
                             b.config.hardware.cpus,
                             format_size(b.config.hardware.memory_mib << 20),
@@ -991,6 +1005,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("ID:          {}", c.id);
             println!("Bundle:      {}", b.root.display());
             println!("Status:      {}", runtime::state(&b).label());
+            if let Some(crash) = guestcrash::load(&b) {
+                println!("             {}", crash.describe());
+            }
             if let Some(s) = runtime::summary(&b) {
                 println!("Backend:     {} ({}), PID {}", s.backend.label(), s.accelerator, s.pid);
                 println!("Console:     {}", s.serial);
@@ -1016,6 +1033,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
             println!("Secure Boot: {}", if c.hardware.secure_boot { "on" } else { "off" });
             println!("Hyper-V PV:  {}", if c.hardware.enlightenments { "enlightenments on" } else { "off" });
+            println!("Guest crash: {}", c.hardware.guest_crash.label());
             println!("Random:      {}", if c.hardware.rng { "virtio-rng" } else { "off" });
             if c.hardware.audio {
                 println!("Sound:       HD Audio{}", if c.hardware.audio_input { " (microphone on)" } else { "" });
@@ -1171,6 +1189,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(on) = a.audio_input {
                 c.hardware.audio_input = on;
+            }
+            if let Some(action) = a.guest_crash {
+                c.hardware.guest_crash = action;
             }
             if let Some(on) = a.rng {
                 c.hardware.rng = on;

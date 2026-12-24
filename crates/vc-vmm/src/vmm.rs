@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use vc_core::config::{BootOrder, DiskInterface, DisplayMode, Firmware, NetworkMode, OsType, Protocol, VideoAdapter};
+use vc_core::config::{BootOrder, DiskInterface, DisplayMode, Firmware, GuestCrashAction, NetworkMode, OsType, Protocol, VideoAdapter};
 use vc_core::framebuffer::{CursorState, FramebufferWriter, GpuFrame};
-use vc_core::{runtime, Library, VmBundle};
+use vc_core::{guestcrash, runtime, Library, VmBundle};
 
 use crate::screen::Screen;
-use crate::vm::{BootSpec, DiskBus, DiskSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
+use crate::vm::{BootSpec, DiskBus, DiskSpec, GuestCrashSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png, secureboot, usb_host};
 
 pub struct VmmArgs {
@@ -307,6 +307,17 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         balloon: cfg.hardware.balloon.then_some(cfg.hardware.free_page_reporting),
         rng: cfg.hardware.rng,
+        guest_crash: (cfg.hardware.guest_crash != GuestCrashAction::Off).then(|| {
+            let bundle = bundle.clone();
+            GuestCrashSpec {
+                action: cfg.hardware.guest_crash,
+                report: Arc::new(move |crash| {
+                    if let Err(e) = guestcrash::save(&bundle, crash) {
+                        eprintln!("guest crash record: {e:#}");
+                    }
+                }),
+            }
+        }),
         windows_guest: cfg.os == OsType::Windows,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
@@ -424,6 +435,11 @@ pub fn run(args: VmmArgs) -> Result<()> {
                 }
             }
         }
+        // A restored guest may have crashed before its state was saved.
+        if let Some(crash) = vm.guest_crash() {
+            eprintln!("{}", crash.describe());
+            let _ = guestcrash::save(&bundle, &crash);
+        }
         *current.lock().unwrap() = Some(vm.clone());
         vm.start()?;
         spawn_usb_auto_attach(&vm, bundle.root.clone());
@@ -431,6 +447,9 @@ pub fn run(args: VmmArgs) -> Result<()> {
         let reason = vm.wait();
         *current.lock().unwrap() = None;
         eprintln!("VM stopped: {reason:?}");
+        if reason == StopReason::Reboot {
+            guestcrash::mark_rebooted(&bundle);
+        }
         match reason {
             StopReason::Reboot if !quit.load(Ordering::SeqCst) => {
                 reboots.retain(|t| t.elapsed() < Duration::from_secs(30));
@@ -641,12 +660,19 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
     let need_vm = || vm.clone().context("VM is restarting");
     match cmd {
         "quit" => Ok(json!({})),
-        "query-status" => Ok(match vm.map(|v| v.state()) {
-            Some(RunState::Running) => json!({"status": "running", "running": true}),
-            Some(RunState::Paused) => json!({"status": "paused", "running": false}),
-            Some(RunState::Stopping) => json!({"status": "shutdown", "running": false}),
-            None => json!({"status": "prelaunch", "running": false}),
-        }),
+        // `guest-crash`: the crash the guest reported since it booted.
+        "query-status" => {
+            let mut status = match vm.as_ref().map(|v| v.state()) {
+                Some(RunState::Running) => json!({"status": "running", "running": true}),
+                Some(RunState::Paused) => json!({"status": "paused", "running": false}),
+                Some(RunState::Stopping) => json!({"status": "shutdown", "running": false}),
+                None => json!({"status": "prelaunch", "running": false}),
+            };
+            if let Some(crash) = vm.and_then(|v| v.guest_crash()) {
+                status["guest-crash"] = serde_json::to_value(crash)?;
+            }
+            Ok(status)
+        }
         "stop" => {
             need_vm()?.pause();
             Ok(json!({}))

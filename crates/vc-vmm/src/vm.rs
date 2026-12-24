@@ -31,6 +31,7 @@ use crate::devices::ioapic::{ioapic_id, IoApic, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::legacy::{AcpiPm, ApmPorts, DebugCon, Pic, APM_PORT, DEBUGCON_PORT};
 use crate::devices::pic::{DualPic, PicPort, PicPortKind, ELCR_PORT, MASTER_PORT, SLAVE_PORT};
 use crate::devices::pit::{Pit, SpeakerPort, PIT_PORT, SPEAKER_PORT};
+use crate::devices::pvpanic::{PanicEvent, PvPanic, PVPANIC_PORT};
 use crate::devices::rtc::{Rtc, RTC_IRQ, RTC_PORT};
 use crate::e1000::E1000;
 use crate::hda::Hda;
@@ -51,7 +52,8 @@ use crate::screen::Screen;
 use crate::guest_rpc::{self, GuestRpc};
 use crate::svga::{RamFb, SharedRamFb, VmwareSvga};
 use crate::vga::{self, DispiPorts, LegacyVga, StdVga, VgaPorts, VgaWindow};
-use vc_core::Rect;
+use vc_core::guestcrash::GuestCrash;
+use vc_core::{GuestCrashAction, Rect};
 use crate::vmstate::DiskSlot;
 use crate::virtio::balloon::{Balloon, BalloonHandle};
 use crate::virtio::blk::Block;
@@ -152,6 +154,8 @@ pub struct VmSpec {
     pub balloon: Option<bool>,
     /// virtio-rng fed by the host's random source.
     pub rng: bool,
+    /// pvpanic device: what to do when the guest crashes (`None`: no device).
+    pub guest_crash: Option<GuestCrashSpec>,
     /// Hyper-V enlightenments (paravirtual clock, timers, APIC assist) where
     /// the hypervisor offers them; see [`hv::hyperv`].
     pub enlightenments: bool,
@@ -159,6 +163,14 @@ pub struct VmSpec {
     pub cpu_model: hv::cpumodel::CpuModel,
     /// Host logical processor of every vCPU thread ([`crate::pinning`]).
     pub cpu_pinning: Option<Vec<u32>>,
+}
+
+/// Reaction to a crash of the guest system.
+#[derive(Clone)]
+pub struct GuestCrashSpec {
+    pub action: GuestCrashAction,
+    /// Told about every crash, on the vCPU thread and before the action.
+    pub report: Arc<dyn Fn(&GuestCrash) + Send + Sync>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +268,8 @@ pub enum StopReason {
     Reboot,
     /// Host asked to quit.
     HostQuit,
+    /// The guest crashed and the VM is set to power off then.
+    GuestCrash,
     /// Unrecoverable error.
     Crash(String),
 }
@@ -309,6 +323,8 @@ pub(crate) struct Shared {
     pub(crate) mem: Arc<GuestMemory>,
     /// Usage counters for `vc-stats`.
     pub(crate) stats: Arc<Stats>,
+    /// The guest reported a crash since it booted.
+    guest_crash: Mutex<Option<GuestCrash>>,
 }
 
 enum Display {
@@ -465,6 +481,16 @@ impl Vm {
         }
         // Firmware and driver debug output (printed with VC_BIOS_LOG set).
         bus.add_pio(DEBUGCON_PORT, 1, Arc::new(Mutex::new(DebugCon::new())));
+        if let Some(crash) = spec.guest_crash.clone() {
+            let slot = shared_slot.clone();
+            let on_event = Box::new(move |event| {
+                let shared = slot.lock().unwrap().as_ref().and_then(|w| w.upgrade());
+                if let Some(shared) = shared {
+                    shared.guest_crashed(event, &crash);
+                }
+            });
+            bus.add_pio(PVPANIC_PORT, 1, Arc::new(Mutex::new(PvPanic::new(on_event))));
+        }
         let pm_base = acpi::pm_io_base(bios);
         bus.add_pio(pm_base, acpi::PM_PORT_COUNT, pm.clone());
         let mut pm_function = pci::pm_function(pm_base);
@@ -707,7 +733,7 @@ impl Vm {
             bus.add_mmio(TPM_CRB_BASE, TPM_CRB_SIZE, Arc::new(Mutex::new(crb)));
         }
 
-        let acpi_tables = AcpiTables::build(spec.cpus, layout.low_end as u32, spec.tpm.is_some(), bios);
+        let acpi_tables = AcpiTables::build(spec.cpus, layout.low_end as u32, spec.tpm.is_some(), spec.guest_crash.is_some(), bios);
         let mut flash = None;
         let mut rom = None;
         // fw_cfg contents shared by OVMF and SeaBIOS.
@@ -853,6 +879,7 @@ impl Vm {
             guest_rpc: Mutex::new(GuestRpc::new(!spec.windows_guest, if spec.video == VideoModel::Svga { spec.monitors } else { 1 })),
             mem,
             stats,
+            guest_crash: Mutex::new(None),
         });
         *shared_slot.lock().unwrap() = Some(Arc::downgrade(&shared));
 
@@ -1007,12 +1034,17 @@ impl Vm {
     }
 
     pub fn pause(&self) {
-        let mut st = self.shared.control.state.lock().unwrap();
-        if st.run == RunState::Running {
-            st.run = RunState::Paused;
-            drop(st);
-            self.shared.kick_all();
-        }
+        self.shared.pause();
+    }
+
+    /// The crash the guest reported since it booted.
+    pub fn guest_crash(&self) -> Option<GuestCrash> {
+        self.shared.guest_crash.lock().unwrap().clone()
+    }
+
+    /// Continues with a guest that had crashed when its state was saved.
+    pub(crate) fn set_guest_crash(&self, crash: Option<GuestCrash>) {
+        *self.shared.guest_crash.lock().unwrap() = crash;
     }
 
     /// Finishes every disk request in flight and delivers its completion,
@@ -1394,6 +1426,32 @@ impl Shared {
         self.control.cv.notify_all();
         drop(st);
         self.kick_all();
+    }
+
+    /// Lets every vCPU stop at its next exit (also from a vCPU thread).
+    fn pause(&self) {
+        let mut st = self.control.state.lock().unwrap();
+        if st.run == RunState::Running {
+            st.run = RunState::Paused;
+            drop(st);
+            self.kick_all();
+        }
+    }
+
+    /// The guest reported a crash through pvpanic.
+    fn guest_crashed(&self, event: PanicEvent, spec: &GuestCrashSpec) {
+        let dumping = event == PanicEvent::CrashLoaded;
+        // The crash kernel needs a running machine to write its dump.
+        let action = if dumping { GuestCrashAction::Report } else { spec.action };
+        let crash = GuestCrash { time: chrono::Utc::now(), dumping, action, rebooted: false };
+        eprintln!("pvpanic: {}", crash.describe());
+        *self.guest_crash.lock().unwrap() = Some(crash.clone());
+        (spec.report)(&crash);
+        match action {
+            GuestCrashAction::Pause => self.pause(),
+            GuestCrashAction::PowerOff => self.request_stop(StopReason::GuestCrash),
+            GuestCrashAction::Report | GuestCrashAction::Off => {}
+        }
     }
 
     fn kick_all(&self) {

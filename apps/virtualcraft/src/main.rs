@@ -33,6 +33,7 @@ use vc_backends::Backends;
 use vc_core::package::{self, PackOptions, PACKAGE_EXTENSION};
 use vc_core::snapshot;
 use vc_core::units::format_size;
+use vc_core::guestcrash::{self, GuestCrash};
 use vc_core::{runtime, Library, VmBundle, VmState};
 
 use clone_dialog::CloneDialog;
@@ -96,13 +97,15 @@ enum Confirm {
 struct StatusPoller {
     bundles: Arc<Mutex<Vec<VmBundle>>>,
     states: Arc<Mutex<HashMap<PathBuf, VmState>>>,
+    crashes: Arc<Mutex<HashMap<PathBuf, GuestCrash>>>,
 }
 
 impl StatusPoller {
     fn new(ctx: &egui::Context) -> Self {
         let bundles: Arc<Mutex<Vec<VmBundle>>> = Arc::default();
         let states: Arc<Mutex<HashMap<PathBuf, VmState>>> = Arc::default();
-        let (b, s, ctx) = (bundles.clone(), states.clone(), ctx.clone());
+        let crashes: Arc<Mutex<HashMap<PathBuf, GuestCrash>>> = Arc::default();
+        let (b, s, c, ctx) = (bundles.clone(), states.clone(), crashes.clone(), ctx.clone());
         std::thread::spawn(move || loop {
             let list = b.lock().unwrap().clone();
             let mut changed = false;
@@ -113,13 +116,23 @@ impl StatusPoller {
                     map.insert(vm.root.clone(), st);
                     changed = true;
                 }
+                drop(map);
+                let crash = guestcrash::load(&vm);
+                let mut map = c.lock().unwrap();
+                if map.get(&vm.root) != crash.as_ref() {
+                    match crash {
+                        Some(crash) => drop(map.insert(vm.root.clone(), crash)),
+                        None => drop(map.remove(&vm.root)),
+                    }
+                    changed = true;
+                }
             }
             if changed {
                 ctx.request_repaint();
             }
             std::thread::sleep(Duration::from_millis(1000));
         });
-        StatusPoller { bundles, states }
+        StatusPoller { bundles, states, crashes }
     }
 
     fn set_bundles(&self, list: Vec<VmBundle>) {
@@ -128,6 +141,11 @@ impl StatusPoller {
 
     fn state(&self, root: &Path) -> VmState {
         self.states.lock().unwrap().get(root).cloned().unwrap_or(VmState::Stopped)
+    }
+
+    /// The guest crash since the VM's last start.
+    fn crash(&self, root: &Path) -> Option<GuestCrash> {
+        self.crashes.lock().unwrap().get(root).cloned()
     }
 
     fn refresh_now(&self, vm: &VmBundle) {
@@ -691,7 +709,8 @@ impl App {
             Err(_) => (e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), None),
         };
         let selected = self.selected.as_ref() == Some(&e.path);
-        let resp = vm_row(ui, e, &name, state.as_ref(), selected, self.settings.get(&e.path).is_some_and(|s| s.is_dirty()));
+        let crashed = self.poller.crash(&e.path).is_some_and(|c| !c.rebooted);
+        let resp = vm_row(ui, e, &name, state.as_ref(), crashed, selected, self.settings.get(&e.path).is_some_and(|s| s.is_dirty()));
         if resp.clicked() {
             *action = Some(ListAction::Select(e.path.clone()));
         }
@@ -959,6 +978,9 @@ impl App {
         let mut goto = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
+            if let Some(crash) = self.poller.crash(&vm.root) {
+                banner(ui, CRASH_COLOR, "⚠", &crash.describe());
+            }
             // Problems first: they keep the VM from starting.
             for p in vm.validate() {
                 banner(ui, Color32::from_rgb(220, 120, 60), "⚠", &p);
@@ -1863,7 +1885,7 @@ fn group_header(ui: &mut egui::Ui, name: &str, count: usize, collapsed: bool, fo
 }
 
 /// One entry of the VM list: status, name and a line of details.
-fn vm_row(ui: &mut egui::Ui, e: &VmEntry, name: &str, state: Option<&VmState>, selected: bool, unsaved: bool) -> egui::Response {
+fn vm_row(ui: &mut egui::Ui, e: &VmEntry, name: &str, state: Option<&VmState>, crashed: bool, selected: bool, unsaved: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), egui::Sense::click_and_drag());
     let p = ui.painter();
     if selected {
@@ -1873,7 +1895,11 @@ fn vm_row(ui: &mut egui::Ui, e: &VmEntry, name: &str, state: Option<&VmState>, s
     } else if resp.hovered() {
         p.rect_filled(rect, 8.0, Color32::from_white_alpha(8));
     }
-    let (filled, color) = state_color(state);
+    let (filled, mut color) = state_color(state);
+    let crashed = crashed && state.is_some_and(|s| s.is_active());
+    if crashed {
+        color = CRASH_COLOR;
+    }
     let dot = egui::pos2(rect.min.x + 20.0, rect.center().y);
     if filled {
         p.circle_filled(dot, 5.5, color);
@@ -1892,6 +1918,7 @@ fn vm_row(ui: &mut egui::Ui, e: &VmEntry, name: &str, state: Option<&VmState>, s
     clip.text(egui::pos2(x, rect.center().y - 9.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.5), chrome::Palette::TEXT);
     let (sub, sub_color) = match (&e.bundle, state) {
         (Err(_), _) => ("Bundle not found".to_string(), Color32::from_rgb(220, 120, 60)),
+        (Ok(_), Some(s)) if crashed => (format!("Guest crashed · {}", s.label()), color),
         (Ok(_), Some(s)) if s.is_active() => (s.label(), color),
         (Ok(b), _) => {
             let tags: String = b.config.tags.iter().map(|t| format!(" #{t}")).collect();
@@ -1904,6 +1931,8 @@ fn vm_row(ui: &mut egui::Ui, e: &VmEntry, name: &str, state: Option<&VmState>, s
     clip.text(egui::pos2(x, rect.center().y + 10.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(12.0), sub_color);
     resp
 }
+
+const CRASH_COLOR: Color32 = Color32::from_rgb(220, 80, 80);
 
 /// Color and fill of the status dot.
 fn state_color(state: Option<&VmState>) -> (bool, Color32) {

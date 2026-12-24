@@ -71,6 +71,7 @@ fn main() -> anyhow::Result<()> {
             usb_tablet: env("VC_NO_USB").is_none(),
             audio: env("VC_AUDIO").is_some(),
             audio_input: env("VC_AUDIO_INPUT").is_some(),
+            guest_crash: None,
             rng: env("VC_NO_RNG").is_none(),
             enlightenments: env("VC_ENLIGHTENMENTS").is_some(),
             cpu_model: env("VC_CPU_MODEL").map_or(Ok(Default::default()), |m| m.parse()).map_err(anyhow::Error::msg)?,

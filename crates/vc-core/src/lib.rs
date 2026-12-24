@@ -17,6 +17,7 @@ pub mod clone;
 pub mod config;
 pub mod disktools;
 pub mod framebuffer;
+pub mod guestcrash;
 pub mod iso9660;
 pub mod library;
 pub mod package;

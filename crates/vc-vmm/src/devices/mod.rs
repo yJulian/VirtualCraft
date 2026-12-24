@@ -5,6 +5,7 @@ pub mod ioapic;
 pub mod legacy;
 pub mod pic;
 pub mod pit;
+pub mod pvpanic;
 pub mod rtc;
 pub mod serial;
 pub mod timer;
