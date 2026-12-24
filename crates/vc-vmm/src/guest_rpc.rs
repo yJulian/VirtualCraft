@@ -711,12 +711,12 @@ impl GuestRpc {
 /// `GuestRpc::flush_resolution`), `None` if there is nothing to ask for.
 fn topology_command(wanted: &[Option<(u32, u32)>], topology: bool) -> Option<String> {
     if wanted.len() > 1 && topology {
-        let mut x = 0;
+        let mut x = 0u32;
         let mut command = format!("DisplayTopology_Set {}", wanted.len());
         for size in wanted {
             let (w, h) = size.unwrap_or(DEFAULT_SCREEN);
             command += &format!(" , {x} 0 {w} {h}");
-            x += w;
+            x = x.saturating_add(w);
         }
         return Some(command);
     }
@@ -1224,5 +1224,11 @@ mod tests {
         assert_eq!(tclo.receive(), "DisplayTopology_Set 2 , 0 0 1280 720 , 1280 0 1600 1200");
         tclo.send("OK ");
         assert_eq!(tclo.receive(), "");
+    }
+    #[test]
+    fn absurd_sizes_do_not_overflow_the_topology() {
+        let wanted = [Some((u32::MAX, 1)), Some((u32::MAX, 1)), None];
+        let command = topology_command(&wanted, true).unwrap();
+        assert!(command.starts_with("DisplayTopology_Set 3 , 0 0 4294967295 1 , 4294967295 0"));
     }
 }
