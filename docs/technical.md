@@ -1045,7 +1045,8 @@ encrypted, but whoever can replace the state can change that too. Instead `tpm-k
 "all machine states are encrypted", and is authenticated with every wrapped key: turned back to 1, the key does not
 open. Plain states of such a VM are refused. VMs encrypted by an older VirtualCraft have version 1: their plain
 snapshots still restore, `tpm status`, `info` and the GUI name them, and running `tpm encrypt` again converts them and moves
-to version 2 (which older versions of VirtualCraft do not open).
+to version 2 (which older versions of VirtualCraft do not open). It takes the plain states it finds as they are, so only run
+it if you know where they come from.
 
 **Converting.** `tpm encrypt` and `tpm decrypt` convert the states of all live snapshots, one after the other: the new
 file is written beside the old one, flushed, read back and compared, then renamed over it. Free space for the largest one is
@@ -1053,7 +1054,17 @@ checked first, and `decrypt` checks all states before it changes anything. An in
 Passphrase changes, `remember` and `forget` do not touch them, because the data key stays. State files that belong to no
 snapshot are reported, not converted.
 
-**Costs** (VM with 2 GiB of random data in its memory, release builds): @@COSTS@@
+**Costs** (VM with 2 GiB of random data in its memory, release builds):
+
+| | pause for the snapshot | start from it |
+|---|---|---|
+| Windows (i7-1360P), plain, before this and now | 1.4–1.9 s | 1.1–1.6 s |
+| Windows, encrypted | 2.0–2.4 s | 2.7–3.5 s |
+| WSL (ext4, same computer), plain, before this and now | 1.0–1.9 s | 1.2–1.4 s |
+| WSL, encrypted | 1.6–2.2 s | 2.6–3.0 s |
+
+Ten rounds each with the files in the host's cache; the start includes the check beforehand. `tpm encrypt` took 3–5 s
+for one such state.
 
 **Moving**. Snapshots, restore, packages and copied bundles work unchanged and need the passphrase on the
 other side (`tpm remember` then binds the VM to the account there). Import as a copy gives the VM a new ID; `tpm_key_vm` in `vm.toml` remembers the
