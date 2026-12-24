@@ -195,6 +195,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
             .stdout(log.try_clone()?)
             .stderr(log);
         process::detach(&mut cmd);
+        process::keep_stdio_private();
         Spawned::Child(
             cmd.spawn()
                 .with_context(|| format!("start {}", launch.program.display()))?,
