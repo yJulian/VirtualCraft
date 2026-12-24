@@ -85,6 +85,7 @@ impl Stats {
             "net_rx_packets": self.net_rx_packets.load(Relaxed),
             "net_tx_bytes": self.net_tx_bytes.load(Relaxed),
             "net_tx_packets": self.net_tx_packets.load(Relaxed),
+            "pid": std::process::id(),
         })
     }
 }

@@ -565,6 +565,9 @@ fn serve(net: &NetId, sock: UdpSocket) {
 /// if that program can be found (the network then outlives this VM), else
 /// as a thread of this process.
 fn start_switch(net: &NetId) {
+    if crate::sandbox::start_switch() {
+        return;
+    }
     if let Some(vmm) = switch_program() {
         let mut cmd = std::process::Command::new(vmm);
         cmd.arg("--net-switch")

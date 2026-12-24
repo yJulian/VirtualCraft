@@ -351,7 +351,8 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink, tpm_k
                 key: keys.state,
                 volatile_key: keys.volatile,
                 // The installation's CA certifies the EKs of all its VMs.
-                ek_ca: Library::open_default().ok().map(|lib| lib.base_dir().to_path_buf()),
+                ek_ca: crate::sandbox::ek_ca()
+                    .or_else(|| Library::open_default().ok().map(|lib| lib.base_dir().to_path_buf())),
             })
         } else {
             None
@@ -544,6 +545,10 @@ fn remove_setup_disc(vm: &Vm, root: &Path) -> Result<()> {
     let mut bundle = VmBundle::open(root)?;
     let Some(removal) = vc_core::unattend::take_setup_disc(&mut bundle.config) else { return Ok(()) };
     vm.change_media(removal.drive, None)?;
+    if crate::sandbox::setup_done()? {
+        eprintln!("Installation done: setup disc ejected and deleted");
+        return Ok(());
+    }
     bundle.save()?;
     let file = bundle.resolve(&removal.file);
     match std::fs::remove_file(&file) {
@@ -648,7 +653,7 @@ fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBo
         let args = msg.get("arguments").cloned().unwrap_or(Value::Null);
         let mut reply = match execute(cmd, &args, current, bundle) {
             Ok(v) => json!({ "return": v }),
-            Err(e) => json!({ "error": { "class": "GenericError", "desc": format!("{e:#}") } }),
+            Err(e) => json!({ "error": { "class": "GenericError", "desc": format!("{e:#}{}", crate::sandbox::hint(&e)) } }),
         };
         if let Some(id) = msg.get("id") {
             reply["id"] = id.clone();
@@ -725,6 +730,9 @@ fn execute(cmd: &str, args: &Value, current: &CurrentVm, bundle: &Path) -> Resul
             };
             if let Some(crash) = vm.and_then(|v| v.guest_crash()) {
                 status["guest-crash"] = serde_json::to_value(crash)?;
+            }
+            if let Some(s) = crate::sandbox::status() {
+                status["sandbox"] = serde_json::to_value(s)?;
             }
             Ok(status)
         }

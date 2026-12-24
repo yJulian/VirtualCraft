@@ -20,6 +20,7 @@ mod hostshutdown;
 pub mod keymap;
 pub mod pinning;
 pub mod png;
+pub mod sandbox;
 pub mod vmm;
 
 pub use backend::NativeBackend;

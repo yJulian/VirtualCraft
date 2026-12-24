@@ -445,6 +445,9 @@ struct SetArgs {
     /// What the VM process does when Windows shuts down: nothing, save or shutdown
     #[arg(long)]
     on_host_shutdown: Option<HostShutdown>,
+    /// Sandbox of the VM process (native backend): auto, strict (all of it or no start) or off
+    #[arg(long)]
+    sandbox: Option<vc_core::SandboxMode>,
     /// Automatic snapshot before each start on or off
     #[arg(long)]
     auto_snapshot: Option<bool>,
@@ -988,6 +991,11 @@ fn run(cli: Cli) -> Result<()> {
                     println!("VNC:         {v}");
                 }
             }
+            match runtime::sandbox_status(&b) {
+                Some(s) => println!("Sandbox:     {}: {}", s.mode, s.describe()),
+                None if !c.sandbox.is_default() => println!("Sandbox:     {}", c.sandbox.id()),
+                None => {}
+            }
             println!("OS:          {}", c.os.label());
             println!("CPUs/RAM:    {} / {}", c.hardware.cpus, format_size(c.hardware.memory_mib << 20));
             println!("CPU model:   {}", c.hardware.cpu_model.id());
@@ -1134,6 +1142,7 @@ fn run(cli: Cli) -> Result<()> {
                 autostart_delay: a.autostart_delay,
                 autostart_order: a.autostart_order,
                 on_host_shutdown: a.on_host_shutdown,
+                sandbox: a.sandbox,
                 auto_snapshot: a.auto_snapshot,
                 auto_snapshot_hours: a.auto_snapshot_hours,
                 auto_snapshot_keep: a.auto_snapshot_keep,

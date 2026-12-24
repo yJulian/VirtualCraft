@@ -617,7 +617,7 @@ impl Vm {
         let mut virtio_slot = SLOT_FIRST_DISK;
         let mut nvme_count = 0;
         for (i, d) in spec.disks.iter().enumerate() {
-            let mut image = vc_disk::open(&d.path, d.format, d.read_only || d.cdrom)
+            let mut image = crate::sandbox::open_disk(&d.path, d.format, d.read_only || d.cdrom)
                 .with_context(|| format!("open disk {}", d.path.display()))?;
             if !d.read_only && !d.cdrom {
                 let slot = DiskSlot::new(image);
@@ -1003,7 +1003,7 @@ impl Vm {
     pub fn change_media(&self, drive: usize, path: Option<&Path>) -> Result<()> {
         let slot = self.cd_media.get(drive).context("the VM has no such CD/DVD drive")?;
         let image = path
-            .map(|p| vc_disk::open(p, vc_disk::NativeFormat::Raw, true).with_context(|| format!("open {}", p.display())))
+            .map(|p| crate::sandbox::open_disk(p, vc_disk::NativeFormat::Raw, true).with_context(|| format!("open {}", p.display())))
             .transpose()?;
         *slot.lock().unwrap() = Some(image);
         Ok(())

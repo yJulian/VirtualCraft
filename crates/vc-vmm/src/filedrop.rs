@@ -109,18 +109,16 @@ fn add(plan: &mut Plan, path: &Path, rel: String, meta: &std::fs::Metadata) -> R
     }
     if meta.is_dir() {
         plan.entries.push(Entry { rel: rel.clone(), path: path.to_path_buf(), dir: true, size: 0 });
-        let mut children: Vec<_> = std::fs::read_dir(path)
-            .with_context(|| format!("{}: not readable", path.display()))?
-            .filter_map(|e| e.ok())
-            .collect();
-        children.sort_by_key(|e| e.file_name());
+        let mut children = crate::sandbox::list(path).with_context(|| format!("{}: not readable", path.display()))?;
+        children.sort();
         for child in children {
-            let Ok(meta) = std::fs::symlink_metadata(child.path()) else { continue };
+            let child_path = path.join(&child);
+            let Ok(meta) = std::fs::symlink_metadata(&child_path) else { continue };
             if meta.file_type().is_symlink() {
                 continue;
             }
-            let name = format!("{rel}/{}", child.file_name().to_string_lossy());
-            add(plan, &child.path(), name, &meta)?;
+            let name = format!("{rel}/{}", child.to_string_lossy());
+            add(plan, &child_path, name, &meta)?;
         }
     } else if meta.is_file() {
         plan.entries.push(Entry { rel, path: path.to_path_buf(), dir: false, size: meta.len() });
@@ -237,7 +235,7 @@ impl AgentSend {
                         self.index += 1;
                         return Ok(Some(format!("vc.file.dir {}", e.rel)));
                     }
-                    let file = File::open(&e.path).with_context(|| format!("{}: cannot be read", e.path.display()))?;
+                    let file = crate::sandbox::open_read(&e.path).with_context(|| format!("{}: cannot be read", e.path.display()))?;
                     self.left = e.size;
                     self.file = Some(file);
                     self.step = Step::Reading;
@@ -330,7 +328,10 @@ pub fn file_contents(plan: &Plan) -> Result<Vec<u8>> {
         if e.dir {
             put_opaque(&mut out, &[]);
         } else {
-            let data = std::fs::read(&e.path).with_context(|| format!("{}: cannot be read", e.path.display()))?;
+            let mut data = Vec::with_capacity(e.size as usize);
+            crate::sandbox::open_read(&e.path)
+                .and_then(|mut f| f.read_to_end(&mut data))
+                .with_context(|| format!("{}: cannot be read", e.path.display()))?;
             if data.len() as u64 != e.size {
                 bail!("{} changed while it was being dropped", e.path.display());
             }
