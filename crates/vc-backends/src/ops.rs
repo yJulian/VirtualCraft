@@ -264,6 +264,7 @@ pub struct VmPatch {
     pub autostart_order: Option<i32>,
     pub on_host_shutdown: Option<HostShutdown>,
     pub sandbox: Option<vc_core::SandboxMode>,
+    pub serial_open: Option<bool>,
     pub auto_snapshot: Option<bool>,
     pub auto_snapshot_hours: Option<u32>,
     pub auto_snapshot_keep: Option<u32>,
@@ -303,6 +304,7 @@ impl VmPatch {
             && self.vnc_port.is_none()
             && self.vnc_password.is_none()
             && self.sandbox.is_none()
+            && self.serial_open.is_none()
             && !self.headless
             && !self.graphical
             && self.network.is_none()
@@ -353,6 +355,16 @@ pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<P
     }
     if let Some(v) = a.sandbox {
         c.sandbox = v;
+    }
+    if let Some(v) = a.serial_open {
+        c.serial_open = v;
+        if v {
+            out.notes.push(
+                "The serial console takes every program on this computer without authentication: also those of other \
+                 users and, through the NAT, the guests of other VMs"
+                    .into(),
+            );
+        }
     }
     if let Some(v) = a.auto_snapshot {
         c.auto_snapshot.before_start = v;

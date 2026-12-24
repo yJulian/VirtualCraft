@@ -7,15 +7,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
+use vc_core::control::ControlKey;
+use vc_core::runtime::{Credential, RuntimeInfo};
 use vc_core::{OsType, SandboxMode, VmBundle, VmConfig};
 
-const FORBIDDEN: [&str; 9] = [
+const FORBIDDEN: [&str; 14] = [
     "read outside",
     "list outside",
     "write outside",
     "ask for a file outside",
     "change vm.toml",
     "replace vm.toml",
+    "change the control file",
+    "replace the control file",
+    "add a control file",
+    "read another VM's key",
+    "ask for another VM's key",
     "start a program",
     "open a process",
     "ask for fewer restrictions",
@@ -47,6 +54,29 @@ fn vm(dir: &Path, mode: SandboxMode) -> VmBundle {
     let mut cfg = VmConfig::new("sandbox-test", OsType::Linux);
     cfg.sandbox = mode;
     let vm = VmBundle::create(dir, cfg).unwrap();
+    // Both run; the other one lies where every account may read, like on a data drive.
+    let other = VmBundle::create(&dir.join("outside"), VmConfig::new("other", OsType::Linux)).unwrap();
+    #[cfg(windows)]
+    {
+        let out = Command::new("icacls").arg(&other.root).args(["/grant", "*S-1-1-0:(OI)(CI)RX"]).output().unwrap();
+        assert!(out.status.success());
+    }
+    for vm in [&vm, &other] {
+        std::fs::create_dir_all(vm.runtime_dir()).unwrap();
+        let info = RuntimeInfo {
+            backend: vc_core::BackendKind::Native,
+            pid: std::process::id(),
+            monitor_port: 1,
+            session_port: 1,
+            serial_port: 1,
+            vnc_port: None,
+            accelerator: String::new(),
+            started: std::time::SystemTime::now().into(),
+            serial_open: false,
+            credential: Credential::Key(ControlKey::generate().unwrap()),
+        };
+        vc_core::runtime::record(vm, &info).unwrap();
+    }
     // What the GUI does when files are dropped on the display.
     vc_core::runtime::set_dropped_files(&vm.root, &[dir.join("outside/dropped")]).unwrap();
     vm
@@ -94,6 +124,8 @@ fn a_hijacked_vm_process_gets_nowhere() {
     for what in NEEDED {
         assert_eq!(r["results"][what], "ok", "{what}");
     }
+    // The restricted token is what keeps it from the key, not the folder.
+    assert_eq!(r["results"]["read another VM's vm.toml"] == "ok", cfg!(windows));
     assert!(!dir.0.join("outside/written.txt").exists());
 }
 

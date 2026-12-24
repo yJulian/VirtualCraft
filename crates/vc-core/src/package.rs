@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::bundle::{VmBundle, CONFIG_FILE, RUNTIME_DIR};
+use crate::bundle::{VmBundle, CONFIG_FILE, CONTROL_DIR, RUNTIME_DIR};
 use crate::util::{safe_relative_path, sanitize_file_name, to_portable_string, unique_path};
 
 pub const PACKAGE_EXTENSION: &str = "vcraft";
@@ -77,7 +77,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<Source>) -> Result<()> {
         let path = entry.path();
         let rel = path.strip_prefix(root).unwrap();
         let rel_str = to_portable_string(rel);
-        if rel_str == RUNTIME_DIR || rel_str == CONFIG_FILE || rel_str.ends_with(".tmp") {
+        if rel_str == RUNTIME_DIR || rel_str == CONTROL_DIR || rel_str == CONFIG_FILE || rel_str.ends_with(".tmp") {
             continue;
         }
         let ft = entry.file_type()?;
@@ -309,7 +309,7 @@ pub fn inspect(package: &Path) -> Result<PackageManifest> {
 /// or folders of this computer. Disks and boot files have to lie inside the
 /// package (as `pack` makes them), and so do the files of its snapshots, which
 /// are deleted and overwritten with the snapshots. What gives a VM access to
-/// this computer (shared folders, USB devices, VNC, no sandbox, autostart) is
+/// this computer (shared folders, USB devices, VNC, an open serial console, no sandbox, autostart) is
 /// for this user to decide and is reset. Returns what was reset, for the user.
 fn vet_config(staging: &Path) -> Result<Vec<String>> {
     let path = staging.join(CONFIG_FILE);
@@ -336,9 +336,10 @@ fn vet_config(staging: &Path) -> Result<Vec<String>> {
         }
     }
     // State of a running VM (process ID, ports, dropped files) never comes from a package.
-    let runtime = staging.join(RUNTIME_DIR);
-    if runtime.exists() {
-        fs::remove_dir_all(&runtime)?;
+    for dir in [RUNTIME_DIR, CONTROL_DIR].map(|d| staging.join(d)) {
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
     }
     crate::runtime::set_dropped_files(staging, &[])?;
 
@@ -357,6 +358,9 @@ fn vet_config(staging: &Path) -> Result<Vec<String>> {
     }
     if std::mem::take(&mut config.vnc.enabled) {
         notes.push("VNC server turned off".into());
+    }
+    if std::mem::take(&mut config.serial_open) {
+        notes.push("serial console closed to other programs".into());
     }
     if std::mem::take(&mut config.startup.autostart) {
         notes.push("automatic start turned off".into());
@@ -488,6 +492,36 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
 mod tests {
     use super::*;
     use crate::config::{Disk, DiskFormat, DiskInterface, OsType, VmConfig};
+
+    /// A package that claims to be a running VM: its process ID would be ended by “power off”.
+    #[test]
+    fn packages_cannot_bring_runtime_files() {
+        let dir = std::env::temp_dir().join(format!("vc-pack-runtime-{}", Uuid::new_v4()));
+        let vm = VmBundle::create(&dir, VmConfig { serial_open: true, ..VmConfig::new("x", OsType::Linux) }).unwrap();
+        // As names the packer lets through; they are put right in the archive.
+        for name in ["_runtime", "_control"] {
+            fs::create_dir_all(vm.root.join(name)).unwrap();
+            fs::write(vm.root.join(name).join("runtime.json"), "{}").unwrap();
+        }
+        let file = dir.join("x.vcraft");
+        pack(&vm, &file, &PackOptions::default(), &mut |_, _| {}).unwrap();
+        let mut out = tar::Builder::new(Vec::new());
+        for entry in open_archive(&file).unwrap().entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let fix = |s: &str| s.replace("_runtime/", ".runtime/").replace("_control/", ".control/");
+            let name = fix(&String::from_utf8_lossy(&entry.path_bytes()));
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if !name.contains("runtime.json") {
+                data = fix(&String::from_utf8(data).unwrap()).into_bytes();
+            }
+            out.append_data(&mut header(data.len() as u64), name, &data[..]).unwrap();
+        }
+        fs::write(&file, out.into_inner().unwrap()).unwrap();
+        let got = unpack(&file, &dir.join("in"), true, &mut |_, _| {}).unwrap().bundle;
+        assert!(!got.runtime_dir().exists() && !got.control_dir().exists() && !got.config.serial_open);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn pack_unpack_roundtrip() {

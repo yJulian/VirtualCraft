@@ -7,7 +7,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use vc_core::control::{self, Access, Channel, ControlKey};
 use vc_core::{runtime, VmBundle};
 
 use crate::host::{button, state, HyperV};
@@ -26,6 +27,9 @@ pub struct ProxyArgs {
     pub monitor_port: u16,
     pub session_port: u16,
     pub serial_port: u16,
+    /// What clients have to know.
+    pub control: ControlKey,
+    pub serial_open: bool,
 }
 
 type Job = Box<dyn FnOnce(&HyperV) -> Result<Value> + Send>;
@@ -96,12 +100,22 @@ pub fn run(args: ProxyArgs) -> Result<()> {
     let (serial_in_tx, serial_in_rx) = mpsc::channel::<Vec<u8>>();
     let quit = Arc::new(AtomicBool::new(false));
     spawn_pipe_bridge(provision::serial_pipe(&bundle), log, clients.clone(), serial_in_rx, quit.clone());
-    let serial_listener = TcpListener::bind(("127.0.0.1", args.serial_port)).context("bind serial port")?;
-    spawn_serial_server(serial_listener, clients, serial_in_tx);
+    let serial = control::listen(args.serial_port).context("bind serial port")?;
+    let access = Access::Key(args.control);
+    let serial_access = if args.serial_open { Access::Open } else { access.clone() };
+    let serial_in = Mutex::new(serial_in_tx);
+    control::serve(serial, Channel::Serial, serial_access, move |s| {
+        let input = serial_in.lock().unwrap().clone();
+        handle_serial_client(s, &clients, &input);
+    });
 
-    for port in [args.session_port, args.monitor_port] {
-        let listener = TcpListener::bind(("127.0.0.1", port)).context("bind monitor port")?;
-        spawn_monitor_server(listener, worker.clone(), quit.clone());
+    for (channel, port) in [(Channel::Session, args.session_port), (Channel::Monitor, args.monitor_port)] {
+        let listener = control::listen(port).context("bind monitor port")?;
+        let (worker, quit) = (Mutex::new(worker.clone()), quit.clone());
+        control::serve(listener, channel, access.clone(), move |s| {
+            let worker = worker.lock().unwrap().clone();
+            let _ = handle_client(s, &worker, &quit);
+        });
     }
 
     // Lifetime: until Hyper-V reports the VM off (a guest reboot keeps it running).
@@ -199,42 +213,23 @@ fn pipe_available(file: &File) -> Option<u32> {
     (ok != 0).then_some(available)
 }
 
-fn spawn_serial_server(listener: TcpListener, clients: Arc<Mutex<Vec<TcpStream>>>, input: Sender<Vec<u8>>) {
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let _ = stream.set_nodelay(true);
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-            let Ok(mut reader) = stream.try_clone() else { continue };
-            clients.lock().unwrap().push(stream);
-            let input = input.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 1024];
-                while let Ok(n) = reader.read(&mut buf) {
-                    if n == 0 || input.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-            });
+fn handle_serial_client(stream: TcpStream, clients: &Mutex<Vec<TcpStream>>, input: &Sender<Vec<u8>>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let Ok(mut reader) = stream.try_clone() else { return };
+    clients.lock().unwrap().push(stream);
+    let mut buf = [0u8; 1024];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 || input.send(buf[..n].to_vec()).is_err() {
+            break;
         }
-    });
-}
-
-fn spawn_monitor_server(listener: TcpListener, worker: Worker, quit: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let worker = worker.clone();
-            let quit = quit.clone();
-            std::thread::spawn(move || {
-                let _ = handle_client(stream, &worker, &quit);
-            });
-        }
-    });
+    }
 }
 
 fn handle_client(stream: TcpStream, worker: &Worker, quit: &AtomicBool) -> Result<()> {
     let mut writer = stream.try_clone()?;
     let greeting = vc_core::monitor::greeting(&format!("VirtualCraft Hyper-V {}", vc_core::VERSION));
-    writeln!(writer, "{greeting}")?;
+    writer.write_all(format!("{greeting}\n").as_bytes())?;
     // Pointer state of this session (input arrives as absolute 0..32767).
     let mut pointer = (0.0f64, 0.0f64);
     for line in BufReader::new(stream).lines() {
@@ -258,7 +253,7 @@ fn handle_client(stream: TcpStream, worker: &Worker, quit: &AtomicBool) -> Resul
         if let Some(id) = msg.get("id") {
             reply["id"] = id.clone();
         }
-        writeln!(writer, "{reply}")?;
+        writer.write_all(format!("{reply}\n").as_bytes())?;
     }
     Ok(())
 }

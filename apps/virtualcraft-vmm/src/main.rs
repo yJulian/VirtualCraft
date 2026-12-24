@@ -22,10 +22,17 @@ struct Args {
     /// Serve the display over VNC on this port (settings from the bundle's [vnc]).
     #[arg(long)]
     vnc_port: Option<u16>,
-    /// Read the key of the encrypted TPM state from standard input (a pipe
-    /// from the launcher).
+    /// The key of the encrypted TPM state follows the control key on standard
+    /// input (a pipe from the launcher).
     #[arg(long)]
     tpm_key_stdin: bool,
+    /// Take the control key from a file next to runtime.json instead of standard
+    /// input (when started elevated).
+    #[arg(long, hide = true)]
+    control_key_file: bool,
+    /// Serve the serial console to every local program, without authentication
+    #[arg(long)]
+    serial_open: bool,
     /// Run the bundle as Hyper-V VM instead of on the native VMM.
     #[arg(long)]
     hyperv: bool,
@@ -46,7 +53,18 @@ fn run_native(a: Args) -> anyhow::Result<()> {
     if let Some(channel) = &a.sandbox_worker {
         vc_vmm::sandbox::enter(channel, &a.bundle, a.sandbox_test.as_deref())?;
     }
+    let secrets = match &a.sandbox_test {
+        None => read_secrets()?,
+        // It serves nobody.
+        Some(_) => Default::default(),
+    };
+    let (control, more) = match &a.sandbox_test {
+        None => vc_core::runtime::parse_secret_input(&secrets)?,
+        Some(_) => (vc_core::control::ControlKey::generate()?, ""),
+    };
     let args = |tpm_key| vc_vmm::vmm::VmmArgs {
+        control: control.clone(),
+        serial_open: a.serial_open,
         bundle: a.bundle.clone(),
         monitor_port: a.monitor_port,
         session_port: a.session_port,
@@ -54,9 +72,9 @@ fn run_native(a: Args) -> anyhow::Result<()> {
         vnc_port: a.vnc_port,
         tpm_key,
     };
-    let key = a.tpm_key_stdin.then(read_tpm_key).transpose()?;
+    let tpm_key = || a.tpm_key_stdin.then(|| vc_core::tpmkey::StateKey::from_line(more)).transpose();
     if a.sandbox_worker.is_some() {
-        let key = key.map(|line| vc_core::tpmkey::StateKey::from_line(&line)).transpose()?;
+        let key = tpm_key()?;
         return vc_vmm::vmm::run(args(key));
     }
     // The log is this process's output already.
@@ -69,20 +87,20 @@ fn run_native(a: Args) -> anyhow::Result<()> {
             forward.push(arg);
         }
     }
-    vc_vmm::sandbox::start(args(None), forward, key, a.sandbox_test)
+    vc_vmm::sandbox::start(args(None), forward, secrets.clone(), tpm_key, a.sandbox_test.clone())
 }
 
-/// The TPM key from the launcher's pipe, read without std's buffer, which
+/// The secrets from the launcher's pipe, read without std's buffer, which
 /// would keep a copy.
-fn read_tpm_key() -> anyhow::Result<vc_core::tpmkey::Passphrase> {
+fn read_secrets() -> anyhow::Result<vc_core::tpmkey::Passphrase> {
     use std::io::Read;
     #[cfg(windows)]
     let handle = std::os::windows::io::AsHandle::as_handle(&std::io::stdin()).try_clone_to_owned()?;
     #[cfg(unix)]
     let handle = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?;
-    let mut line = vc_core::tpmkey::Passphrase::new(String::with_capacity(4096));
-    std::fs::File::from(handle).take(4096).read_to_string(&mut line)?;
-    Ok(line)
+    let mut text = vc_core::tpmkey::Passphrase::new(String::with_capacity(4096));
+    std::fs::File::from(handle).take(4096).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 #[cfg(windows)]
@@ -124,7 +142,14 @@ fn main() -> anyhow::Result<()> {
         redirect_output(log)?;
     }
     if a.hyperv {
+        let control = if a.control_key_file {
+            vc_core::runtime::take_start_key(&vc_core::VmBundle::open(&a.bundle)?)?
+        } else {
+            vc_core::runtime::parse_secret_input(&read_secrets()?)?.0
+        };
         vc_hyperv::proxy::run(vc_hyperv::proxy::ProxyArgs {
+            control,
+            serial_open: a.serial_open,
             bundle: a.bundle,
             monitor_port: a.monitor_port,
             session_port: a.session_port,

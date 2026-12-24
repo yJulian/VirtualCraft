@@ -178,7 +178,7 @@ backend, gpu, video, accel3d, monitors, tpm, audio_input, enlightenments,
 rng, vsock, guest_crash (`report`, `pause`, `power-off`, `off`), secure_boot, balloon, balloon_auto, balloon_min_mib, headless, graphical,
 network, network_name, vnc, vnc_listen, vnc_port, vnc_password (write-only),
 group, tag (comma separated), autostart, autostart_delay, autostart_order,
-on_host_shutdown, sandbox (`auto`, `strict`, `off`), auto_snapshot, auto_snapshot_hours, auto_snapshot_keep`. Only
+on_host_shutdown, sandbox (`auto`, `strict`, `off`), serial_open, auto_snapshot, auto_snapshot_hours, auto_snapshot_keep`. Only
 labels and policies (group, tags, autostart, auto snapshots …) can change while the
 VM runs; everything else needs it powered off (`invalid_state`), exactly like
 `virtualcraft-cli set`. A rejected change leaves the VM untouched. If VNC is enabled

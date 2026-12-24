@@ -7,7 +7,8 @@
 //! ├── disks/           disk images (vhdx, raw)
 //! ├── nvram/           UEFI variable store, TPM state (and its key, if encrypted)
 //! ├── snapshots/       machine state (memory, devices) of live snapshots
-//! └── .runtime/        transient state of a running VM (never packaged)
+//! ├── .runtime/        transient state of a running VM (never packaged)
+//! └── .control/        ports and key of the running VM, only for its user (never packaged)
 //! ```
 
 use std::fs;
@@ -21,6 +22,8 @@ use crate::util::{sanitize_file_name, to_portable_string, unique_path};
 pub const BUNDLE_EXTENSION: &str = "vcvm";
 pub const CONFIG_FILE: &str = "vm.toml";
 pub const RUNTIME_DIR: &str = ".runtime";
+/// See [`crate::runtime::record`]. The VM process cannot write here.
+pub const CONTROL_DIR: &str = ".control";
 pub const DISKS_DIR: &str = "disks";
 pub const NVRAM_DIR: &str = "nvram";
 pub const SNAPSHOTS_DIR: &str = "snapshots";
@@ -87,6 +90,10 @@ impl VmBundle {
 
     pub fn runtime_dir(&self) -> PathBuf {
         self.root.join(RUNTIME_DIR)
+    }
+
+    pub fn control_dir(&self) -> PathBuf {
+        self.root.join(CONTROL_DIR)
     }
 
     pub fn disks_dir(&self) -> PathBuf {

@@ -32,6 +32,20 @@ mod imp {
         }
     }
 
+    /// Also of processes that this user may not even query.
+    pub fn exists(pid: u32) -> bool {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        // SAFETY: the handle is closed again.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+            }
+            CloseHandle(h);
+        }
+        alive(pid)
+    }
+
     pub fn kill(pid: u32) -> bool {
         // SAFETY: as above.
         unsafe {
@@ -193,6 +207,14 @@ mod imp {
 }
 
 pub fn process_alive(pid: u32) -> bool {
+    imp::alive(pid)
+}
+
+/// [`process_alive`], also for processes of other users.
+pub fn process_exists(pid: u32) -> bool {
+    #[cfg(windows)]
+    return imp::exists(pid);
+    #[cfg(not(windows))]
     imp::alive(pid)
 }
 

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use vc_core::control::Channel;
+use vc_core::monitor::Monitor;
 use vc_core::{process, runtime, Library, VmBundle, VmState};
 
 use crate::image::{Images, READY};
@@ -201,7 +203,7 @@ pub fn sweep(home: &Path) {
     let Ok(lib) = Library::open_at(home.to_path_buf(), false) else { return };
     for vm in lib.bundles() {
         if let Some(mut m) = runtime::load(&vm)
-            .and_then(|i| vc_core::monitor::Monitor::connect(i.monitor_port, Duration::from_millis(400)).ok())
+            .and_then(|i| Monitor::connect(&i, Channel::Monitor, Duration::from_millis(400)).ok())
         {
             let _ = m.execute("quit", None);
             std::thread::sleep(Duration::from_secs(1));
@@ -287,7 +289,7 @@ impl Vm<'_> {
             _ => Ok(None),
         })?
         .context("the VM does not get to the running state")?;
-        let tty = TcpStream::connect(("127.0.0.1", info.serial_port)).context("connect to the serial console")?;
+        let tty = runtime::open_console(&self.bundle)?;
         tty.set_write_timeout(Some(Duration::from_secs(5)))?;
         // The output is read from the log, which also has what came before
         // this connection. The VMM's copy to us still has to be taken off.

@@ -448,6 +448,9 @@ struct SetArgs {
     /// Sandbox of the VM process (native backend): auto, strict (all of it or no start) or off
     #[arg(long)]
     sandbox: Option<vc_core::SandboxMode>,
+    /// Let every local program (PuTTY, telnet) use the serial console without authentication
+    #[arg(long)]
+    serial_open: Option<bool>,
     /// Automatic snapshot before each start on or off
     #[arg(long)]
     auto_snapshot: Option<bool>,
@@ -986,7 +989,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(s) = runtime::summary(&b) {
                 println!("Backend:     {} ({}), PID {}", s.backend.label(), s.accelerator, s.pid);
-                println!("Console:     {}", s.serial);
+                println!("Console:     {}{}", s.serial, if s.serial_open { " (open to every program)" } else { " (virtualcraft-cli console)" });
                 if let Some(v) = s.vnc {
                     println!("VNC:         {v}");
                 }
@@ -1143,6 +1146,7 @@ fn run(cli: Cli) -> Result<()> {
                 autostart_order: a.autostart_order,
                 on_host_shutdown: a.on_host_shutdown,
                 sandbox: a.sandbox,
+                serial_open: a.serial_open,
                 auto_snapshot: a.auto_snapshot,
                 auto_snapshot_hours: a.auto_snapshot_hours,
                 auto_snapshot_keep: a.auto_snapshot_keep,

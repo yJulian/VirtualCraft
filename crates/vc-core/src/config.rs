@@ -432,6 +432,10 @@ pub struct VmConfig {
     /// Restrictions of the VM process on the host.
     #[serde(default, skip_serializing_if = "SandboxMode::is_default")]
     pub sandbox: SandboxMode,
+    /// The serial console's port takes every program (PuTTY, telnet) without
+    /// authentication, also those of other users and other VMs' guests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial_open: bool,
 }
 
 impl SandboxMode {
@@ -718,6 +722,7 @@ impl VmConfig {
             template: false,
             linked_base: None,
             sandbox: SandboxMode::default(),
+            serial_open: false,
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;

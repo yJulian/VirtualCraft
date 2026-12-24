@@ -113,6 +113,10 @@ impl Broker {
     /// Whether the VM process may access the canonical path. On a miss the
     /// rules are made again if the user changed the VM or dropped files.
     pub fn allows(&self, path: &Path, access: Access) -> bool {
+        // Keys for this VM and, in a shared folder with bundles, for others.
+        if in_control_dir(path) {
+            return false;
+        }
         // Other programs end the process and use the ports named there.
         if access == Access::Write && self.is_runtime_info(path) {
             return false;
@@ -206,6 +210,13 @@ impl Broker {
         };
         sys::spawn_switch(&NetId::new(net.name.as_deref().unwrap_or_default(), host_only))
     }
+}
+
+/// Whether the path is or lies in a bundle's folder for clients.
+fn in_control_dir(path: &Path) -> bool {
+    let long = path.canonicalize();
+    let path = long.as_deref().unwrap_or(path);
+    path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(vc_core::bundle::CONTROL_DIR))
 }
 
 /// Other programs follow the paths in `snapshots.toml` with the user's full

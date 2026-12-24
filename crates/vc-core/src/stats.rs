@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::config::BackendKind;
+use crate::control::Channel;
 use crate::monitor::Monitor;
 use crate::runtime::RuntimeInfo;
 
@@ -363,7 +364,7 @@ impl Sampler {
             // Another VM process (restart): start the history over.
             *self = Sampler { pid: info.pid, ..Default::default() };
         }
-        let vm = (info.backend == BackendKind::Native).then(|| self.query_vmm(info.monitor_port)).flatten();
+        let vm = (info.backend == BackendKind::Native).then(|| self.query_vmm(info)).flatten();
         self.from_vmm = vm.is_some();
         self.net_available = vm.is_some();
         self.balloon = vm.as_ref().and_then(|v| v.balloon.clone());
@@ -378,9 +379,9 @@ impl Sampler {
         }
     }
 
-    fn query_vmm(&mut self, port: u16) -> Option<VmCounters> {
+    fn query_vmm(&mut self, info: &RuntimeInfo) -> Option<VmCounters> {
         if self.monitor.is_none() {
-            self.monitor = Monitor::connect(port, Duration::from_millis(400)).ok();
+            self.monitor = Monitor::connect(info, Channel::Monitor, Duration::from_millis(400)).ok();
         }
         match VmCounters::query(self.monitor.as_mut()?) {
             Ok(c) => Some(c),

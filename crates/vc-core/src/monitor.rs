@@ -3,14 +3,18 @@
 //! "arguments": {...}}` and gets `{"return": ...}` or `{"error": {"desc":
 //! ...}}`, possibly after asynchronous `{"event": ...}` lines. The native
 //! VMM and the Hyper-V stand-in process both serve it, so every backend is
-//! controlled through [`Monitor`].
+//! controlled through [`Monitor`]. Before the greeting both ends prove who
+//! they are ([`crate::control`]).
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+
+use crate::control::Channel;
+use crate::runtime::RuntimeInfo;
 
 /// Key of the greeting object.
 const GREETING: &str = "VirtualCraft";
@@ -26,13 +30,11 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// Connects and reads the greeting.
-    pub fn connect(port: u16, timeout: Duration) -> Result<Self> {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let stream = TcpStream::connect_timeout(&addr, timeout)
-            .with_context(|| format!("monitor on port {port} unreachable"))?;
+    /// Connects to a VM process, on its monitor or session channel, and
+    /// reads the greeting.
+    pub fn connect(vm: &RuntimeInfo, channel: Channel, timeout: Duration) -> Result<Self> {
+        let stream = vm.connect(channel, timeout)?;
         stream.set_read_timeout(Some(timeout.max(Duration::from_secs(2))))?;
-        stream.set_nodelay(true)?;
         let writer = stream.try_clone()?;
         let mut monitor = Monitor {
             reader: BufReader::new(stream),
