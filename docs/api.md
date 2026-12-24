@@ -156,30 +156,33 @@ A **VM** summary: `{id, name, state, state_detail, os, cpus, memory_mib, backend
 ### `vm.get`
 `{vm}` → the summary plus `config` (the VM's settings as in `vm.toml`, **without
 secrets**; `config.vnc.password_set` tells whether a VNC password exists),
-`tpm` (`enabled`, `state.encryption`: `none`, `encrypted` [with `passphrase`, `account_store`], `interrupted`, `unknown`), `runtime` (`null` or `{backend, pid, accelerator, started, serial, vnc, sandbox}`;
+`tpm` (`enabled`, `state.encryption`: `none`, `encrypted` [with `passphrase`, `account_store`], `interrupted`, `unknown`), `runtime` (`null` or `{backend, pid, accelerator, started, serial, vnc, sandbox, large_pages}`;
 `vnc` is `host:port`, never with a password; `sandbox` is `null` or `{mode, layers:[{name, active, detail}]}`,
-the restrictions of the VM process as it finds them itself, see "Sandbox" in technical.md) and `problems` (what would keep it
+the restrictions of the VM process as it finds them itself, see "Sandbox" in technical.md; `large_pages` is `null` or `{mode, active, detail}`) and `problems` (what would keep it
 from starting).
 
 ### `vm.create` (job)
-`{name, os?, cpus?, memory_mib?, disk_size?, disk_format?, iso?, kernel?, initrd?, cmdline?, firmware?, headless?, backend?, gpu?, cpu_model?, cpu_pinning?, nested?, video?, accel3d?, monitors?, tpm?, network?, network_name?, forwards?, wait?}`
+`{name, os?, cpus?, memory_mib?, disk_size?, disk_format?, iso?, kernel?, initrd?, cmdline?, firmware?, headless?, backend?, gpu?, cpu_model?, cpu_pinning?, nested?, cpu_limit?, large_pages?, disk_limit?, video?, accel3d?, monitors?, tpm?, network?, network_name?, forwards?, wait?}`
 
 Defaults are those of `virtualcraft-cli create`. `disk_size` is bytes or a
 string such as `"32G"` (0: no disk; default 16 GiB, VHDX). `forwards` is a list of
 `{"protocol":"tcp","host_port":2222,"guest_port":22}`. `os`, `firmware`,
-`backend`, `network` … use the CLI's ids (`linux`, `uefi`, `user`, …). The VM is
+`backend`, `network` … use the CLI's ids (`linux`, `uefi`, `user`, …). `disk_limit` is
+`{"bytes_per_sec":52428800,"iops":500}` for the new disk. The VM is
 always created in the library's VM directory. Result of the job:
 `{vm: VM, notes:[text]}`.
 
 ### `vm.update`
 `{vm, set:{…}}` → `{vm: VM, notes, warning}`. `set` may contain: `name, cpus,
-cpu_model, cpu_pinning, nested, memory_mib, iso, no_iso, kernel, initrd, cmdline,
+cpu_model, cpu_pinning, nested, cpu_limit (percent of the vCPUs, 10 to 100 = no limit),
+large_pages (`off`, `auto`, `require`), disk_limits, memory_mib, iso, no_iso, kernel, initrd, cmdline,
 backend, gpu, video, accel3d, monitors, tpm, audio_input, enlightenments,
 rng, vsock, guest_crash (`report`, `pause`, `power-off`, `off`), secure_boot, balloon, balloon_auto, balloon_min_mib, headless, graphical,
 network, network_name, vnc, vnc_listen, vnc_port, vnc_password (write-only),
 group, tag (comma separated), autostart, autostart_delay, autostart_order,
-on_host_shutdown, sandbox (`auto`, `strict`, `off`), serial_open, auto_snapshot, auto_snapshot_hours, auto_snapshot_keep`. Only
-labels and policies (group, tags, autostart, auto snapshots …) can change while the
+on_host_shutdown, sandbox (`auto`, `strict`, `off`), serial_open, auto_snapshot, auto_snapshot_hours, auto_snapshot_keep`. `disk_limits` is a list of
+`{"disk":0,"bytes_per_sec":52428800,"iops":500}` (disk index from 0; 0 or left out: no limit; disks
+not listed keep theirs). Only labels and policies (group, tags, autostart, auto snapshots …) and `cpu_limit` can change while the
 VM runs; everything else needs it powered off (`invalid_state`), exactly like
 `virtualcraft-cli set`. A rejected change leaves the VM untouched. If VNC is enabled
 without a password, one is generated and **not** returned: set your own with

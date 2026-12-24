@@ -21,6 +21,7 @@ the development tools. For an overview see the [README](../README.md).
     - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
     - [Nested virtualization](#nested-virtualization-hardwarenested)
+    - [CPU limit, disk limits, large pages](#cpu-limit-disk-limits-large-pages)
   - [Linux hosts (KVM) – experimental](#linux-hosts-kvm--experimental)
   - [Sandbox](#sandbox-vc_vmmsandbox)
   - [Control channels](#control-channels-vc_corecontrol)
@@ -161,7 +162,7 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT; for BIOS boots two cascaded 8259 PICs (with ELCR) whose output is injected into the boot CPU as ExtINT (WHPX: pending-event register and interrupt-window exits) |
 | ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects (MADT: local APIC entries for APIC IDs below 255, local x2APIC + x2APIC NMI entries from 255; `ACPI0007` devices for all), `\_S5`, fixed power button – own AML generator; for BIOS guests ACPI 2.0 style tables (RSDP 1.0 + RSDT, FADT revision 3, `Processor` objects in `\_PR`, xAPIC entries only, so at most 255 CPUs) as Windows XP/2003 expect; SMBIOS 3.0 (system, chassis, CPUs, memory) |
 | Firmware | UEFI: OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`). BIOS: SeaBIOS from ROM below 4 GiB, aliased at 0xE0000, SeaVGABIOS as the VGA option ROM. Both get memory map, boot order, ACPI table loader and SMBIOS through `fw_cfg` (BIOS: with the DMA interface) |
-| Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X). AHCI, NVMe and virtio-blk requests run on one I/O thread per disk (`blkio.rs`): the vCPU only queues them, the thread does image I/O and DMA in submission order (flush/FUA and overlapping writes keep their order) and raises the completion interrupt; NVMe and virtio-blk keep as many requests in flight as their queues hold. Pausing (live snapshots, differencing-disk switch) first drains every queue. IDE stays synchronous. Discard: ATA DATA SET MANAGEMENT/TRIM, NVMe Dataset Management (deallocate) and Write Zeroes (DEAC), virtio-blk `DISCARD`/`WRITE_ZEROES`; discarded ranges read as zeros (advertised as such). VHDX releases whole payload blocks (`PAYLOAD_BLOCK_ZERO`, which in a differencing disk hides the parent; the space is reused for new blocks after the next flush) and zeroes partial ones; RAW punches holes (sparse file: `FSCTL_SET_ZERO_DATA` on Windows, `fallocate(PUNCH_HOLE)` on Linux), else writes zeros |
+| Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X). AHCI, NVMe and virtio-blk requests run on one I/O thread per disk (`blkio.rs`): the vCPU only queues them, the thread does image I/O and DMA in submission order (flush/FUA and overlapping writes keep their order) and raises the completion interrupt; NVMe and virtio-blk keep as many requests in flight as their queues hold. Pausing (live snapshots, differencing-disk switch) first drains every queue. IDE stays synchronous. Every hard disk can have a [limit](#cpu-limit-disk-limits-large-pages) in bytes/s and IOPS. Discard: ATA DATA SET MANAGEMENT/TRIM, NVMe Dataset Management (deallocate) and Write Zeroes (DEAC), virtio-blk `DISCARD`/`WRITE_ZEROES`; discarded ranges read as zeros (advertised as such). VHDX releases whole payload blocks (`PAYLOAD_BLOCK_ZERO`, which in a differencing disk hides the parent; the space is reused for new blocks after the next flush) and zeroes partial ones; RAW punches holes (sparse file: `FSCTL_SET_ZERO_DATA` on Windows, `fallocate(PUNCH_HOLE)` on Linux), else writes zeros |
 | Network | virtio-net with multiqueue (one queue pair per vCPU up to 8, MSI-X vector per queue, control queue with RX filter; single-queue drivers see a one-pair device) or e1000. Modes: built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP/UDP port forwards; bridged via Npcap; **internal** and **host-only** VM-to-VM networks (see below) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window) or VMware SVGA II (`--video vmware`: Linux `vmwgfx` with screen targets and hardware cursor; the open-vm-tools of Fedora/Ubuntu adapt the guest resolution to the window via GuestRPC; Windows gets the same with the Guest Additions in `guest/windows`: display driver `vcdisp` + agent `vc-agent`; up to 4 monitors (`--monitors`, `display.monitors`: screen targets for `vmwgfx`, screen objects in the video memory, layout sent as GuestRPC display topology so open-vm-tools switches the extra monitors on; one tab per monitor in the GUI, VNC shows the first; `vcdisp` drives only the first); under UEFI the firmware screen is a ramfb; experimental `--accel3d`: SVGA3D DX10 contexts rendered with Direct3D 11 on the host GPU, see [graphics-plan.md](graphics-plan.md)), shared-memory display with dirty tracking, linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
 | Host-guest | virtio-balloon, virtio-rng (`virtio/rng.rs`), pvpanic (`devices/pvpanic.rs`), virtio-vsock (`virtio/vsock.rs`, off by default); see the sections below |
@@ -482,6 +483,60 @@ shows neither VMX nor SVM. On WHPX that was always so; KVM used to show VMX to e
   XSAVE.
 * Not tested: AMD hosts, Windows guests with Hyper-V or WSL2, KVM on bare metal, restoring on another
   processor.
+
+#### CPU limit, disk limits, large pages
+
+```powershell
+virtualcraft-cli set Alpine --cpu-limit 50                  # percent of the VM's vCPUs, 10 to 100; also while it runs
+virtualcraft-cli set Alpine --disk-limit 0:bps=50M,iops=500 # disk 0; "0:off" removes it
+virtualcraft-cli set Alpine --large-pages auto              # off, auto or require
+```
+
+All of it is off by default, native backend only and also in `create`, the GUI and the [API](api.md);
+`virtualcraft-cli info` shows it.
+
+**CPU limit** (`hardware.cpu_limit`, `cpulimit.rs`): 50 with 4 vCPUs is as much as two host CPUs. A thread reads
+the CPU time of the vCPU threads (Windows: `QueryThreadCycleTime`, Linux: their CPU clocks) every 1 to 5 ms and
+keeps a budget with a burst of 20 ms. Over budget, it stops all vCPUs together (some tens of milliseconds at the lowest limit), so
+no vCPU spins on a lock whose holder is stopped. One mechanism serves both hosts and needs no rights. A job object
+works on Windows too (measured: it does cover vCPU time under WHPX), but it would also slow down the monitor and
+the I/O threads, and cgroups need rights the VM process lacks. The guest's clocks run on while it is
+stopped, and a pause, snapshot or power-off does not wait. I/O and display threads are not counted. A changed
+limit applies at once (`vc-cpu-limit` on the monitor); reboots keep it.
+
+**Disk limits** (`[disk.limit]` with `bytes_per_sec` and `iops`, `disklimit.rs`): reads and writes together, at
+least 1 MiB/s and 10 IOPS, 0 for no limit, not for CD/DVD drives; a token bucket with a burst of 100 ms. IOPS also
+count flushes and discards. The request runs at once and only its completion is held back, on the disk's I/O thread, so
+neither a vCPU nor a device lock waits and the order of writes and flushes stays. IDE, which is synchronous, stays
+busy (BSY) until a timer thread ends the command. Pausing, resetting and powering off complete what is held right
+away: a saved state never contains a throttled request and none is lost. So that a guest does not time out, NVMe
+offers fewer and shorter queues and smaller transfers with a limit. Changes apply at the next start.
+
+**Large pages** (`hardware.large_pages`): on Linux, 2 MiB transparent huge pages (`madvise`) with the blocks of
+guest and host lined up. `auto` falls back to 4 KiB pages, visible in `info`, `vm.get` and `process.log`; `require` refuses to
+start. Imported packages get `auto` instead of `require`.
+
+Measured on KVM (WSL2, itself nested; 2 vCPUs, 2 GiB, 5 runs each, medians):
+
+| | 4 KiB | large pages |
+|---|---|---|
+| Alpine kernel to init | 0.32 s | 0.22 s |
+| Guest fills 1 GiB for the first time | 1.93 s | 0.51 s |
+| the same with huge pages in the guest, memory already used once | 0.21 s | 0.14 s |
+| Random reads in 1 GiB | 181 ns | 184 ns |
+| Memory of the VM process, idle / 1 GiB in use / freed again | 167 / 1242 / 173 MiB | 174 / 1240 / 176 MiB |
+
+@FRAG@
+
+Windows has no large pages here. `MEM_LARGE_PAGES` needs the privilege "Lock pages in memory", which accounts lack
+by default and which the sandbox takes from the VM process; such memory could be neither paged out nor given back by the
+balloon. `auto` therefore uses 4 KiB pages and `require` says why it cannot start.
+
+* Tested on an i7-1360P. Two busy vCPUs used 1.00 and 0.20 host CPUs at 50 % and 10 % on WHPX; 24 MiB took 2.9 s
+  at 8 MiB/s on virtio, NVMe, SATA and IDE.
+* Not tested: Windows guests with any of these settings, KVM and large pages on bare metal.
+* Known limits: a RAW image on a file system that cannot punch holes writes zeros for a discard, which the limit
+  counts as one operation.
 
 ### Linux hosts (KVM) – experimental
 
@@ -1135,6 +1190,9 @@ the serial console:
 | `nat` | virtio-net: DHCP lease, DNS (if the host has it), 8 MiB to the host and back, a port forward in both directions |
 | `control` | monitor, session and console refuse host programs without a key or with that of another VM; a guest reaches none of its own VM's ports and gets nothing from another VM's; `--serial-open` opens only the console |
 | `snapshot` | live snapshot, the VM goes on, restore: 64 MiB of RAM, a running process, the disk |
+| `cpu-limit` | the same work with and without a limit, changed while running, `sleep` and the kernel log at the lowest limit, snapshot, restore and power-off with busy vCPUs |
+| `disk-limit` | throughput and data on virtio, NVMe, SATA and IDE; a snapshot and a power-off with a throttled queue |
+| `large-pages` | the state shown, balloon, freed memory and a snapshot with checksums, `require` |
 | `sandbox` | shares, CD change, TPM, vsock, VNC, screenshot, a second VM on an internal network, saving at host shutdown and resuming |
 | `uefi-iso`, `bios-iso` | the Alpine ISO through OVMF or SeaBIOS, DVD data, `nat` on the e1000, reboot, ACPI shutdown |
 
@@ -1216,14 +1274,13 @@ asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-onl
 (Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)),
 nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock, cloud images, templates with linked clones,
 headless service, [sandboxed VM process](#sandbox-vc_vmmsandbox), [fuzzing](#fuzzing) of the device emulation,
-authenticated control channels (monitor, session, serial console).
+authenticated control channels (monitor, session, serial console),
+[CPU and disk limits, large pages](#cpu-limit-disk-limits-large-pages) (Linux hosts).
 
 Next:
 
-1. In progress ([hardening-plan.md](hardening-plan.md)):
-   large pages and CPU/disk limits
-2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
-3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
-4. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space
-5. GPU: 3D acceleration ([graphics-plan.md](graphics-plan.md)); VFIO passthrough on Linux hosts as GPU-P successor
-6. Later: live migration (CPU models are in place), SMM
+1. Windows guests: verify enlightenments, x2APIC, CPU models and the CPU and disk limits; multi-monitor in the `vcdisp` driver
+2. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
+3. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space
+4. GPU: 3D acceleration ([graphics-plan.md](graphics-plan.md)); VFIO passthrough on Linux hosts as GPU-P successor
+5. Later: live migration (CPU models are in place), SMM

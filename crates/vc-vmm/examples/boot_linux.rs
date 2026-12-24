@@ -3,7 +3,7 @@
 //!
 //! Environment: `VC_CPUS` (vCPU count), `VC_MEM` (MiB, default 512), `VC_DISK` (attach .vhdx/.img),
 //! `VC_FB` (enable framebuffer), `VC_NET` (NAT network), `VC_NIC=e1000`, `VC_SATA` (disk on AHCI), `VC_NVME` (disk on NVMe), `VC_TPM` (TPM 2.0: `1` or a state file),
-//! `VC_CPU_MODEL`, `VC_NESTED` (VT-x/AMD-V for the guest),
+//! `VC_CPU_LIMIT` (percent), `VC_LARGE_PAGES` (auto|require), `VC_CPU_MODEL`, `VC_NESTED` (VT-x/AMD-V for the guest),
 //! `VC_INPUT` ("cmd1;cmd2" typed after `VC_INPUT_DELAY` s, default 3),
 //! `VC_SAVE=<seconds>:<file>` (save the VM state then and continue), `VC_RESTORE=<file>` (start from a saved state).
 

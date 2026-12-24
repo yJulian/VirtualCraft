@@ -59,6 +59,9 @@ pub const CASES: &[Case] = &[
     case("control", "monitor, session and console take nobody without the VM's key: host programs, its guest, other guests", control),
     case("snapshot", "live snapshot round trip: RAM, processes, disk", |e| snapshot(e, false)),
     enlightened("snapshot+hv", |e| snapshot(e, true)),
+    case("cpu-limit", "CPU limit: slower as asked, changed while running, guest healthy, snapshot and power-off stay prompt", cpu_limit),
+    case("disk-limit", "disk limits on virtio, NVMe, SATA and IDE; a snapshot does not wait for the queue or lose it", disk_limit),
+    case("large-pages", "large pages: visible fallback, require, balloon, free page reporting, snapshot", large_pages),
     case("uefi-iso", "UEFI boot of the ISO, DVD, e1000 NAT, reboot, ACPI shutdown", |e| iso(e, "uefi", false)),
     enlightened("uefi-iso+hv", |e| iso(e, "uefi", true)),
     case("bios-iso", "the same through SeaBIOS", |e| iso(e, "bios", false)),
@@ -402,6 +405,169 @@ fn snapshot(e: &Env, hv: bool) -> Result<Outcome> {
     vm.sh("a=$(cat /tmp/count); sleep 4; test $(cat /tmp/count) -gt $a").context("the background process stopped")?;
     check_hypervisor(&mut vm, hv)?;
     power_off(&mut vm)
+}
+
+/// Kernel messages of a guest that lost time or an I/O request.
+fn check_kernel_log(vm: &mut Vm) -> Result<()> {
+    let bad = vm.sh("dmesg | grep -iE 'lockup|rcu.*stall|hung_task|blocked for more|marked.*unstable|I/O error|timeout|timed out|frozen' || true")?;
+    ensure!(bad.is_empty(), "the guest's kernel complains:\n{bad}");
+    Ok(())
+}
+
+/// Seconds the guest needs for `cmd`, by its own clock.
+fn timed(vm: &mut Vm, cmd: &str) -> Result<f64> {
+    let limit = Duration::from_secs(180);
+    let out = vm.sh_within(limit, &format!("a=$(cut -d' ' -f1 /proc/uptime); {cmd}; b=$(cut -d' ' -f1 /proc/uptime); echo $a $b"))?;
+    let times: Vec<f64> = out.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    ensure!(times.len() == 2, "unexpected output: {out}");
+    Ok(times[1] - times[0])
+}
+
+fn cpu_limit(e: &Env) -> Result<Outcome> {
+    let mut vm = e.host.direct_vm(e.images, "cpulimit", &["--cpus", "2", "--cpu-limit", "20", "--disk-size", "64M"])?;
+    vm.boot().context("boot with a CPU limit")?;
+    let info = e.host.cli(["info", "cpulimit"])?;
+    ensure!(info.contains("20 % of 2 vCPU"), "info does not show the limit:\n{info}");
+    // The same work on both CPUs with and without the limit.
+    let work = "for i in 1 2; do (seq 1 3000000 | md5sum) & done | wc -l >/dev/null";
+    let slow = timed(&mut vm, work)?;
+    vm.set(&["--cpu-limit", "100"])?;
+    let fast = timed(&mut vm, work)?;
+    // Five times as long; a busy host slows the fast run down.
+    ensure!(slow > fast * 2.0, "20 % took {slow:.1} s, no limit {fast:.1} s");
+
+    // Both CPUs busy at the lowest limit: the host still gets everything done.
+    vm.set(&["--cpu-limit", "10"])?;
+    vm.sh("for i in 1 2; do (while :; do :; done) & done; sleep 5")?;
+    let slept = timed(&mut vm, "sleep 3")?;
+    ensure!((2.9..8.0).contains(&slept), "sleep 3 took {slept} s");
+    e.host.cli_within(Duration::from_secs(120), ["snapshot", "create", "cpulimit", "busy"])?;
+    vm.sh("true").context("after a snapshot at the lowest limit")?;
+    check_kernel_log(&mut vm)?;
+    vm.kill()?;
+    e.host.cli(["snapshot", "restore", "cpulimit", "busy"])?;
+    vm.start()?;
+    vm.sh("sleep 1").context("after the restore")?;
+    check_kernel_log(&mut vm)?;
+    power_off(&mut vm)
+}
+
+fn disk_limit(e: &Env) -> Result<Outcome> {
+    let args = ["--cpus", "2", "--memory", "1G", "--disk-size", "128M", "--disk-limit", "bps=8M"];
+    let mut vm = e.host.direct_vm(e.images, "disklimit", &args)?;
+    for _ in 0..3 {
+        e.host.cli(["disk", "add", "disklimit", "--size", "128M"])?;
+    }
+    vm.configure(|c| {
+        c.disks[1].interface = DiskInterface::Nvme;
+        c.disks[2].interface = DiskInterface::Sata;
+        c.disks[3].interface = DiskInterface::Ide;
+    })?;
+    vm.set(&["--disk-limit", "1:bps=8M", "--disk-limit", "2:bps=8M", "--disk-limit", "3:bps=8M"])?;
+    vm.boot()?;
+    let info = e.host.cli(["info", "disklimit"])?;
+    ensure!(info.matches("at most").count() == 4, "info does not show the limits:\n{info}");
+    // Firmware enables the IDE channels; without one Linux ignores them.
+    vm.sh(
+        "for d in /sys/bus/pci/drivers/ata_piix/0*; do for r in 65 67; do printf '\\200' | dd of=$d/config bs=1 seek=$r conv=notrunc 2>/dev/null; done; \
+         n=${d##*/}; echo $n > /sys/bus/pci/drivers/ata_piix/unbind; echo $n > /sys/bus/pci/drivers/ata_piix/bind; done; \
+         for i in $(seq 1 20); do test -b /dev/sdb && break; sleep 1; done; test -b /dev/sdb",
+    )
+    .context("no IDE disk")?;
+    vm.sh("dd if=/dev/urandom of=/tmp/a bs=1M count=24 2>/dev/null")?;
+    let written = vm.sh("sha256sum /tmp/a | cut -c1-64")?;
+    let read_back = |dev: &str| format!("dd if={dev} bs=1M count=24 iflag=direct 2>/dev/null | sha256sum | cut -c1-64");
+    // The IDE disk was found last.
+    for dev in ["/dev/vda", "/dev/nvme0n1", "/dev/sda", "/dev/sdb"] {
+        // 24 MiB at 8 MiB/s. Upper bounds are for slow hosts.
+        let time = timed(&mut vm, &format!("dd if=/tmp/a of={dev} bs=1M oflag=direct conv=fsync 2>/dev/null"))?;
+        ensure!((2.0..30.0).contains(&time), "{dev}: 24 MiB written in {time:.1} s at 8 MiB/s");
+        let time = timed(&mut vm, &format!("dd if={dev} of=/dev/null bs=1M count=24 iflag=direct 2>/dev/null"))?;
+        ensure!((2.0..30.0).contains(&time), "{dev}: 24 MiB read in {time:.1} s at 8 MiB/s");
+        ensure!(vm.sh(&read_back(dev))? == written, "{dev}: other data read back");
+    }
+    check_kernel_log(&mut vm)?;
+    power_off(&mut vm)?;
+
+    // Writes that need 40 s are on their way when the snapshot is taken.
+    vm.set(&["--disk-limit", "0:iops=10", "--disk-limit", "1:iops=10", "--disk-limit", "2:iops=10"])?;
+    vm.boot()?;
+    let devices = ["/dev/vda", "/dev/nvme0n1", "/dev/sda"];
+    vm.sh("dd if=/dev/urandom of=/tmp/b bs=4k count=400 2>/dev/null")?;
+    let written = vm.sh("sha256sum /tmp/b | cut -c1-64")?;
+    let queue: String = devices
+        .iter()
+        .enumerate()
+        .map(|(i, dev)| {
+            // Many writers, so that the device holds a queue.
+            format!("(for n in 0 1 2 3 4 5 6 7; do dd if=/tmp/b of={dev} bs=4k skip=$((n*50)) seek=$((n*50)) count=50 oflag=direct 2>/dev/null & done; wait; echo ok > /tmp/done{i}) & ")
+        })
+        .collect();
+    vm.sh(&format!("({queue}) >/dev/null 2>&1; sleep 3"))?;
+    let start = std::time::Instant::now();
+    e.host.cli_within(Duration::from_secs(120), ["snapshot", "create", "disklimit", "queue"])?;
+    let time = start.elapsed().as_secs_f64();
+    ensure!(time < 25.0, "the snapshot took {time:.1} s, as if it waited for the disk limit");
+    ensure!(vm.sh("ls /tmp/done* 2>/dev/null | wc -l")? == "0", "the writes ended too early for this test");
+    vm.kill()?;
+    e.host.cli(["snapshot", "restore", "disklimit", "queue"])?;
+    vm.start()?;
+    vm.sh_within(Duration::from_secs(180), "while [ $(ls /tmp/done* 2>/dev/null | wc -l) != 3 ]; do sleep 1; done")
+        .context("writes in flight at the snapshot never ended")?;
+    for dev in devices {
+        let read = vm.sh(&format!("dd if={dev} bs=1600k count=1 iflag=direct 2>/dev/null | sha256sum | cut -c1-64"))?;
+        ensure!(read == written, "{dev}: writes in flight at the snapshot were lost");
+    }
+    check_kernel_log(&mut vm)?;
+    // Neither a reset nor powering off waits for the queue.
+    let fill = format!("dd if=/dev/urandom of=/tmp/b bs=4k count=400 2>/dev/null; ({queue}) >/dev/null 2>&1; sleep 2");
+    vm.sh(&fill)?;
+    e.host.cli(["reset", "disklimit"])?;
+    vm.wait_boot().context("after a reset with a queue")?;
+    vm.sh(&fill)?;
+    power_off(&mut vm)
+}
+
+fn large_pages(e: &Env) -> Result<Outcome> {
+    let mut vm = e.host.direct_vm(e.images, "large", &["--cpus", "2", "--memory", "1G", "--disk-size", "64M", "--large-pages", "auto"])?;
+    vm.set(&["--balloon", "true"])?;
+    vm.boot()?;
+    let info = e.host.cli(["info", "large"])?;
+    let line = info.lines().find(|l| l.starts_with("Large pages: auto: ")).with_context(|| format!("info shows no large pages:\n{info}"))?;
+    let active = line.contains("transparent huge pages (2 MiB)");
+    ensure!(active || line.contains("using 4 KiB pages: "), "unclear state: {line}");
+    ensure!(vm.process_log().contains("Large pages (auto): "), "the log says nothing:\n{}", vm.process_log());
+
+    // Memory in use next to memory that goes back to the host, in pieces.
+    vm.sh("modprobe virtio_balloon; mkdir /tmp/x; dd if=/dev/urandom of=/tmp/ram bs=1M count=64 2>/dev/null")?;
+    vm.sh("for i in $(seq 1 200); do dd if=/dev/urandom of=/tmp/x/$i bs=1M count=1 2>/dev/null; done; for i in $(seq 1 2 200); do rm /tmp/x/$i; done")?;
+    const SUM: &str = "cat /tmp/ram /tmp/x/* | sha256sum | cut -c1-64";
+    let sum = vm.sh(SUM)?;
+    e.host.cli(["balloon", "large", "600M"])?;
+    let shrunk = poll(e.host.limit(Duration::from_secs(60)), || {
+        let has = vc_core::runtime::balloon_info(&vm.bundle)?.actual_bytes;
+        Ok((has <= 610 * MIB).then_some(()))
+    })?;
+    ensure!(shrunk.is_some(), "the balloon did not take the memory");
+    ensure!(vm.sh(SUM)? == sum, "memory in use changed when the balloon took the rest");
+    e.host.cli_within(Duration::from_secs(120), ["snapshot", "create", "large", "one"])?;
+    e.host.cli(["balloon", "large", "1G"])?;
+    vm.sh("dd if=/dev/urandom of=/tmp/y bs=1M count=300 2>/dev/null").context("use memory the balloon had")?;
+    ensure!(vm.sh(SUM)? == sum, "memory in use changed when the balloon gave the rest back");
+    vm.kill()?;
+    e.host.cli(["snapshot", "restore", "large", "one"])?;
+    vm.start()?;
+    ensure!(vm.sh(SUM)? == sum, "guest memory differs after the restore");
+    check_kernel_log(&mut vm)?;
+    power_off(&mut vm)?;
+
+    // Required: starts with them or says why not.
+    vm.set(&["--large-pages", "require"])?;
+    match e.host.cli(["start", "large"]) {
+        Ok(_) => ensure!(active, "started although large pages are required and not there"),
+        Err(why) => ensure!(!active && format!("{why:#}").contains("Large pages are required"), "unclear refusal: {why:#}"),
+    }
+    Ok(Passed)
 }
 
 fn iso(e: &Env, firmware: &str, hv: bool) -> Result<Outcome> {
