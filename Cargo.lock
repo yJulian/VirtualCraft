@@ -4410,6 +4410,7 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
+ "libc",
  "serde_json",
  "vc-api",
  "vc-backends",

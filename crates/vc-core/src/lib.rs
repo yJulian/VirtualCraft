@@ -19,6 +19,7 @@ pub mod disktools;
 pub mod framebuffer;
 pub mod iso9660;
 pub mod library;
+pub mod lock;
 pub mod package;
 pub mod process;
 pub mod monitor;

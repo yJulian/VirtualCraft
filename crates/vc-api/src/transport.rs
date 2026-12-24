@@ -14,7 +14,7 @@ mod windows;
 #[cfg(unix)]
 pub use unix::{connect, default_endpoint, listen};
 #[cfg(windows)]
-pub use windows::{connect, default_endpoint, listen};
+pub use windows::{connect, current_user_sid, default_endpoint, is_elevated, listen};
 
 /// One connection. `read` returns `Ok(0)` at end of stream and an error of
 /// kind `TimedOut` if nothing arrived within `timeout`.

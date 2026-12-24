@@ -169,12 +169,36 @@ impl Spawned {
     }
 }
 
+/// Held while a VM is being started (see [`launch`]); the operating system
+/// drops it with the process.
+struct StartLock(#[allow(dead_code)] File);
+
+impl StartLock {
+    fn acquire(vm: &VmBundle) -> Result<StartLock> {
+        let path = vm.runtime_dir().join("start.lock");
+        // A start takes at most START_TIMEOUT (or the backend's own limit); wait longer than that.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            match crate::lock::try_lock(&path) {
+                Ok(Some(f)) => return Ok(StartLock(f)),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) => bail!("“{}” is being started by another process", vm.config.name),
+                Err(e) => return Err(e).with_context(|| format!("lock {}", path.display())),
+            }
+        }
+    }
+}
+
 /// Spawns the VM process detached from the caller and waits for its monitor.
 pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
+    fs::create_dir_all(vm.runtime_dir())?;
+    // Two starters at once (service, sign-in entry, GUI, API) must not both
+    // find the VM stopped and start it: one holds the lock from the check to
+    // the moment the VM process answers, the other then sees it running.
+    let _start = StartLock::acquire(vm)?;
     if state(vm).is_active() {
         bail!("“{}” is already running", vm.config.name);
     }
-    fs::create_dir_all(vm.runtime_dir())?;
     let log_path = process_log_path(vm);
     let log = File::create(&log_path)?;
     if launch.elevated && launch.stdin.is_some() {
