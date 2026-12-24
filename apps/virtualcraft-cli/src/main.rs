@@ -2,6 +2,7 @@
 
 mod api;
 mod console;
+mod service;
 mod tpm;
 
 use std::io::Write;
@@ -218,6 +219,9 @@ enum Command {
     /// Local API for scripts and tools (JSON-RPC over a named pipe or Unix socket)
     #[command(subcommand)]
     Api(api::ApiCommand),
+    /// Headless service: VMs start with the computer and stop cleanly with it (systemd user unit / Windows service)
+    #[command(subcommand)]
+    Service(service::ServiceCommand),
     /// Removes a VM from the library
     Remove {
         vm: String,
@@ -441,6 +445,9 @@ struct SetArgs {
     /// What the VM process does when Windows shuts down: nothing, save or shutdown
     #[arg(long)]
     on_host_shutdown: Option<HostShutdown>,
+    /// Sandbox of the VM process (native backend): auto, strict (all of it or no start) or off
+    #[arg(long)]
+    sandbox: Option<vc_core::SandboxMode>,
     /// Automatic snapshot before each start on or off
     #[arg(long)]
     auto_snapshot: Option<bool>,
@@ -785,6 +792,10 @@ fn absolute(p: &Path) -> Result<PathBuf> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Command::Service(cmd) = cli.command {
+        // Before the library is opened: `--print` and `status` must not create or change anything.
+        return service::run(cmd, cli.home);
+    }
     if let Some(home) = &cli.home {
         // Before anything reads the library location (and for child processes).
         std::env::set_var("VIRTUALCRAFT_HOME", absolute(home)?);
@@ -918,34 +929,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", if on { "Sign-in entry is set." } else { "No VM starts at sign-in; the sign-in entry is removed." });
                 return Ok(());
             }
-            let plan = vc_core::autostart::plan(lib.bundles());
-            if plan.is_empty() {
-                println!("No VM is set to start when you sign in (virtualcraft-cli set <vm> --autostart true).");
-            }
-            for b in plan {
-                let s = &b.config.startup;
-                if dry_run {
-                    println!("{:>4}  {}  (after {} s)", s.order, b.config.name, s.delay_secs);
-                    continue;
-                }
-                if s.delay_secs > 0 {
-                    std::thread::sleep(std::time::Duration::from_secs(u64::from(s.delay_secs)));
-                }
-                if runtime::state(&b).is_active() {
-                    println!("“{}” is already running.", b.config.name);
-                    continue;
-                }
-                // One VM failing must not keep the others from starting.
-                match backends.start_noted(&b, None) {
-                    Ok((kind, warning)) => {
-                        println!("“{}” started ({}).", b.config.name, kind.label());
-                        if let Some(w) = warning {
-                            eprintln!("{w}");
-                        }
-                    }
-                    Err(e) => eprintln!("“{}” could not be started: {e:#}", b.config.name),
-                }
-            }
+            service::autostart_command(&lib, &backends, dry_run)?;
         }
 
         Command::Create(a) => {
@@ -1006,6 +990,11 @@ fn run(cli: Cli) -> Result<()> {
                 if let Some(v) = s.vnc {
                     println!("VNC:         {v}");
                 }
+            }
+            match runtime::sandbox_status(&b) {
+                Some(s) => println!("Sandbox:     {}: {}", s.mode, s.describe()),
+                None if !c.sandbox.is_default() => println!("Sandbox:     {}", c.sandbox.id()),
+                None => {}
             }
             println!("OS:          {}", c.os.label());
             println!("CPUs/RAM:    {} / {}", c.hardware.cpus, format_size(c.hardware.memory_mib << 20));
@@ -1153,6 +1142,7 @@ fn run(cli: Cli) -> Result<()> {
                 autostart_delay: a.autostart_delay,
                 autostart_order: a.autostart_order,
                 on_host_shutdown: a.on_host_shutdown,
+                sandbox: a.sandbox,
                 auto_snapshot: a.auto_snapshot,
                 auto_snapshot_hours: a.auto_snapshot_hours,
                 auto_snapshot_keep: a.auto_snapshot_keep,
@@ -1650,6 +1640,7 @@ fn run(cli: Cli) -> Result<()> {
         },
 
         Command::Api(cmd) => api::run(cmd)?,
+        Command::Service(_) => unreachable!("handled above"),
 
         Command::Remove { vm, delete_files } => {
             let b = lib.find(&vm)?;

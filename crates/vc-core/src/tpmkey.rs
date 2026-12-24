@@ -24,7 +24,7 @@
 //! * nothing here or in the VM process replaces a state it cannot read.
 
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -186,7 +186,7 @@ impl TpmLock {
         let path = vm.runtime_dir().join(LOCK_FILE);
         let mut tries = 0;
         loop {
-            match try_lock(&path) {
+            match crate::lock::try_lock(&path) {
                 Ok(Some(file)) => return Ok(TpmLock { _file: file }),
                 // A VM process that is just ending still holds it.
                 Ok(None) if tries < 30 => {
@@ -198,31 +198,6 @@ impl TpmLock {
             }
         }
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn try_lock(path: &Path) -> std::io::Result<Option<File>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    match fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(path) {
-        Ok(f) => Ok(Some(f)),
-        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-// shared with the template state lock
-
-#[cfg(unix)]
-pub(crate) fn try_lock(path: &Path) -> std::io::Result<Option<File>> {
-    use std::os::fd::AsRawFd;
-    let f = fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
-    // SAFETY: plain system call on a descriptor we own.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(f));
-    }
-    let e = std::io::Error::last_os_error();
-    if e.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) }
 }
 
 /// The VM ID the TPM state is encrypted for: the VM's own, unless it was

@@ -134,6 +134,23 @@ pub fn locate() -> Option<UefiFirmware> {
     }
 }
 
+/// The external firmware files a VM would use (none: the bundled copy).
+pub fn files(bios: bool) -> Vec<PathBuf> {
+    // `match` with one arm if no firmware is bundled.
+    #[allow(clippy::match_single_binding, unreachable_patterns)]
+    if bios {
+        match locate_bios().map(|f| f.source) {
+            Some(BiosSource::Files { bios, vga }) => vec![bios, vga],
+            _ => Vec::new(),
+        }
+    } else {
+        match locate().map(|f| f.source) {
+            Some(Source::Files { code, vars_template }) => vec![code.with_file_name(SECBOOT_CODE_NAME), code, vars_template],
+            _ => Vec::new(),
+        }
+    }
+}
+
 pub fn missing_hint() -> String {
     "UEFI firmware (OVMF_CODE.fd + OVMF_VARS.fd) not found – please put it into the \
      “firmware” folder next to VirtualCraft (e.g. from the EDK2/OVMF project)"

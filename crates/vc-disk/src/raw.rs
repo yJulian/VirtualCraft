@@ -24,6 +24,11 @@ impl RawDisk {
             .write(!read_only)
             .open(path)
             .with_context(|| format!("open {}", path.display()))?;
+        Self::from_file(file, read_only)
+    }
+
+    /// Uses a file that is open already.
+    pub fn from_file(file: File, read_only: bool) -> Result<Self> {
         let size = file.metadata()?.len();
         Ok(RawDisk { file, size, read_only, sparse: false })
     }

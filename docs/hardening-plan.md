@@ -7,7 +7,7 @@ the README stays high level.
 Items of a wave run in parallel in separate worktrees and are merged into
 `main` one by one. An item starts once those it depends on are merged.
 
-Merged so far: D1, D2, D3, D4, E4, F1.
+Merged so far: D1, D2, D3, D4, E2, E4, F1, F2.
 
 | Wave | Item | Area |
 |---|---|---|

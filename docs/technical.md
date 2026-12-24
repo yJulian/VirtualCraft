@@ -22,6 +22,7 @@ the development tools. For an overview see the [README](../README.md).
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
     - [Nested virtualization](#nested-virtualization-hardwarenested)
   - [Linux hosts (KVM) – experimental](#linux-hosts-kvm--experimental)
+  - [Sandbox](#sandbox-vc_vmmsandbox)
   - [Hyper-V backend (deprecated, GPU partitioning only)](#hyper-v-backend-deprecated-gpu-partitioning-only)
 - [Formats](#formats)
   - [VM bundle (`Name.vcvm/`)](#vm-bundle-namevcvm)
@@ -33,6 +34,7 @@ the development tools. For an overview see the [README](../README.md).
 
   - [Encrypted TPM state](#encrypted-tpm-state)
   - [Library / portable mode](#library--portable-mode)
+- [Headless service](#headless-service)
 - [Development](#development)
   - [Guest tests](#guest-tests)
   - [Fuzzing](#fuzzing)
@@ -143,7 +145,7 @@ crates/
 tests/guest/           guest tests: boots real VMs through the CLI (see Development)
 ```
 
-**Every running VM is its own process** that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
+**Every running VM is its own process** (with a [supervisor](#sandbox-vc_vmmsandbox)) that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
 on `127.0.0.1` (status, pause, shutdown, screenshot, input) and the serial console over TCP. The credentials are
 stored in `<bundle>/.runtime/runtime.json`. This lets the GUI and CLI control native and Hyper-V VMs with the same
 code. A new backend only has to implement `vc_core::Backend::start`.
@@ -531,6 +533,108 @@ Requirements and differences:
 Building for Linux: `cargo build --release` on a Linux machine (the GUI also needs the usual X11/Wayland
 development packages of eframe).
 
+### Sandbox (`vc_vmm::sandbox`)
+
+A guest that finds a bug in the device emulation can take over the process that emulates its devices. The sandbox
+is about what that process can do then. It does not make such a bug less likely, and it is no protection against
+bugs in the hypervisor or the kernel.
+
+The program that `runtime::launch` starts becomes the **supervisor**. It keeps the user's rights and its PID is the
+one in `runtime.json`, but it never sees guest memory, devices or disk contents (except the headers of VHDX files, to
+find their parents). It works out from `vm.toml` which files belong to the VM and starts itself
+once more as the **VM process** (`--sandbox-worker`), which gives up its rights before it opens a disk, a saved
+state or anything else from the guest. If the VM process is killed the supervisor ends too, and the other way
+round. The switch process of internal and host-only networks is confined in the same way.
+
+```powershell
+virtualcraft-cli set <vm> --sandbox auto|strict|off     # also in the GUI settings and in vm.update of the API
+virtualcraft-cli info <vm>                              # running VM: "Sandbox: auto: token (...), files (...), ..."
+```
+
+| `sandbox` in vm.toml | |
+|---|---|
+| `auto` (default) | every layer the system offers; what is missing is named in the log and in `info` |
+| `strict` | the VM does not start if a layer is missing |
+| `off` | one process with all rights of the user, as before |
+
+#### What the VM process needs
+
+| Need | How it gets it |
+|---|---|
+| `vm.toml`, `boot/`, kernel, initrd, ISO, firmware images | read-only |
+| `disks/`, `nvram/`, `snapshots/`, `.runtime/`, writable disks outside the bundle | read and write (snapshots rename disks) |
+| parents of VHDX files, linked clones' bases | read-only; only if the child's linkage really matches the parent |
+| shared folders | the folder, read-only if the share is |
+| another CD, dropped files (chosen while the VM runs) | the supervisor checks `vm.toml` or the list of the drop again and hands over the open file |
+| new shares | need a restart of the VM, as before |
+| `snapshots.toml`, removing the disc of an unattended installation | the supervisor writes; it takes only new snapshots with files inside the bundle |
+| installation-wide CA for the TPM's certificates | read-only, the supervisor creates it |
+| TPM passphrase or key (DPAPI, key store) | unlocked by the launcher, passed on through standard input |
+| WHPX, `/dev/kvm` | directly |
+| monitor, serial console, VNC, port forwards, NAT | sockets of its own |
+| vsock endpoint | Windows: a pipe that names the process's own SID; Linux: bound before the restrictions |
+| framebuffer shared with the GUI, sound (WASAPI), Direct3D 11, clipboard text of the guest tools (goes through the monitor) | directly |
+| switch of a named network | the supervisor starts it |
+| child processes, registry | none |
+| Npcap, UsbDk/WinUSB | see "reduced" below |
+
+#### Layers on Windows
+
+| Layer | |
+|---|---|
+| `token` | Restricted token: administrators group deny-only, no privileges, low integrity. An access must also be allowed to *Everyone*, *Users*, *Authenticated Users*, the logon session or a random SID of this VM, so the user's profile and other processes are out of reach. (WHPX refuses a token without *Authenticated Users*.) |
+| `files` | The supervisor opens the files of the table above. The VM process's imports of the file functions of kernel32 are redirected: Windows first, then the supervisor. Paths are checked on the opened, canonical file. |
+| `processes` | Job with one process, no clipboard, desktop or global atoms; child processes are forbidden; ends with the supervisor |
+| `mitigations` | no dynamic code (allowed with `accel3d`: graphics drivers generate code), no extension points, no DLLs from the network or with low integrity, strict handle checks, no custom fonts |
+
+*Reduced*: with USB passthrough (`hardware.usb_xhci` or `[[usb]]`) or bridged networking, `auto` leaves out the
+token, the file access and most mitigations, because those drivers could not be tested; the log and `info` say so.
+`strict` tries them with everything. `auto` also falls back to this set, and then to no sandbox, if the VM process cannot
+start or reach WHPX. AppContainer is not used: it cannot reach services on the host's loopback address
+(10.0.2.2 of the NAT) without a system-wide exemption and needs a registered profile.
+
+#### Layers on Linux
+
+| Layer | |
+|---|---|
+| `privileges` | `no_new_privs`, all capabilities dropped |
+| `files` | Landlock (kernel 5.13 or newer, enabled): the table above, `/etc`, `/dev/kvm` and a few files in `/proc` and `/sys`; nothing can be executed |
+| `tcp` | Landlock ABI 4 (6.7): listens only on the ports of the VM, connects only with NAT or host-only networking. ABI 6 (6.12) also cuts off abstract Unix sockets and signals |
+| `system calls` | seccomp allowlist for x86-64: no `execve`, no new processes, no `ptrace`, `bpf`, `io_uring`, namespaces or mounts, no executable memory, `ioctl` only for KVM and a few others |
+| `memory` | no core dumps, not readable for other programs of the user (guest memory, TPM key) |
+
+An unlisted system call does not end the VM: it fails with `ENOSYS` and is logged once
+(`Sandbox: system call … not allowed`). glibc and Rust's standard library probe for new calls and fall back, so an
+allowlist survives newer distributions better this way than by killing the process.
+
+#### What remains possible
+
+A hijacked VM process can still
+
+* read, change and destroy its own VM: disks, frozen snapshot layers, UEFI variables, TPM state, writable shares;
+* use the network as the user with NAT: the internet, the LAN and services on the host's loopback address. These
+  include the monitors of other running VMs, which have no password. Windows restricts no network access at all, whatever
+  the VM's network mode; Linux only restricts TCP, not UDP;
+* read what every account of the computer may read (Windows; this usually includes files on data drives with
+  default permissions), or `/etc` as the user (Linux);
+* read the private key of the CA for TPM certificates, if the VM has a TPM;
+* use up memory, CPU time and disk space, play sound and, on Windows, open the microphone;
+* attack the kernel, WHPX/KVM, and with `accel3d` the graphics driver.
+
+On Linux a disk directly in the bundle's folder (instead of `disks/`) makes the whole folder writable, `vm.toml`
+included, which decides what the next start may access. The log warns about it. `.runtime/runtime.json`
+is also writable on Linux.
+
+#### If something does not work
+
+1. `virtualcraft-cli info <vm>` while it runs, or the line `Sandbox:` in `virtualcraft-cli log <vm>`, shows the layers and why one is missing.
+2. Look for `Sandbox: system call` or access errors with "(the sandbox gives the VM process only the files of this VM)".
+3. Try `--sandbox off`. If that helps, the sandbox is the reason, and the log lines are what a bug report needs.
+
+`cargo test -p virtualcraft-vmm --test sandbox` proves the restrictions: the VM process tries to read, list and write
+outside, to change `vm.toml`, to start a program and to open another process; all of it must fail with the sandbox and work
+without it. The guest test `sandbox` covers the features that need the host.
+
 ### Hyper-V backend (deprecated, GPU partitioning only)
 
 > **Deprecated.** VirtualCraft targets WHPX (Windows) and KVM (Linux). Secure Boot and TPM 2.0 run on the
@@ -778,6 +882,124 @@ The VM list lives in `%APPDATA%\VirtualCraft\library.toml`. New VMs end up in
 stored there (`library.toml`, `VMs\`), to carry around on a USB stick. Alternatively:
 the environment variable `VIRTUALCRAFT_HOME`.
 
+## Headless service
+
+VMs that run without anybody signed in: they start with the host, are shut down cleanly with it, and stay manageable
+through the [local API](api.md). `virtualcraft-cli service ...` does all of it:
+
+| Command | What it does |
+|---|---|
+| `service run` | what the service manager starts: serves the local API, starts the autostart VMs of its library, and on stop applies each VM's “when the host stops” policy. `--console` runs it in the foreground (Ctrl+C or SIGTERM stops it), for tests. `--shutdown-timeout <s>` (default 240) bounds the wait for the VMs |
+| `service install [--print] [--now] [--account <DOMAIN\user>] [--name <n>]` | registers a systemd **user** unit (Linux) or a Windows service. `--print` only shows what would be registered and changes nothing |
+| `service uninstall [--print]` | removes the registration; a running service is not stopped (that would shut the VMs down) |
+| `service status` | state in the service manager, and what the service did with each VM (started, already running, skipped with the reason, failed; after a stop: stopped / still running) |
+
+### What the service does
+
+* **Start**: the API is up first, then the VMs with “Start when I sign in” (`startup.autostart`) are started in the usual
+  order (`startup.order`, then name) with their `startup.delay_secs`. The plan is the code of the sign-in entry
+  (`virtualcraft-cli autostart`): both use `service/startplan.rs`. A VM that fails does not keep the others from
+  starting; one that already runs is left alone.
+* **Stop** (`systemctl --user stop`, `sc.exe stop`, Ctrl+C, SIGTERM) and **host shutdown**: the policy `startup.on_host_shutdown`
+  of the running VMs is applied at the same time for all of them, inside the VM process (monitor command
+  `vc-host-shutdown`, the code that serves a Windows sign-out): `save` takes a live snapshot the next start resumes,
+  `shutdown` presses the ACPI power button and waits for the guest (the VM process powers a stuck guest off after 90 s),
+  `nothing` leaves the VM alone. On a host shutdown *all* running VMs of the library are treated; after a plain stop
+  only the autostart VMs (those the service looks after), so a VM started in the GUI keeps running. The wait is bounded
+  (240 s); VMs still running then are reported in `service status` and not killed from here. Then the API stops.
+* **Progress for the service manager**: systemd gets `READY=1`, `STOPPING=1` and `EXTEND_TIMEOUT_USEC` every second
+  while the VMs shut down (written by hand to `$NOTIFY_SOCKET`, no libsystemd); the Windows service reports
+  `START_PENDING`/`STOP_PENDING` with checkpoints and wait hints and accepts `PRESHUTDOWN` (timeout 300 s, set at install).
+* **No network port**: the API is a Unix socket or a named pipe of the user; VMs are separate processes as always.
+
+### Several starters, one VM
+
+The service, the sign-in entry, the GUI, the CLI and the API may all start the same VM. `runtime::launch` holds a per-VM
+lock (`.runtime/start.lock`, an OS file lock that vanishes with the process) from the check “is it running?” until the VM
+process answers; the second starter finds it running. So a VM is never started twice. Further rules:
+
+* **One service per library**: `service.lock` in the library directory is held by the service; a second `service run` on
+  the same library (also with another `--endpoint`) refuses to start. `service.json` there holds what `service status` shows.
+* **Sign-in entry and service**: `virtualcraft-cli autostart` does nothing while a service holds the library (and says so).
+* **GUI on the same library**: no conflict; states are read from disk and from the VM processes.
+* A long-running launcher is the parent of the VM processes it starts, so `runtime::launch` now collects their exit status
+  (a reaper thread per VM); otherwise an ended VM stays a zombie that `process_alive` reports as alive.
+
+### Encrypted TPM state
+
+Nobody can type a passphrase at boot. A VM whose encrypted TPM state only a passphrase opens (no account protector, see
+[Encrypted TPM state](#encrypted-tpm-state)) is **skipped** with a log entry and a line in `service status`; it is never
+started, certainly not with a fresh TPM, which would lose the guest's keys. Let the service account open the state
+(`virtualcraft-cli tpm remember <vm>` as that account) or start the VM by hand. If the account's store cannot open it
+(e.g. a locked keyring), the start fails with `tpmkey`'s error, again without creating a TPM.
+
+### Linux: systemd user unit
+
+`service install` writes `~/.config/systemd/user/virtualcraft.service` (`--print` shows it), then runs
+`systemctl --user daemon-reload` and `enable`. It does **not** enable lingering: without it the user manager, and so the
+service, only exists while somebody is logged in. For a start at boot run once, as the user, `loginctl enable-linger $USER`
+(`service status` shows it). A *user* unit, because the service needs the user's library, keyring and `/dev/kvm` access and
+no root rights.
+
+`Type=notify`, `NotifyAccess=main`; `KillMode=process` with `KillSignal=SIGTERM`: systemd signals only the service, which
+shuts the VM processes down itself. (When the whole user manager goes down systemd's cgroup cleanup still ends what is left,
+after the service had its SIGTERM. It does that at the latest after the `TimeoutStopSec` of `user@.service`, 120 s by
+default, which can be shorter than the budget of the service.) `TimeoutStopSec=300` (above the 240 s budget; the service extends it);
+`Restart=on-failure` (VMs keep running if only the service dies, the new one finds them). Hardening is limited to what cannot
+break `/dev/kvm`, the library or the network: `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictRealtime`, `LockPersonality`,
+`SystemCallArchitectures=native`, `UMask=0077`. Left out on purpose: `PrivateDevices`/`DeviceAllow` (`/dev/kvm`),
+`ProtectHome`/`ProtectSystem` (library under `$HOME`), `PrivateNetwork`, `RestrictAddressFamilies`,
+`RestrictNamespaces`/`PrivateUsers` (the VM process may build a sandbox). With `NoNewPrivileges` a setuid helper would not
+gain rights. A host shutdown is told from a plain stop by `systemctl is-system-running` saying `stopping`.
+
+### Windows: the service and its account
+
+`service install` (elevated prompt) registers `VirtualCraft` with the service control manager: automatic start,
+`PRESHUTDOWN` accepted (300 s), restart 10 s after a crash. It runs `"<path>\virtualcraft-cli.exe" [--home "<dir>"] service run`;
+its output goes to `service.log` in the library directory.
+
+**Decision: the service runs as the user's own account (password handed to the SCM) – not as `LocalSystem`, not as a virtual
+account, not as a per-user service.**
+
+| Option | Library | DPAPI TPM keys | WHPX | API pipe | Verdict |
+|---|---|---|---|---|---|
+| `LocalSystem` | another profile | cannot open the user's keys | works | `vc-api` refuses to serve elevated (SYSTEM is); allowing it would give SYSTEM rights to every program of the user | rejected |
+| Virtual account `NT SERVICE\VirtualCraft` | its own empty profile | cannot unwrap the user's DPAPI keys | works | the pipe is named after, and admits only, the service's SID: the user's GUI and CLI cannot reach it | rejected |
+| Per-user service | the user's | the user's | works | the user's | exists only after that user signs in (not headless); third parties cannot register such services | rejected |
+| **The user's own standard account** | the user's `%APPDATA%` / `VIRTUALCRAFT_HOME` | the user's DPAPI master key (a service logon with the password loads the profile) | works without administrator rights | named after the account's SID, admits that SID only: the user's own programs, as with `api serve` | **chosen** |
+
+The elevation check of `vc-api` is not touched. A service logon of an *administrator* is not filtered by UAC, so the token
+is elevated and the API would refuse: **the service account must be a standard user**. `install` refuses if the account it
+would use (the one running the command) is an administrator, and says so; with `--account` the token of the test logon (below)
+is checked instead. (Consequence: an administrator account cannot use this
+feature for itself; a dedicated standard account works, but its pipe is not the one of the administrator's programs.)
+
+The password is asked for on the console **without echo**, handed to `CreateServiceW` only and overwritten in memory; it is
+never written to disk, a log, a command line or the output of `--print`. Before creating the service the account is granted
+“Log on as a service” (`SeServiceLogonRight`, as the services console does; `uninstall` leaves it) and a test logon of that
+type is done, so a wrong password (or a Microsoft account without local password) shows at install and not at the next boot.
+
+The program is registered **quoted** (no `C:\Program.exe` ambiguity), and `install` refuses if the program or a directory
+above it can be changed by anybody except the account, SYSTEM, administrators and TrustedInstaller (the DACL is evaluated;
+e.g. a drive root where “Authenticated Users” may write) – whoever can replace it gets the account's rights at the next boot.
+`--allow-writable-binary` installs anyway with a warning. On Linux the same check looks at owner and mode.
+
+### Testing without installing
+
+`service run --console` is the whole service in the foreground, no registration needed:
+
+```powershell
+$env:VIRTUALCRAFT_HOME = "$env:TEMP\vc-service-test"             # an isolated library
+virtualcraft-cli service install --print                          # what would be registered
+virtualcraft-cli service run --console --endpoint vc-test         # serves, starts the autostart VMs; Ctrl+C stops
+virtualcraft-cli api call vm.list --endpoint vc-test              # from another console
+virtualcraft-cli service status
+```
+
+The unit and registration data are unit-tested (`cargo test -p virtualcraft-cli`); `systemd-analyze verify --user <file>`
+checks a printed unit. `virtualcraft-cli set <vm> --autostart` also writes the Windows sign-in entry (`HKCU\...\Run`); for a
+test VM edit `[startup]` in its `vm.toml` instead if that entry must stay as it is.
+
 ## Development
 
 ```powershell
@@ -823,6 +1045,7 @@ the serial console:
 | `reboot`, `halt` | guest reboot and `virtualcraft-cli reset`; a halted guest counts as powered off |
 | `nat` | virtio-net: DHCP lease, DNS (if the host has it), 8 MiB to the host and back, a port forward in both directions |
 | `snapshot` | live snapshot, the VM goes on, restore: 64 MiB of RAM, a running process, the disk |
+| `sandbox` | shares, CD change, TPM, vsock, VNC, screenshot, a second VM on an internal network, saving at host shutdown and resuming |
 | `uefi-iso`, `bios-iso` | the Alpine ISO through OVMF or SeaBIOS, DVD data, `nat` on the e1000, reboot, ACPI shutdown |
 
 A name with `+hv` is the same case with Hyper-V enlightenments. New cases go into `src/cases.rs`; the harness
@@ -901,12 +1124,13 @@ can only read the repository and uses no secrets; actions are pinned to commits.
 Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF without SMM), KVM runs guests,
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
 (Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)),
-nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock, cloud images, templates with linked clones.
+nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock, cloud images, templates with linked clones,
+headless service, [sandboxed VM process](#sandbox-vc_vmmsandbox).
 
 Next:
 
 1. In progress ([hardening-plan.md](hardening-plan.md)):
-   headless service; then fuzzing, a sandboxed VMM, large pages and CPU/disk limits
+   fuzzing; then large pages and CPU/disk limits
 2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
 3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
 4. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space

@@ -41,7 +41,8 @@ pub const KU_KEY_ENCIPHERMENT: (u8, u8) = (0x20, 5);
 pub const KU_KEY_AGREEMENT: (u8, u8) = (0x08, 3);
 const KU_CERT_SIGN: (u8, u8) = (0x06, 1);
 
-const CA_FILE: &str = "tpm-ca.json";
+/// The CA with its private key.
+pub const CA_FILE: &str = "tpm-ca.json";
 /// The CA certificate for verifiers (PEM).
 pub const CA_CERT_FILE: &str = "tpm-ca.crt";
 

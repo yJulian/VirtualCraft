@@ -263,6 +263,7 @@ pub struct VmPatch {
     pub autostart_delay: Option<u32>,
     pub autostart_order: Option<i32>,
     pub on_host_shutdown: Option<HostShutdown>,
+    pub sandbox: Option<vc_core::SandboxMode>,
     pub auto_snapshot: Option<bool>,
     pub auto_snapshot_hours: Option<u32>,
     pub auto_snapshot_keep: Option<u32>,
@@ -301,6 +302,7 @@ impl VmPatch {
             && self.vnc_listen.is_none()
             && self.vnc_port.is_none()
             && self.vnc_password.is_none()
+            && self.sandbox.is_none()
             && !self.headless
             && !self.graphical
             && self.network.is_none()
@@ -348,6 +350,9 @@ pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<P
     }
     if let Some(v) = a.on_host_shutdown {
         c.startup.on_host_shutdown = v;
+    }
+    if let Some(v) = a.sandbox {
+        c.sandbox = v;
     }
     if let Some(v) = a.auto_snapshot {
         c.auto_snapshot.before_start = v;

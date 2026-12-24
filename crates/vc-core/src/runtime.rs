@@ -166,6 +166,14 @@ impl Spawned {
         }
     }
 
+    /// A long-running launcher (the service, the API server) is the parent of the VM process: collect its
+    /// exit status when it ends, or it stays a zombie that looks alive to `process_alive` (Linux).
+    fn reap_when_done(self) {
+        if let Spawned::Child(mut c) = self {
+            let _ = std::thread::Builder::new().name("vm-reaper".into()).spawn(move || drop(c.wait()));
+        }
+    }
+
     /// Exit status text if the process has ended.
     fn exited(&mut self) -> Result<Option<String>> {
         Ok(match self {
@@ -182,13 +190,37 @@ impl Spawned {
     }
 }
 
+/// Held while a VM is being started (see [`launch`]); the operating system
+/// drops it with the process.
+struct StartLock(#[allow(dead_code)] File);
+
+impl StartLock {
+    fn acquire(vm: &VmBundle) -> Result<StartLock> {
+        let path = vm.runtime_dir().join("start.lock");
+        // A start takes at most START_TIMEOUT (or the backend's own limit); wait longer than that.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            match crate::lock::try_lock(&path) {
+                Ok(Some(f)) => return Ok(StartLock(f)),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) => bail!("“{}” is being started by another process", vm.config.name),
+                Err(e) => return Err(e).with_context(|| format!("lock {}", path.display())),
+            }
+        }
+    }
+}
+
 /// Spawns the VM process detached from the caller and waits for its monitor.
 pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
     crate::template::check_startable(vm)?;
+    fs::create_dir_all(vm.runtime_dir())?;
+    // Two starters at once (service, sign-in entry, GUI, API) must not both
+    // find the VM stopped and start it: one holds the lock from the check to
+    // the moment the VM process answers, the other then sees it running.
+    let _start = StartLock::acquire(vm)?;
     if state(vm).is_active() {
         bail!("“{}” is already running", vm.config.name);
     }
-    fs::create_dir_all(vm.runtime_dir())?;
     crate::guestcrash::clear(vm);
     let log_path = process_log_path(vm);
     let log = File::create(&log_path)?;
@@ -248,6 +280,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
             );
         }
         if Monitor::connect(info.monitor_port, Duration::from_millis(200)).is_ok() {
+            child.reap_when_done();
             return Ok(());
         }
         if Instant::now() > deadline {
@@ -368,6 +401,56 @@ pub fn reset(vm: &VmBundle) -> Result<()> {
     control(vm)?.execute("system_reset", None).map(drop)
 }
 
+/// The layers of the VM process's sandbox, as it reports them itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxStatus {
+    pub mode: String,
+    #[serde(default)]
+    pub layers: Vec<SandboxLayer>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxLayer {
+    pub name: String,
+    pub active: bool,
+    /// What it does, or why it is missing.
+    pub detail: String,
+}
+
+impl SandboxLayer {
+    /// `on` describes the active layer, `off` the missing one.
+    pub fn new(name: &str, active: bool, on: impl Into<String>, off: impl Into<String>) -> Self {
+        SandboxLayer { name: name.into(), active, detail: if active { on.into() } else { off.into() } }
+    }
+
+    pub fn off(name: &str, why: impl Into<String>) -> Self {
+        SandboxLayer { name: name.into(), active: false, detail: why.into() }
+    }
+}
+
+impl SandboxStatus {
+    /// One line: the active layers, then the missing ones.
+    pub fn describe(&self) -> String {
+        let list = |active: bool| {
+            let l: Vec<_> = self.layers.iter().filter(|l| l.active == active).map(|l| format!("{} ({})", l.name, l.detail)).collect();
+            l.join(", ")
+        };
+        match (list(true), list(false)) {
+            (on, off) if on.is_empty() && off.is_empty() => "off".into(),
+            (on, off) if on.is_empty() => format!("none; missing: {off}"),
+            (on, off) if off.is_empty() => on,
+            (on, off) => format!("{on}; missing: {off}"),
+        }
+    }
+}
+
+/// Asks a running VM which layers of its sandbox are active (`None`: not
+/// running, or a backend without one).
+pub fn sandbox_status(vm: &VmBundle) -> Option<SandboxStatus> {
+    let status = control(vm).ok()?.execute("query-status", None).ok()?;
+    serde_json::from_value(status.get("sandbox")?.clone()).ok()
+}
+
 /// Saves a screenshot (`.png` or `.ppm`).
 pub fn screenshot(vm: &VmBundle, path: &Path) -> Result<()> {
     screenshot_screen(vm, 0, path)
@@ -379,7 +462,9 @@ pub fn screenshot_screen(vm: &VmBundle, screen: usize, path: &Path) -> Result<()
     let png = abs
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    let mut args = json!({ "filename": abs.to_string_lossy() });
+    // The VM process may only write into its own folders.
+    let tmp = vm.runtime_dir().join(format!("screenshot-{}-{screen}.tmp", std::process::id()));
+    let mut args = json!({ "filename": tmp.to_string_lossy() });
     if png {
         args["format"] = json!("png");
     }
@@ -388,7 +473,38 @@ pub fn screenshot_screen(vm: &VmBundle, screen: usize, path: &Path) -> Result<()
     }
     let mut q = control(vm)?;
     q.set_timeout(Duration::from_secs(10))?;
-    q.execute("screendump", Some(args)).map(drop)
+    let result = q
+        .execute("screendump", Some(args))
+        .and_then(|_| fs::copy(&tmp, &abs).map(drop).with_context(|| format!("write {}", abs.display())));
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+/// Lists the files being dropped into the guest: the supervisor of the VM
+/// process lets it read these while the list exists. Lies where the VM
+/// process cannot write; `.tmp` keeps it out of packages.
+const DROP_LIST: &str = "dropped-files.tmp";
+
+pub fn drop_list_path(root: &Path) -> PathBuf {
+    root.join(DROP_LIST)
+}
+
+/// The files and folders of the current drop (see [`DropLink`]).
+pub fn dropped_files(root: &Path) -> Vec<PathBuf> {
+    let text = fs::read_to_string(drop_list_path(root)).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Sets the list; empty removes it.
+pub fn set_dropped_files(root: &Path, files: &[PathBuf]) -> std::io::Result<()> {
+    let path = drop_list_path(root);
+    if files.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    fs::write(path, serde_json::to_string(files)?)
 }
 
 /// Inserts an ISO into the VM's first CD/DVD drive (`None` ejects) and keeps
@@ -406,19 +522,22 @@ pub fn change_media(vm: &VmBundle, iso: Option<&Path>) -> Result<String> {
     };
     let abs = iso.map(std::path::absolute).transpose()?;
     let mut note = None;
-    if live {
-        let mut q = control(&vm)?;
+    let mut monitor = live.then(|| control(&vm)).transpose()?;
+    // The config first: it is what allows the VM process to open the image.
+    let before = std::mem::replace(&mut vm.config.boot.iso, abs.clone());
+    vm.save()?;
+    if let Some(q) = &mut monitor {
         q.set_timeout(Duration::from_secs(5))?;
         let args = json!({ "drive": 0, "path": abs.as_ref().map(|p| p.to_string_lossy().into_owned()) });
         if let Err(e) = q.execute("vc-media", Some(args)) {
             if !format!("{e:#}").contains("no such CD/DVD drive") {
+                vm.config.boot.iso = before;
+                vm.save()?;
                 return Err(e);
             }
             note = Some("The VM has no CD/DVD drive yet; the image is used at the next start");
         }
     }
-    vm.config.boot.iso = abs;
-    vm.save()?;
     Ok(match (iso, note) {
         (_, Some(n)) => n.to_string(),
         (Some(p), _) => format!("Inserted {}", p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())),
@@ -602,6 +721,15 @@ impl ClipboardLink {
 /// and `vc-drop-status` over the monitor).
 pub struct DropLink {
     monitor: Monitor,
+    root: PathBuf,
+    /// The list for the supervisor exists.
+    listed: bool,
+}
+
+impl Drop for DropLink {
+    fn drop(&mut self) {
+        self.unlist();
+    }
 }
 
 /// How a file drop stands (`state`: idle, running, done or failed).
@@ -660,18 +788,34 @@ impl DropLink {
     pub fn open(vm: &VmBundle) -> Result<Self> {
         let mut monitor = control(vm)?;
         monitor.set_timeout(Duration::from_secs(60))?;
-        Ok(DropLink { monitor })
+        Ok(DropLink { monitor, root: vm.root.clone(), listed: false })
+    }
+
+    fn unlist(&mut self) {
+        if std::mem::take(&mut self.listed) {
+            let _ = set_dropped_files(&self.root, &[]);
+        }
     }
 
     /// Starts dropping `paths` (files and folders). Errors say why the guest
     /// cannot take them.
     pub fn drop_files(&mut self, paths: &[PathBuf]) -> Result<DropStatus> {
+        // If this fails, the VM process says which file it cannot read.
+        self.listed = set_dropped_files(&self.root, paths).is_ok();
         let args = json!({ "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>() });
-        Ok(DropStatus::parse(&self.monitor.execute("vc-drop-files", Some(args))?))
+        self.execute("vc-drop-files", Some(args))
     }
 
     pub fn status(&mut self) -> Result<DropStatus> {
-        Ok(DropStatus::parse(&self.monitor.execute("vc-drop-status", None)?))
+        self.execute("vc-drop-status", None)
+    }
+
+    fn execute(&mut self, command: &str, args: Option<serde_json::Value>) -> Result<DropStatus> {
+        let status = DropStatus::parse(&self.monitor.execute(command, args)?);
+        if !status.running() {
+            self.unlist();
+        }
+        Ok(status)
     }
 }
 
