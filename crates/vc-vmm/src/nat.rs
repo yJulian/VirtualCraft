@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -84,6 +85,16 @@ impl Lan {
 }
 
 pub type FrameSink = Box<dyn Fn(Vec<u8>) + Send>;
+
+static PROTECTED: OnceLock<Vec<u16>> = OnceLock::new();
+
+/// TCP ports of this process on the host's loopback address that its own
+/// guest cannot connect to (monitor, session, serial console, VNC). Everything
+/// else there stays reachable through the gateway; the ports of other VMs are
+/// protected by their keys (`vc_core::control`).
+pub fn protect_ports(ports: Vec<u16>) {
+    let _ = PROTECTED.set(ports);
+}
 
 /// Starts the NAT thread. It ends when the `from_guest` channel closes.
 pub fn spawn(cfg: NatConfig, from_guest: Receiver<Vec<u8>>, to_guest: FrameSink) -> std::io::Result<JoinHandle<()>> {
@@ -217,6 +228,7 @@ struct Nat {
     fwd_flows: HashMap<(usize, SocketAddr), FwdFlow>,
     fwd_ports: HashSet<u16>,
     next_port: u16,
+    protected: Vec<u16>,
 }
 
 fn ip(a: [u8; 4]) -> Ipv4Address {
@@ -296,6 +308,7 @@ impl Nat {
             fwd_flows: HashMap::new(),
             fwd_ports: HashSet::new(),
             next_port: 49152,
+            protected: PROTECTED.get().cloned().unwrap_or_default(),
         }
     }
 
@@ -387,6 +400,11 @@ impl Nat {
 
     fn open_tcp(&mut self, key: (u16, Ipv4Address, u16)) {
         let (_, dst, port) = key;
+        let target = host_target(&self.lan, dst);
+        // Without a socket the guest's stack gets a reset, as for a closed port.
+        if (target.is_loopback() || target.is_unspecified()) && self.protected.contains(&port) {
+            return;
+        }
         let mut sock = new_tcp_socket();
         if sock.listen(IpListenEndpoint { addr: Some(IpAddress::Ipv4(dst)), port }).is_err() {
             return;
@@ -403,7 +421,7 @@ impl Nat {
                 guest_fin_sent: false,
             },
         );
-        let target = SocketAddr::V4(SocketAddrV4::new(host_target(&self.lan, dst), port));
+        let target = SocketAddr::V4(SocketAddrV4::new(target, port));
         let tx = self.connect_tx.clone();
         std::thread::spawn(move || {
             let r = TcpStream::connect_timeout(&target, Duration::from_secs(15)).and_then(|s| {
@@ -858,6 +876,71 @@ fn dns_answer(query: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The guest's TCP SYN to `dst`: port.
+    fn syn(dst: [u8; 4], port: u16) -> Vec<u8> {
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::{EthernetRepr, Ipv4Repr, TcpControl, TcpRepr, TcpSeqNumber};
+        let (src, dst) = (ip(GUEST), ip(dst));
+        let tcp = TcpRepr {
+            src_port: 40000,
+            dst_port: port,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1),
+            ack_number: None,
+            window_len: 1000,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            payload: &[],
+        };
+        let ipv4 = Ipv4Repr { src_addr: src, dst_addr: dst, next_header: IpProtocol::Tcp, payload_len: tcp.buffer_len(), hop_limit: 64 };
+        let eth = EthernetRepr {
+            src_addr: EthernetAddress([2; 6]),
+            dst_addr: EthernetAddress(GATEWAY_MAC),
+            ethertype: EthernetProtocol::Ipv4,
+        };
+        let mut frame = vec![0; eth.buffer_len() + ipv4.buffer_len() + tcp.buffer_len()];
+        let caps = ChecksumCapabilities::default();
+        eth.emit(&mut EthernetFrame::new_unchecked(&mut frame[..]));
+        let rest = &mut frame[eth.buffer_len()..];
+        ipv4.emit(&mut Ipv4Packet::new_unchecked(&mut *rest), &caps);
+        tcp.emit(&mut TcpPacket::new_unchecked(&mut rest[ipv4.buffer_len()..]), &src.into(), &dst.into(), &caps);
+        frame
+    }
+
+    #[test]
+    fn guests_cannot_connect_to_their_own_control_ports() {
+        let accepts = |l: &TcpListener| {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            l.set_nonblocking(true).unwrap();
+            while std::time::Instant::now() < deadline {
+                if l.accept().is_ok() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+        let (control, service) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+        let port = |l: &TcpListener| l.local_addr().unwrap().port();
+        let mut nat = Nat::new(Lan::nat(), vec![], vec![], Box::new(|_| {}));
+        nat.protected = vec![port(&control)];
+        // Through the gateway, and with the host's own addresses on the wire.
+        for dst in [GATEWAY, [127, 0, 0, 1], [127, 0, 0, 2], [0, 0, 0, 0]] {
+            nat.ingest(syn(dst, port(&control)));
+            nat.poll();
+            nat.service();
+            assert!(nat.tcp.is_empty(), "{dst:?}");
+        }
+        assert!(!accepts(&control));
+        // Other services of the host are a feature.
+        nat.ingest(syn(GATEWAY, port(&service)));
+        assert!(accepts(&service));
+        // The same port on another computer has nothing to do with it.
+        assert_eq!(host_target(&nat.lan, ip([192, 0, 2, 1])), Ipv4Addr::new(192, 0, 2, 1));
+    }
 
     #[test]
     fn dns_localhost() {
