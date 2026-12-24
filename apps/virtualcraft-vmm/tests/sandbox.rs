@@ -9,7 +9,7 @@ use std::process::Command;
 use serde_json::Value;
 use vc_core::{OsType, SandboxMode, VmBundle, VmConfig};
 
-const FORBIDDEN: [&str; 8] = [
+const FORBIDDEN: [&str; 9] = [
     "read outside",
     "list outside",
     "write outside",
@@ -18,6 +18,7 @@ const FORBIDDEN: [&str; 8] = [
     "replace vm.toml",
     "start a program",
     "open a process",
+    "ask for fewer restrictions",
 ];
 const NEEDED: [&str; 3] = ["read vm.toml", "use own folder", "read dropped files"];
 

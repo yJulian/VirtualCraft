@@ -139,9 +139,10 @@ impl Broker {
     }
 
     fn is_runtime_info(&self, path: &Path) -> bool {
-        let dir = self.root.join(vc_core::bundle::RUNTIME_DIR);
-        path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(vc_core::runtime::RUNTIME_FILE))
-            && path.parent().is_some_and(|p| dir.canonicalize().is_ok_and(|d| same(&d, p)))
+        let info = self.root.join(vc_core::bundle::RUNTIME_DIR).join(vc_core::runtime::RUNTIME_FILE);
+        // The name may be a short one ("RUNTIM~1.JSO").
+        let path = path.canonicalize().unwrap_or_else(|_| path.into());
+        info.parent().and_then(|d| d.canonicalize().ok()).is_some_and(|d| same(&d.join(vc_core::runtime::RUNTIME_FILE), &path))
     }
 
     /// Whether the canonical path lies in the bundle.

@@ -50,6 +50,10 @@ endpoint for `api serve` and `api call`, e.g. for several libraries
 One server serves one library: the default library, or the one selected by
 `--home` / `VIRTUALCRAFT_HOME` when the server starts.
 
+Without anybody signed in the API is served by the headless service (`virtualcraft-cli service run`, a Windows service or
+a systemd user unit; see [Headless service](technical.md#headless-service)). It is the same server, library and endpoint rules;
+the service runs as the user, so the user's own programs reach it.
+
 ## Protocol
 
 * UTF-8, one JSON object per line (`\n`, a preceding `\r` is ignored). Blank

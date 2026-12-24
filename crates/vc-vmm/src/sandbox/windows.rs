@@ -468,11 +468,13 @@ pub fn supervise(broker: &Broker, s: &Spawn) -> Result<Verdict> {
     // Ends with an error when the process is gone or sends nonsense.
     while let Ok(request) = channel.receive::<Request>() {
         let reply = match request {
-            Request::Hello { usable: Err(why) } => {
+            // Only as the first message: later the process may be under the
+            // control of the guest, and this answer loosens the sandbox.
+            Request::Hello { usable: Err(why) } if unusable.is_some() => {
                 unusable = Some(why);
                 break;
             }
-            Request::Hello { usable: Ok(()) } => {
+            Request::Hello { usable: Ok(()) } if unusable.is_some() => {
                 unusable = None;
                 Reply { setup: Some(setup.clone()), ..Default::default() }
             }

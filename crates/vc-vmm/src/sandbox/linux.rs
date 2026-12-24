@@ -159,7 +159,7 @@ pub fn supervise(broker: &Broker, s: &Spawn) -> Result<Verdict> {
         let mut file = None;
         let reply = match request {
             // The process can always work here and leaves out what fails.
-            Request::Hello { .. } => {
+            Request::Hello { .. } if !ready => {
                 ready = true;
                 Reply { setup: Some(Setup { policy: broker.policy(), layers: Vec::new(), reduced: None }), ..Default::default() }
             }

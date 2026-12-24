@@ -298,6 +298,12 @@ fn self_test(dir: &Path, vm: &VmBundle) -> Result<()> {
             Ok(())
         })()),
         "listen": io(std::net::TcpListener::bind("127.0.0.1:0").map(drop)),
+        // Last: a supervisor that believes it starts the VM again with fewer restrictions.
+        "ask for fewer restrictions": show(if active() {
+            request(Request::Hello { usable: Err("a lie".into()) })
+        } else {
+            Ok(())
+        }),
     });
     println!("{}", serde_json::json!({ "sandbox": status(), "results": results }));
     Ok(())
