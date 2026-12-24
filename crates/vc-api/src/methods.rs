@@ -386,7 +386,9 @@ fn vm_create(shared: &Arc<Shared>, mut params: Map<String, Value>) -> ApiResult<
         let shared = ctx.shared();
         let _l = shared.library_lock.relock();
         let mut lib = lib(shared)?;
-        let (bundle, notes) = ops::create_vm(&mut lib, &shared.backends, &spec).map_err(|e| ApiError::failed(&e))?;
+        let (bundle, mut notes) = ops::create_vm(&mut lib, &shared.backends, &spec).map_err(|e| ApiError::failed(&e))?;
+        // The API takes no passphrase (see "Secrets and paths"): it only says how to encrypt.
+        notes.extend(ops::tpm_plain_note(&bundle.config));
         Ok(json!({ "vm": vm_summary(&bundle), "notes": notes }))
     })?;
     job_reply(shared, id, wait)

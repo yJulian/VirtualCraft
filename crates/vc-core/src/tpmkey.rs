@@ -744,6 +744,15 @@ pub fn forget(vm: &VmBundle) -> Result<()> {
     file.save(vm)
 }
 
+/// Removes what a VM's key file has put into the user account's store (the
+/// Secret Service item), for a VM whose creation failed and that is deleted.
+/// Best effort; nothing to do where the key lies in the key file (DPAPI).
+pub fn discard_os_entries(vm: &VmBundle) {
+    if let Ok(Some(file)) = load(vm) {
+        file.protectors.iter().for_each(os_store::discard);
+    }
+}
+
 /// Whether the bundle can be opened elsewhere (before packing it).
 pub fn check_portable(vm: &VmBundle) -> Result<()> {
     match status(vm)? {
@@ -850,6 +859,9 @@ mod os_store {
     pub(super) fn usable(file: &KeyFile, p: &Protector) -> bool {
         p.is_os() && unprotect(file, p).is_ok()
     }
+
+    /// The blob lies in the key file: nothing is kept in the account.
+    pub(super) fn discard(_p: &Protector) {}
 }
 
 /// The Secret Service through libsecret's `secret-tool`; secrets only go
@@ -918,6 +930,12 @@ mod os_store {
     /// Not really tried: the keyring might ask the user to unlock it.
     pub(super) fn usable(_file: &KeyFile, p: &Protector) -> bool {
         matches!(p, Protector::SecretService { .. })
+    }
+
+    pub(super) fn discard(p: &Protector) {
+        if let Protector::SecretService { item, .. } = p {
+            let _ = run(&["clear", "application", "virtualcraft", "item", &item.to_string()], None);
+        }
     }
 }
 

@@ -287,7 +287,7 @@ impl App {
 
     fn open_create(&mut self) {
         let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
-        self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names, vc_core::catalog::iso_dir(self.lib.base_dir())));
+        self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names, vc_core::catalog::iso_dir(self.lib.base_dir()), self.lib.is_portable()));
     }
 
     fn open_cloud(&mut self) {
@@ -1528,8 +1528,12 @@ impl App {
                     let backends = self.backends.clone();
                     let name = req.name.clone();
                     self.spawn(ctx, format!("Create “{name}”"), move |_| {
-                        let root = create::execute(&req, &backends)?;
-                        Ok(JobDone::Register { root, message: format!("VM “{name}” created") })
+                        let (root, note) = create::execute(&req, &backends)?;
+                        let message = match note {
+                            Some(note) => format!("VM “{name}” created. {note}"),
+                            None => format!("VM “{name}” created"),
+                        };
+                        Ok(JobDone::Register { root, message })
                     });
                 }
                 Some(create::Outcome::Download(d)) => {

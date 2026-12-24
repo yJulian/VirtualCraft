@@ -170,7 +170,9 @@ string such as `"32G"` (0: no disk; default 16 GiB, VHDX). `forwards` is a list 
 `backend`, `network` … use the CLI's ids (`linux`, `uefi`, `user`, …). `disk_limit` is
 `{"bytes_per_sec":52428800,"iops":500}` for the new disk. The VM is
 always created in the library's VM directory. Result of the job:
-`{vm: VM, notes:[text]}`.
+`{vm: VM, notes:[text]}`. The TPM state of a new Windows
+VM with a TPM stays plain, because the API takes no passphrase (see below); `notes` then says how to encrypt
+it (`virtualcraft-cli tpm encrypt`, or Settings > TPM in the app) before the first start.
 
 ### `vm.update`
 `{vm, set:{…}}` → `{vm: VM, notes, warning}`. `set` may contain: `name, cpus,
