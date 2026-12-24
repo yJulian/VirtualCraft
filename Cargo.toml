@@ -6,12 +6,14 @@ members = [
     "crates/vc-vmm",
     "crates/vc-hyperv",
     "crates/vc-backends",
+    "crates/vc-api",
     "crates/vc-tpm",
     "crates/vc-svga3d",
     "apps/virtualcraft",
     "apps/virtualcraft-vmm",
     "apps/virtualcraft-cli",
     "apps/vc-agent",
+    "tests/guest",
 ]
 
 [workspace.package]
@@ -26,6 +28,7 @@ vc-disk = { path = "crates/vc-disk" }
 vc-vmm = { path = "crates/vc-vmm" }
 vc-hyperv = { path = "crates/vc-hyperv" }
 vc-backends = { path = "crates/vc-backends" }
+vc-api = { path = "crates/vc-api" }
 vc-tpm = { path = "crates/vc-tpm" }
 vc-svga3d = { path = "crates/vc-svga3d" }
 
@@ -43,6 +46,7 @@ ureq = "2"
 sha1 = "0.10"
 getrandom = "0.2"
 libc = "0.2"
+zeroize = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 eframe = "0.31"
@@ -54,6 +58,13 @@ winresource = "0.1"
 opt-level = 3
 
 [profile.dev.package.rsa]
+opt-level = 3
+
+# The passphrase KDF is meant to be slow, but not that slow.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
 opt-level = 3
 
 [profile.release]

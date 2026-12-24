@@ -144,7 +144,7 @@ impl Backend for HyperVBackend {
         problems
     }
 
-    fn start(&self, vm: &VmBundle) -> Result<()> {
+    fn start(&self, vm: &VmBundle, _tpm_key: Option<&vc_core::tpmkey::StateKey>) -> Result<()> {
         let problems = self.check(vm);
         if !problems.is_empty() {
             anyhow::bail!("{}", problems.join("\n"));
@@ -182,6 +182,7 @@ impl Backend for HyperVBackend {
                 elevated,
                 // Creating the VM and copying GPU drivers into the guest take a while.
                 start_timeout: Some(Duration::from_secs(600)),
+                stdin: None,
             },
         )
     }

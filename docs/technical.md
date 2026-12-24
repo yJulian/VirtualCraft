@@ -26,11 +26,14 @@ the development tools. For an overview see the [README](../README.md).
   - [VM bundle (`Name.vcvm/`)](#vm-bundle-namevcvm)
   - [Snapshots](#snapshots)
   - [Package (`*.vcraft`)](#package-vcraft)
+  - [Encrypted TPM state](#encrypted-tpm-state)
   - [Library / portable mode](#library--portable-mode)
 - [Development](#development)
+  - [Guest tests](#guest-tests)
+  - [Continuous integration](#continuous-integration)
 - [Roadmap](#roadmap)
 
-Related documents: [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
+Related documents: [local API](api.md), [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
 [feature plan](feature-plan.md), [virtualization plan](virtualization-plan.md).
 
 ## Overview
@@ -107,6 +110,9 @@ virtualcraft-cli list --group Work           # also: list --tag dev, group list|
 virtualcraft-cli set Alpine --autostart true --autostart-delay 30 --on-host-shutdown save
 virtualcraft-cli set Alpine --auto-snapshot true --auto-snapshot-hours 6 --auto-snapshot-keep 5
 
+# Encrypt the TPM state, so that a copied VM does not give its keys (BitLocker, ...) away
+virtualcraft-cli tpm encrypt Win11
+
 virtualcraft-cli --help                      # all commands: list, info, set, disk, screenshot, log, import, ...
 ```
 
@@ -128,6 +134,7 @@ crates/
   vc-svga3d/           SVGA3D for the VMware adapter: guest-backed objects, DX contexts,
                        Direct3D 11 renderer (platform independent core)
   vc-backends/         backend selection for GUI/CLI
+tests/guest/           guest tests: boots real VMs through the CLI (see Development)
 ```
 
 **Every running VM is its own process** that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
@@ -149,7 +156,7 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Network | virtio-net with multiqueue (one queue pair per vCPU up to 8, MSI-X vector per queue, control queue with RX filter; single-queue drivers see a one-pair device) or e1000. Modes: built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP/UDP port forwards; bridged via Npcap; **internal** and **host-only** VM-to-VM networks (see below) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window) or VMware SVGA II (`--video vmware`: Linux `vmwgfx` with screen targets and hardware cursor; the open-vm-tools of Fedora/Ubuntu adapt the guest resolution to the window via GuestRPC; Windows gets the same with the Guest Additions in `guest/windows`: display driver `vcdisp` + agent `vc-agent`; up to 4 monitors (`--monitors`, `display.monitors`: screen targets for `vmwgfx`, screen objects in the video memory, layout sent as GuestRPC display topology so open-vm-tools switches the extra monitors on; one tab per monitor in the GUI, VNC shows the first; `vcdisp` drives only the first); under UEFI the firmware screen is a ramfb; experimental `--accel3d`: SVGA3D DX10 contexts rendered with Direct3D 11 on the host GPU, see [graphics-plan.md](graphics-plan.md)), shared-memory display with dirty tracking, linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
 | Host-guest | virtio-balloon, virtio-rng (`virtio/rng.rs`), pvpanic (`devices/pvpanic.rs`), virtio-vsock (`virtio/vsock.rs`, off by default); see the sections below |
-| TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json` |
+| TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json`, optionally [encrypted](#encrypted-tpm-state) |
 | Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC – in the hypervisor's own format, see `HvVm::save_cpu`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
 
@@ -518,7 +525,7 @@ Name.vcvm/
 ├── vm.toml        configuration (paths relative to the bundle)
 ├── disks/         disk images (VHDX, RAW, …)
 ├── boot/          kernel/initrd for direct boot
-├── nvram/         UEFI variables (efivars.fd), TPM state
+├── nvram/         UEFI variables (efivars.fd), TPM state (tpm2.json; tpm-key.json if encrypted)
 ├── snapshots/     machine state of live snapshots (`<id>.vmstate`)
 ├── snapshots.toml snapshot tree (only if the VM has snapshots)
 └── .runtime/      runtime data (runtime.json, logs) – never packed
@@ -572,6 +579,81 @@ On Windows the GUI opens `.vcraft` files on double-click: it registers itself fo
 start unless another program handles the extension (`virtualcraft-cli associate [--remove]` to set or
 remove it explicitly). Opening a package of a VM that is already in the library just selects it.
 
+### Encrypted TPM state
+
+The TPM state holds what the guest entrusts to its TPM: the hierarchy seeds, persistent keys, NV indices
+and authorization values. With the seeds, everything a guest ever sealed (BitLocker's volume key, for
+example) can be opened. By default the state is plain JSON, so whoever copies a bundle has it all. It can be
+encrypted per VM, in the GUI under *Settings > TPM* or with
+
+```sh
+virtualcraft-cli tpm encrypt Win11        # asks for a passphrase; this user account then opens it too
+virtualcraft-cli tpm status Win11
+virtualcraft-cli tpm forget|remember Win11 # ask at every start | let this account open it (again)
+virtualcraft-cli tpm passphrase Win11     # new passphrase
+virtualcraft-cli tpm decrypt Win11        # back to a plain file
+```
+
+Nothing is encrypted without being asked for: old and new VMs keep plain states until then.
+
+**Where TPM secrets are**
+
+| Place | Content | With encryption on |
+|---|---|---|
+| `nvram/tpm2.json` | persistent state | encrypted |
+| `nvram/tpm2.tmp` | the same while it is written; may stay after a crash | encrypted; older plain leftovers are deleted when encryption is turned on |
+| `nvram/tpm2.<id>.json` | copies of the snapshots | encrypted, existing ones are converted too |
+| `snapshots/<id>.vmstate`, TPM section | volatile state: loaded keys, sessions, the last command | encrypted in snapshots taken from then on |
+| `snapshots/<id>.vmstate`, memory | guest RAM, with all keys the guest uses at that moment | **not encrypted** |
+| `.vcraft` package | copies of all of the above (also in the temporary `.*.importing-*` folder) | as in the bundle |
+| Clones | nothing: a clone gets a new TPM (not encrypted at first) | – |
+| `nvram/tpm-key.json` | the wrapped data key | only useful with the passphrase or the user account |
+| `tpm-ca.json` in the library directory | private key of the installation's CA for EK certificates | not encrypted; it is in no bundle and opens no TPM, but can certify fake ones |
+
+**Design** (`vc_tpm::seal`, `vc_core::tpmkey`). Each VM has a random 256-bit data key. A state is one
+XChaCha20-Poly1305 box with a new random 192-bit nonce per write; the VM ID, the key ID, the format version
+and the purpose (state file or snapshot section) are authenticated. The data key lies in
+`nvram/tpm-key.json`, wrapped by its protectors, with the same cipher and authenticated data:
+
+* a **passphrase** through Argon2id (64 MiB, 3 passes, 4 lanes: RFC 9106's second recommendation). It is
+  mandatory when encrypting: it is the recovery when the user account's store is gone, and opens the VM on
+  other computers;
+* optionally the **user account**: Windows DPAPI in user scope, on Linux a random key in the Secret
+  Service (through `secret-tool` from libsecret; without it only the passphrase works). Starts then do not
+  ask. In portable mode this is off by default.
+
+The launcher (GUI or CLI) unwraps the key, checks that it opens the state, and writes it to the VM process
+through a pipe on standard input; neither the key nor a passphrase is ever in arguments, the environment or
+a log. `--passphrase-stdin` serves scripts. Keys, passphrases and serialized states are wiped from memory
+after use where our code owns the buffer (text fields and the terminal keep copies we cannot reach).
+
+**A state is never given up.** Files are written next to the old one, flushed, read back and compared, then
+renamed over it. A conversion marks the key file; after an interruption the VM does not start until
+`encrypt` or `decrypt` has run again, and both accept the mix. A lock in `.runtime/` keeps conversions and
+the VM process apart. If a state is missing, damaged, from another VM or cannot be decrypted, or if the key file is
+missing, the start is refused; a new TPM is only created for a VM that never had an encrypted one. After decrypting, a VM with live
+snapshots keeps `tpm-key.json` with the bare key, because their TPM section still needs it.
+
+**Moving**. Snapshots, restore, packages and copied bundles work unchanged and need the passphrase on the
+other side (`tpm remember` then binds the VM to the account there). Import as a copy gives the VM a new ID; `tpm_key_vm` in `vm.toml` remembers the
+one the state is bound to. A state that only a user account could open is not packed.
+
+**Threat model.** Protected: the TPM's secrets in a bundle, package, backup, stick or disk that someone
+else gets hold of, as far as the passphrase withstands guessing. Whoever changes the encrypted state or
+swaps it between VMs is noticed. *Not* protected:
+
+* against programs running as the same user (they can ask DPAPI or the keyring, read the VM process or its
+  pipe, or log the passphrase) and against administrators;
+* guest memory in live snapshots, including those taken by "save on host shutdown" and the automatic
+  ones. A guest with BitLocker unlocked has its volume key there: delete live snapshots before giving a VM away;
+* the rest of the bundle: disks, UEFI variables and `vm.toml` stay plain;
+* what was there before: older packages, backups and plain copies, also deleted files the disk has not
+  overwritten yet, and memory swapped out by the host;
+* old copies after a new passphrase: the data key stays the same, so an old copy of `tpm-key.json` still opens
+  with the old passphrase (decrypt and encrypt again for a new key, without live snapshots);
+* replay: an older encrypted state of the same VM is valid (that is what snapshots do), and whoever can
+  write to the bundle can replace or delete its TPM altogether.
+
 ### Library / portable mode
 
 The VM list lives in `%APPDATA%\VirtualCraft\library.toml`. New VMs end up in
@@ -602,16 +684,67 @@ cargo run -p vc-tpm --example mssim -- [state.json] [port] [CA dir]   # TPM for 
 cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX interop tests
 ```
 
+### Guest tests
+
+```powershell
+cargo guest-tests                       # everything; the same command on Windows (WHPX) and Linux (KVM)
+cargo guest-tests snapshot uefi         # only cases whose name contains one of the words
+cargo guest-tests --list                # also: --release, --bin-dir <dir>, --timeout-scale 3, --cache <dir>, --logs <dir>
+cargo guest-tests --release --bench     # fio on virtio, NVMe and SATA disks instead of the tests
+```
+
+`tests/guest` (`vc-guest-tests`, a workspace member; the alias is in `.cargo/config.toml`) builds `virtualcraft-cli`
+and `virtualcraft-vmm`, then creates, starts and checks VMs with them as a user would and talks to the guests over
+the serial console:
+
+| Case | Checks |
+|---|---|
+| `direct-boot` | kernel and initramfs to a shell, hypervisor signature, guest clock, `poweroff` |
+| `smp` | 4 vCPUs online, parallel work on all of them with equal results |
+| `cpu-model-v2`, `-v3` | feature flags of the CPU models |
+| `disks` | virtio (VHDX), NVMe (VHDX) and SATA (RAW): capacity, reading data written by the host, large and small writes, a cold boot, the image content seen from the host |
+| `reboot`, `halt` | guest reboot and `virtualcraft-cli reset`; a halted guest counts as powered off |
+| `nat` | virtio-net: DHCP lease, DNS (if the host has it), 8 MiB to the host and back, a port forward in both directions |
+| `snapshot` | live snapshot, the VM goes on, restore: 64 MiB of RAM, a running process, the disk |
+| `uefi-iso`, `bios-iso` | the Alpine ISO through OVMF or SeaBIOS, DVD data, `nat` on the e1000, reboot, ACPI shutdown |
+
+A name with `+hv` is the same case with Hyper-V enlightenments. New cases go into `src/cases.rs`; the harness
+(`src/vm.rs`) has the building blocks: `Vm::boot`, `Vm::sh` (runs a command in the guest, fails on an exit code
+other than 0) and `Vm::wait_for`.
+
+* **Isolation**: each run has its own `VIRTUALCRAFT_HOME` in the temporary directory; the VMs are removed after
+  each case, also after a failure, a panic or Ctrl+C. The next run cleans up after a killed one.
+* **Timeouts** apply to every wait; `--timeout-scale` stretches them for slow or nested hosts.
+* **Logs** of all VMs are in `target/guest-tests/<case>/`; a failure also prints the end of the serial and process log.
+* **Exit code**: 0 passed, 1 failed, 77 nothing tested. Without a usable hypervisor all cases are reported as
+  skipped (77), never as passed. Single cases are skipped if the host lacks a CPU model or the enlightenments.
+* **Known failures** (WHPX, December 2026): `halt` (a `CLI; HLT` does not leave the hypervisor) and `bios-iso`
+  (ISOLINUX sleeps in `HLT` through injected PIC interrupts). Both pass on KVM.
+* **Guest image**: one Alpine `virt` ISO, version and SHA-256 pinned in `src/image.rs`, downloaded once into the
+  user's cache directory and verified on every run. Kernel and initramfs of the direct boot cases come out of
+  the same ISO. `--bench` installs fio in the guest from Alpine's (signed) package repository.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request: build and unit tests of the workspace on Windows
+and Linux, and the guest tests on a Linux runner with `/dev/kvm`. Without `/dev/kvm` that job ends with the warning
+“Guest tests skipped”; the logs of failed guest tests are kept as an artifact for a week. GitHub's Windows
+runners are not used for guest tests, so run `cargo guest-tests` on Windows yourself. The workflow
+can only read the repository and uses no secrets; actions are pinned to commits.
+
 ## Roadmap
 
 Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF without SMM), KVM runs guests,
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
-(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning. Current plan: [virtualization-plan.md](virtualization-plan.md).
+(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)),
+guest clock after a restore, virtio-rng, pvpanic, virtio-vsock.
 
 Next:
 
-1. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
-2. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
-3. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space
-4. GPU: 3D acceleration ([graphics-plan.md](graphics-plan.md)); VFIO passthrough on Linux hosts as GPU-P successor
-5. Later: live migration (CPU models are in place), SMM
+1. In progress ([hardening-plan.md](hardening-plan.md)): nested virtualization,
+   cloud images and templates, headless service; then fuzzing, a sandboxed VMM, large pages and CPU/disk limits
+2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
+3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
+4. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space
+5. GPU: 3D acceleration ([graphics-plan.md](graphics-plan.md)); VFIO passthrough on Linux hosts as GPU-P successor
+6. Later: live migration (CPU models are in place), SMM

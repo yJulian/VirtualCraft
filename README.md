@@ -25,6 +25,7 @@ machine with one command.
   Linux distribution, or a Linux kernel booted directly without firmware.
 - **UEFI or BIOS** – OVMF and SeaBIOS are built in; boot straight from an installation ISO.
 - **Windows 11 ready** – UEFI **Secure Boot** and an emulated **TPM 2.0**, on by default for Windows guests.
+  The TPM's keys can be encrypted, so that a copied VM does not give them away.
 - **Live snapshots** – snapshot a running VM, including its memory, and resume exactly there later.
   Snapshots form a tree; automatic snapshots on a schedule are optional. With a baseline CPU model
   (x86-64-v2/v3/v4) they also continue on other machines with
@@ -174,6 +175,7 @@ More examples – BIOS guests, direct kernel boot, networks, groups, autostart �
 
 ## Documentation
 
+- [Local API](docs/api.md) – JSON-RPC over a named pipe / Unix socket for scripts and tools
 - [Technical reference](docs/technical.md) – device model, hypervisor layer, KVM and Hyper-V backends,
   networking internals, bundle/snapshot/package formats, development tools
 - [Shared folders](docs/shared-folders.md) – setting up virtio-fs in Linux and Windows guests
