@@ -772,7 +772,8 @@ const DMT_60HZ: [(u32, u32, f64); 14] = [
 /// Refresh rate of the timing `vmwgfx` invents for its preferred mode
 /// (`vmw_guess_mode_timing`).
 fn guessed_refresh(width: u32, height: u32) -> f64 {
-    let total = (width as u64 + 150) * (height as u64 + 150);
+    // (sizes beyond any display are cut: the product must not overflow)
+    let total = (width.min(1 << 20) as u64 + 150) * (height.min(1 << 20) as u64 + 150);
     let clock_khz = total / 100 * 6;
     clock_khz as f64 * 1000.0 / total as f64
 }
@@ -1230,5 +1231,6 @@ mod tests {
         let wanted = [Some((u32::MAX, 1)), Some((u32::MAX, 1)), None];
         let command = topology_command(&wanted, true).unwrap();
         assert!(command.starts_with("DisplayTopology_Set 3 , 0 0 4294967295 1 , 4294967295 0"));
+        assert_eq!(avoid_standard_mode(u32::MAX, u32::MAX).0, u32::MAX);
     }
 }
