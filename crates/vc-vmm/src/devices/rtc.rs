@@ -157,7 +157,7 @@ impl Rtc {
             return;
         }
         let new = days_from_civil(year, month, day) * 86_400 + h * 3600 + m * 60 + s;
-        self.offset += new - secs;
+        self.offset = (self.offset + (new - secs)).clamp(-MAX_OFFSET, MAX_OFFSET);
     }
 }
 
@@ -171,6 +171,9 @@ impl Default for Rtc {
 /// restore: another time zone (a Windows that keeps the RTC in UTC, a Linux
 /// that keeps it in local time). The rest is drift of a guest that wrote its
 /// own, by then outdated, time into the clock.
+/// The guest clock may differ from the host's by this many seconds at most (about 30000 years).
+const MAX_OFFSET: i64 = 1 << 40;
+
 fn kept_deviation(deviation: i64) -> i64 {
     const QUARTER: i64 = 900;
     if deviation.abs() > 26 * 3600 {
@@ -214,11 +217,13 @@ impl PioDevice for Rtc {
 
     fn restore_state(&mut self, s: &Value) -> Result<()> {
         load_fields!(self, s; index, offset);
+        // A state file is not trusted: keep the clock arithmetic in range.
+        self.offset = self.offset.clamp(-MAX_OFFSET, MAX_OFFSET);
         // The clock shows the host's time of today. Only the zone may have
         // changed: with daylight saving time, or on another host.
         let zone = self.zone();
         let deviation = match s.get("zone").and_then(Value::as_i64) {
-            Some(saved) => self.offset - saved,
+            Some(saved) => self.offset - saved.clamp(-MAX_OFFSET, MAX_OFFSET),
             // Older states: up to an hour is daylight saving time.
             None => Some(self.offset - zone).filter(|d| d.abs() > 3600).unwrap_or(0),
         };
@@ -318,6 +323,22 @@ mod tests {
         assert_eq!(restored(Some(0), -400 * 86_400), 0, "an outdated clock written back by the guest");
         assert_eq!(restored(None, 3600), 0, "older state across a daylight saving change");
         assert_eq!(restored(None, 5 * 3600), 5 * 3600);
+    }
+
+    #[test]
+    fn a_state_with_absurd_clock_values_does_not_overflow() {
+        for (offset, zone) in [(i64::MIN, 0), (i64::MAX, i64::MIN), (0, i64::MAX), (-5, i64::MIN)] {
+            let mut state = Rtc::new().save_state().unwrap();
+            state["offset"] = json!(offset);
+            state["zone"] = json!(zone);
+            let mut rtc = Rtc::new();
+            rtc.restore_state(&state).unwrap();
+            for index in [0x00, 0x04, 0x07, 0x09, 0x32] {
+                rtc.pio_write(0, &[index]);
+                rtc.pio_read(1, &mut [0u8]);
+                rtc.pio_write(1, &[0x12]);
+            }
+        }
     }
 
     #[test]
