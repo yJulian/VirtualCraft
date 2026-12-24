@@ -365,6 +365,12 @@ impl SettingsEditor {
                     );
                     ui.checkbox(&mut c.hardware.enlightenments, "Hyper-V enlightenments (native backend; recommended for Windows)");
                     ui.end_row();
+                    ui.label("vsock").on_hover_text(
+                        "virtio-vsock: programs of your user on the host connect to programs in the guest and the other way round, \
+                         without a network. Linux has the driver built in; Windows needs viosock from virtio-win.",
+                    );
+                    ui.checkbox(&mut c.hardware.vsock, "Host-guest connections (native backend)");
+                    ui.end_row();
                     ui.label("Guest crash").on_hover_text(
                         "pvpanic: the guest system tells VirtualCraft about a kernel panic or blue screen. Linux has the driver \
                          built in; Windows needs pvpanic from virtio-win.",

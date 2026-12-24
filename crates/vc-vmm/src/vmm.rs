@@ -17,6 +17,7 @@ use vc_core::framebuffer::{CursorState, FramebufferWriter, GpuFrame};
 use vc_core::{guestcrash, runtime, Library, VmBundle};
 
 use crate::screen::Screen;
+use crate::virtio::vsock::Hub;
 use crate::vm::{BootSpec, DiskBus, DiskSpec, GuestCrashSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png, secureboot, usb_host};
 
@@ -318,6 +319,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
                 }),
             }
         }),
+        vsock: None, // see `VsockHost`
         windows_guest: cfg.os == OsType::Windows,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),
@@ -344,6 +346,36 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
             ek_ca: Library::open_default().ok().map(|lib| lib.base_dir().to_path_buf()),
         }),
     })
+}
+
+/// virtio-vsock's side of the host. Opened by the first boot that has the
+/// device and kept over reboots.
+#[derive(Default)]
+struct VsockHost(Option<(Arc<Hub>, Option<crate::vsock_host::Endpoint>)>);
+
+impl VsockHost {
+    fn hub(&mut self, bundle: &VmBundle) -> Option<Arc<Hub>> {
+        if !bundle.config.hardware.vsock {
+            return None;
+        }
+        let (hub, _) = self.0.get_or_insert_with(|| {
+            let hub = Arc::new(Hub::default());
+            let path = runtime::vsock_endpoint(bundle);
+            // Without the endpoint the guest finds no listener on the host.
+            let endpoint = match crate::vsock_host::listen(&path, hub.clone()) {
+                Ok(e) => {
+                    eprintln!("vsock: {}", path.display());
+                    Some(e)
+                }
+                Err(e) => {
+                    eprintln!("vsock: no connections from the host: {e:#}");
+                    None
+                }
+            };
+            (hub, endpoint)
+        });
+        Some(hub.clone())
+    }
 }
 
 pub fn run(args: VmmArgs) -> Result<()> {
@@ -398,10 +430,12 @@ pub fn run(args: VmmArgs) -> Result<()> {
         None
     });
     let mut reboots: Vec<Instant> = Vec::new();
+    let mut vsock = VsockHost::default();
     loop {
         // The config may have changed meanwhile (e.g. the setup disc is gone).
         let bundle = VmBundle::open(&args.bundle).unwrap_or(bundle.clone());
         let mut spec = build_spec(&bundle, sink.clone())?;
+        spec.vsock = vsock.hub(&bundle);
         if let Some(path) = &resume {
             // The guest continues on the processor model it was saved with.
             match crate::vmstate::SavedCpu::read(path) {
@@ -431,7 +465,7 @@ pub fn run(args: VmmArgs) -> Result<()> {
                 Err(e) => {
                     eprintln!("Snapshot state could not be loaded, cold boot instead: {e:#}");
                     drop(vm);
-                    vm = Vm::new(&build_spec(&bundle, sink.clone())?)?;
+                    vm = Vm::new(&VmSpec { vsock: vsock.hub(&bundle), ..build_spec(&bundle, sink.clone())? })?;
                 }
             }
         }

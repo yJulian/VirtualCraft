@@ -353,6 +353,9 @@ struct SetArgs {
     /// When the guest system crashes (native backend, pvpanic device): report, pause, power-off or off
     #[arg(long)]
     guest_crash: Option<GuestCrashAction>,
+    /// Host-guest connections without a network (virtio-vsock) on or off; `info` shows the endpoint
+    #[arg(long, value_parser = parse_on_off)]
+    vsock: Option<bool>,
     /// Random number generator (virtio-rng, fed by the host) on or off
     #[arg(long, value_parser = parse_on_off)]
     rng: Option<bool>,
@@ -452,6 +455,7 @@ impl SetArgs {
             && self.secure_boot.is_none()
             && self.enlightenments.is_none()
             && self.rng.is_none()
+            && self.vsock.is_none()
             && self.guest_crash.is_none()
             && self.balloon.is_none()
             && self.balloon_auto.is_none()
@@ -1033,6 +1037,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("TPM:         {}", if c.hardware.tpm { "TPM 2.0" } else { "off" });
             println!("Secure Boot: {}", if c.hardware.secure_boot { "on" } else { "off" });
             println!("Hyper-V PV:  {}", if c.hardware.enlightenments { "enlightenments on" } else { "off" });
+            if c.hardware.vsock {
+                println!("vsock:       {}", runtime::vsock_endpoint(&b).display());
+            }
             println!("Guest crash: {}", c.hardware.guest_crash.label());
             println!("Random:      {}", if c.hardware.rng { "virtio-rng" } else { "off" });
             if c.hardware.audio {
@@ -1192,6 +1199,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(action) = a.guest_crash {
                 c.hardware.guest_crash = action;
+            }
+            if let Some(on) = a.vsock {
+                c.hardware.vsock = on;
             }
             if let Some(on) = a.rng {
                 c.hardware.rng = on;

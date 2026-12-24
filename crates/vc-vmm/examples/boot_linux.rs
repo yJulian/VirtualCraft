@@ -71,6 +71,7 @@ fn main() -> anyhow::Result<()> {
             usb_tablet: env("VC_NO_USB").is_none(),
             audio: env("VC_AUDIO").is_some(),
             audio_input: env("VC_AUDIO_INPUT").is_some(),
+            vsock: None,
             guest_crash: None,
             rng: env("VC_NO_RNG").is_none(),
             enlightenments: env("VC_ENLIGHTENMENTS").is_some(),

@@ -60,6 +60,7 @@ use crate::virtio::blk::Block;
 use crate::virtio::fs::Fs;
 use crate::virtio::net::{Net, RxQueue};
 use crate::virtio::rng::Rng;
+use crate::virtio::vsock::{Hub, Vsock};
 use crate::virtio::VirtioPci;
 
 /// Framebuffer location for direct kernel boot (mapped as RAM).
@@ -154,6 +155,8 @@ pub struct VmSpec {
     pub balloon: Option<bool>,
     /// virtio-rng fed by the host's random source.
     pub rng: bool,
+    /// virtio-vsock, connected with the clients of this hub.
+    pub vsock: Option<Arc<Hub>>,
     /// pvpanic device: what to do when the guest crashes (`None`: no device).
     pub guest_crash: Option<GuestCrashSpec>,
     /// Hyper-V enlightenments (paravirtual clock, timers, APIC assist) where
@@ -256,6 +259,7 @@ pub(crate) const SLOT_BALLOON: u8 = 0x15;
 /// further functions of the PIIX3, which every VM has as 00:01.0: they exist
 /// without the balloon or any other device and move nothing.
 pub(crate) const DEVFN_RNG: u8 = (1 << 3) | 4;
+pub(crate) const DEVFN_VSOCK: u8 = (1 << 3) | 6;
 /// NVMe controllers occupy the slots below the AHCI function.
 const SLOT_FIRST_NVME: u8 = 0x18;
 const MAX_NVME: usize = (SLOT_AHCI - SLOT_FIRST_NVME) as usize;
@@ -354,6 +358,7 @@ pub struct Vm {
     /// Media slots of the CD/DVD drives (see `change_media`).
     cd_media: Vec<crate::ata::MediaSlot>,
     balloon: Option<BalloonHandle>,
+    vsock: Option<(Arc<Hub>, Arc<Mutex<VirtioPci>>)>,
     mic: Option<crate::audio_in::MicControl>,
 }
 
@@ -721,6 +726,16 @@ impl Vm {
             );
             slots.push(PciSlot { devfn: DEVFN_RNG, dev: Arc::new(Mutex::new(transport)) });
         }
+        let vsock = spec.vsock.clone().map(|hub| {
+            let transport = Arc::new(Mutex::new(VirtioPci::new(
+                Box::new(Vsock::new(hub.clone())),
+                mem.clone(),
+                hv.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(DEVFN_VSOCK >> 3, 0))),
+            )));
+            slots.push(PciSlot { devfn: DEVFN_VSOCK, dev: transport.clone() });
+            (hub, transport)
+        });
         let pci_bus = PciBus::new(slots);
         bus.add_pio(pci::CONFIG_ADDRESS_PORT, 8, Arc::new(Mutex::new(PciConfigPorts::new(
             pci_bus.clone(),
@@ -934,6 +949,7 @@ impl Vm {
             threads: Mutex::new(Vec::new()),
             cd_media,
             balloon,
+            vsock,
             mic,
         }))
     }
@@ -983,6 +999,10 @@ impl Vm {
 
     /// Starts all vCPU threads.
     pub fn start(&self) -> Result<()> {
+        // Not earlier: a restored state would be changed while it is loaded.
+        if let Some((hub, transport)) = &self.vsock {
+            hub.attach(transport);
+        }
         let mut threads = self.threads.lock().unwrap();
         self.shared.control.state.lock().unwrap().alive = self.shared.cpus;
         for vp in 0..self.shared.cpus {
@@ -1013,6 +1033,9 @@ impl Vm {
         let threads: Vec<_> = std::mem::take(&mut *self.threads.lock().unwrap());
         for t in threads {
             let _ = t.join();
+        }
+        if let Some((hub, _)) = &self.vsock {
+            hub.detach();
         }
         // Writes the guest issued before it stopped reach the images.
         self.drain_disks();

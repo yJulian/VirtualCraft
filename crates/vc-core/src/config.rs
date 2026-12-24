@@ -806,6 +806,10 @@ pub struct Hardware {
     /// VMs saved before it existed, on for new ones.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rng: bool,
+    /// virtio-vsock (native VMM): connections between programs on the host and
+    /// in the guest without a network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vsock: bool,
     /// What happens when the guest system crashes (native VMM, pvpanic device).
     #[serde(default, skip_serializing_if = "is_default_guest_crash")]
     pub guest_crash: GuestCrashAction,
@@ -852,6 +856,7 @@ impl Default for Hardware {
             balloon_auto: false,
             balloon_min_mib: 0,
             rng: true,
+            vsock: false,
             guest_crash: GuestCrashAction::default(),
             enlightenments: false,
         }

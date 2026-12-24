@@ -16,6 +16,7 @@ the development tools. For an overview see the [README](../README.md).
     - [Guest clock after a restore or a pause](#guest-clock-after-a-restore-or-a-pause)
     - [Random numbers (virtio-rng)](#random-numbers-virtio-rng)
     - [Guest crashes (pvpanic)](#guest-crashes-pvpanic)
+    - [Host-guest connections (virtio-vsock)](#host-guest-connections-virtio-vsock)
   - [Hypervisor layer (`vc_vmm::hv`)](#hypervisor-layer-vc_vmmhv)
     - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
@@ -147,6 +148,7 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X). AHCI, NVMe and virtio-blk requests run on one I/O thread per disk (`blkio.rs`): the vCPU only queues them, the thread does image I/O and DMA in submission order (flush/FUA and overlapping writes keep their order) and raises the completion interrupt; NVMe and virtio-blk keep as many requests in flight as their queues hold. Pausing (live snapshots, differencing-disk switch) first drains every queue. IDE stays synchronous. Discard: ATA DATA SET MANAGEMENT/TRIM, NVMe Dataset Management (deallocate) and Write Zeroes (DEAC), virtio-blk `DISCARD`/`WRITE_ZEROES`; discarded ranges read as zeros (advertised as such). VHDX releases whole payload blocks (`PAYLOAD_BLOCK_ZERO`, which in a differencing disk hides the parent; the space is reused for new blocks after the next flush) and zeroes partial ones; RAW punches holes (sparse file: `FSCTL_SET_ZERO_DATA` on Windows, `fallocate(PUNCH_HOLE)` on Linux), else writes zeros |
 | Network | virtio-net with multiqueue (one queue pair per vCPU up to 8, MSI-X vector per queue, control queue with RX filter; single-queue drivers see a one-pair device) or e1000. Modes: built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP/UDP port forwards; bridged via Npcap; **internal** and **host-only** VM-to-VM networks (see below) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window) or VMware SVGA II (`--video vmware`: Linux `vmwgfx` with screen targets and hardware cursor; the open-vm-tools of Fedora/Ubuntu adapt the guest resolution to the window via GuestRPC; Windows gets the same with the Guest Additions in `guest/windows`: display driver `vcdisp` + agent `vc-agent`; up to 4 monitors (`--monitors`, `display.monitors`: screen targets for `vmwgfx`, screen objects in the video memory, layout sent as GuestRPC display topology so open-vm-tools switches the extra monitors on; one tab per monitor in the GUI, VNC shows the first; `vcdisp` drives only the first); under UEFI the firmware screen is a ramfb; experimental `--accel3d`: SVGA3D DX10 contexts rendered with Direct3D 11 on the host GPU, see [graphics-plan.md](graphics-plan.md)), shared-memory display with dirty tracking, linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
+| Host-guest | virtio-balloon, virtio-rng (`virtio/rng.rs`), pvpanic (`devices/pvpanic.rs`), virtio-vsock (`virtio/vsock.rs`, off by default); see the sections below |
 | TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json` |
 | Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC – in the hypervisor's own format, see `HvVm::save_cpu`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
@@ -268,6 +270,54 @@ dump. A crash is written to the log, to `query-status` (`guest-crash`, until the
 `.runtime/guest-crash.json`, which GUI and CLI (`list`, `info`) read. The file stays until the next start, so a crash is
 also visible after the VM rebooted or was powered off. Live snapshots from before the device still restore; the
 guest finds it at its next boot.
+
+#### Host-guest connections (virtio-vsock)
+
+Stream connections between programs on the host and in the guest without a network
+(`virtio/vsock.rs`, 00:01.6). Off by default: `[hardware] vsock`, `virtualcraft-cli set <vm> --vsock on`,
+Settings > Hardware. In the guest it is the ordinary `AF_VSOCK`: the guest has CID 3, the host CID 2. Linux has the
+driver built in; Windows needs `viosock` from virtio-win (**not tested in a Windows guest**).
+
+While the VM runs, the host has one endpoint per VM (`virtualcraft-cli info <vm>` prints it):
+
+| Host | Endpoint | Access |
+|---|---|---|
+| Windows | named pipe `\\.\pipe\virtualcraft-<VM id>-vsock` | the user who runs the VM (DACL); no remote clients; a VM does not use a pipe name that already exists |
+| Linux | Unix socket `$XDG_RUNTIME_DIR/virtualcraft/<VM id>.vsock`, without that variable `<bundle>/.runtime/vsock.sock` | mode 0600 in a 0700 folder, and the client's user ID is checked (root is let in) |
+
+A program opens the endpoint once per connection and sends one line, ended by `\n`, with a decimal port:
+
+| Line | Meaning | Answer |
+|---|---|---|
+| `CONNECT <port>` | connect to a program that listens in the guest | `OK <host port>`, or `ERR <reason>` and the end (`ERR refused`; after 10 s `ERR the guest does not answer`) |
+| `ACCEPT <port>` | wait for **one** connection of the guest to this port (below 0x40000000) | `OK <guest port>` once it is there; there is no time limit |
+
+After `OK ...\n` the stream carries the connection's data and nothing else.
+
+```bash
+# In the guest:          socat VSOCK-LISTEN:5000,fork EXEC:/bin/cat
+# On a Linux host:
+(echo "CONNECT 5000"; cat) | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/virtualcraft/<VM id>.vsock
+```
+
+* A server on the host keeps a few `ACCEPT`s pending and sends a new one for each that was answered; a guest that
+  finds none is refused. Closing the stream withdraws an `ACCEPT`. Pending ones survive a reboot of the guest.
+* Data sent after an `ACCEPT` line before its answer goes to whoever connects.
+* Either side can end only its sending direction; closing ends both. On a Unix socket that is `shutdown`, on a named
+  pipe an empty message (a write of zero bytes, read as zero bytes; the convention of `go-winio` and Docker). A Windows
+  program that waits for this end has to switch its handle to `PIPE_READMODE_MESSAGE` (`ERROR_MORE_DATA` then only means
+  that the rest follows); for all others the message boundaries mean nothing.
+* Windows programs that read and write at the same time have to open the pipe with `FILE_FLAG_OVERLAPPED`.
+* At most 128 clients per VM; further ones are closed at once.
+
+**Live snapshots.** Connections cannot be part of a snapshot, because their other ends are programs of the host. The
+running VM keeps its connections while one is taken. A restored guest gets the transport reset event: its old
+connections end with `ECONNRESET`, listening sockets go on and new connections work at once.
+
+**The guest is not trusted.** Per connection it has 256 KiB of credit, and more than that ends the connection.
+Lengths are checked against the buffers before anything is copied, packets are limited to 64 KiB, answers to 1024
+waiting ones, and packets with foreign addresses are dropped or refused. A program on the host still has to treat
+what it reads as input from the guest.
 
 ### Hypervisor layer (`vc_vmm::hv`)
 

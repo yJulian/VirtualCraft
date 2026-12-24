@@ -132,9 +132,9 @@ impl DiskImage for DiskSlot {
 /// the guest never saw them and looks for them at its next boot. (The other
 /// way round, a missing device, is a hardware change.)
 fn may_be_added(device: &str) -> bool {
-    use crate::vm::{DEVFN_RNG, SLOT_BALLOON};
+    use crate::vm::{DEVFN_RNG, DEVFN_VSOCK, SLOT_BALLOON};
     device == format!("pio:{PVPANIC_PORT:x}")
-        || [SLOT_BALLOON << 3, DEVFN_RNG].iter().any(|devfn| device == format!("pci:{devfn:x}"))
+        || [SLOT_BALLOON << 3, DEVFN_RNG, DEVFN_VSOCK].iter().any(|devfn| device == format!("pci:{devfn:x}"))
 }
 
 /// Takes such devices out of the description of this machine.
@@ -381,7 +381,7 @@ mod tests {
     #[test]
     fn states_from_before_a_device_still_fit() {
         let saved = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20"] });
-        let mut now = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20", "pci:a8", "pci:c", "pio:505"] });
+        let mut now = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20", "pci:a8", "pci:c", "pci:e", "pio:505"] });
         forget_added_devices(&saved, &mut now);
         assert_eq!(saved, now);
         // Known to the state: compared as before.
