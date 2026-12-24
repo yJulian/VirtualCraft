@@ -1,0 +1,485 @@
+//! VM operations shared by the CLI and the local API: creating a VM,
+//! changing its settings and deleting it. Both frontends call these, so the
+//! checks (powered-off requirement, CPU pinning, VNC rules …) are the same.
+//!
+//! Warnings that the CLI prints to stderr are returned as `notes` instead.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use vc_core::{
+    runtime, BackendKind, CpuModel, CpuPinning, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, HostShutdown,
+    Library, NetworkMode, OsType, PortForward, VideoAdapter, VmBundle, VmConfig,
+};
+
+use crate::Backends;
+
+/// Fails if the VM has a running process.
+pub fn ensure_stopped(vm: &VmBundle) -> Result<()> {
+    if runtime::state(vm).is_active() {
+        bail!("“{}” is running – stop it first", vm.config.name);
+    }
+    Ok(())
+}
+
+fn absolute(p: &Path) -> Result<PathBuf> {
+    Ok(std::path::absolute(p)?)
+}
+
+/// The Hyper-V backend is deprecated and only runs VMs with GPU partitioning.
+pub fn hyperv_deprecation_note(c: &VmConfig) -> Option<String> {
+    (c.backend.kind == BackendKind::HyperV).then(|| {
+        if c.hardware.gpu == GpuMode::Partition {
+            "Note: the Hyper-V backend is deprecated; --gpu partition alone selects it (--backend auto)".to_string()
+        } else {
+            format!("Warning: {}", crate::HYPERV_DEPRECATED)
+        }
+    })
+}
+
+/// CPU pinning must fit the vCPUs and this host; a CPU model this host
+/// lacks is only a note (the VM may move to another host).
+pub fn check_cpu_settings(cfg: &VmConfig, notes: &mut Vec<String>) -> Result<()> {
+    if let Err(e) = cfg.hardware.cpu_pinning.validate(cfg.hardware.cpus, crate::host_cpu_count()) {
+        bail!("CPU pinning: {e}");
+    }
+    if let Ok(models) = crate::cpu_models() {
+        if let Some((_, missing)) = models.iter().find(|(m, missing)| *m == cfg.hardware.cpu_model && !missing.is_empty()) {
+            notes.push(format!(
+                "warning: this host cannot run CPU model {} (lacks {})",
+                cfg.hardware.cpu_model.id(),
+                missing.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copies `src` into the bundle's `dir` folder and returns the relative path.
+pub fn copy_into_bundle(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
+    let name = src.file_name().context("invalid file name")?;
+    let target_dir = bundle.root.join(dir);
+    std::fs::create_dir_all(&target_dir)?;
+    let target = target_dir.join(name);
+    if target.exists() {
+        bail!("{} already exists", target.display());
+    }
+    std::fs::copy(src, &target).with_context(|| format!("copy {}", src.display()))?;
+    Ok(bundle.relativize(&target))
+}
+
+/// What a new VM is made of. Unset fields keep the defaults of
+/// [`VmConfig::new`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CreateSpec {
+    pub name: String,
+    pub os: OsType,
+    pub cpus: Option<u32>,
+    pub cpu_model: Option<CpuModel>,
+    pub cpu_pinning: Option<CpuPinning>,
+    pub memory_mib: Option<u64>,
+    /// Size of the new disk in bytes (`None`: 16 GiB, 0: no disk).
+    pub disk_size: Option<u64>,
+    pub disk_format: Option<DiskFormat>,
+    pub iso: Option<PathBuf>,
+    pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
+    pub cmdline: Option<String>,
+    pub firmware: Option<Firmware>,
+    pub headless: bool,
+    pub backend: BackendKind,
+    pub gpu: Option<GpuMode>,
+    pub video: Option<VideoAdapter>,
+    pub accel3d: bool,
+    pub monitors: Option<u32>,
+    pub tpm: Option<bool>,
+    pub network: Option<NetworkMode>,
+    pub network_name: Option<String>,
+    pub forwards: Vec<PortForward>,
+    // CLI-only (not part of the API):
+    /// Attach an existing disk image instead of creating a disk.
+    #[serde(skip)]
+    pub attach: Option<PathBuf>,
+    /// Copy the attached image into the bundle.
+    #[serde(skip)]
+    pub copy: bool,
+    /// Copy kernel and initrd into the bundle.
+    #[serde(skip)]
+    pub copy_boot: bool,
+    /// Target directory (default: the library's VM directory).
+    #[serde(skip)]
+    pub dir: Option<PathBuf>,
+}
+
+/// Creates a VM in the library. Returns the bundle and notes to show.
+pub fn create_vm(lib: &mut Library, backends: &Backends, a: &CreateSpec) -> Result<(VmBundle, Vec<String>)> {
+    let mut notes = Vec::new();
+    let mut cfg = VmConfig::new(&a.name, a.os);
+    if let Some(c) = a.cpus {
+        if !(1..=vc_core::config::MAX_CPUS).contains(&c) {
+            bail!("cpus must be between 1 and {}", vc_core::config::MAX_CPUS);
+        }
+        cfg.hardware.cpus = c;
+    }
+    if let Some(m) = a.memory_mib {
+        cfg.hardware.memory_mib = m;
+    }
+    if let Some(f) = a.firmware {
+        cfg.hardware.firmware = f;
+    }
+    if a.headless {
+        cfg.display.mode = DisplayMode::Headless;
+    }
+    cfg.backend.kind = a.backend;
+    if let Some(g) = a.gpu {
+        cfg.hardware.gpu = g;
+    }
+    notes.extend(hyperv_deprecation_note(&cfg));
+    if let Some(m) = a.cpu_model {
+        cfg.hardware.cpu_model = m;
+    }
+    if let Some(p) = &a.cpu_pinning {
+        cfg.hardware.cpu_pinning = p.clone();
+    }
+    check_cpu_settings(&cfg, &mut notes)?;
+    if let Some(v) = a.video {
+        cfg.display.adapter = v;
+    }
+    cfg.display.accel3d = a.accel3d;
+    if let Some(n) = a.monitors {
+        if !(1..=4).contains(&n) {
+            bail!("monitors must be between 1 and 4");
+        }
+        cfg.display.monitors = n;
+    }
+    if let Some(t) = a.tpm {
+        cfg.hardware.tpm = t;
+    }
+    if let Some(n) = a.network {
+        cfg.network.mode = n;
+    }
+    if let Some(name) = &a.network_name {
+        cfg.network.name = Some(name.trim().to_string());
+    }
+    if let Some(problem) = cfg.network.name_problem() {
+        bail!("{problem} (network name)");
+    }
+    cfg.network.forwards.extend(a.forwards.iter().copied());
+    cfg.boot.iso = a.iso.as_deref().map(absolute).transpose()?;
+    if cfg.boot.iso.is_some() {
+        cfg.boot.order = vc_core::BootOrder::CdromFirst;
+    }
+    cfg.boot.cmdline = a.cmdline.clone().unwrap_or_default();
+    let dir = a.dir.clone().unwrap_or_else(|| lib.vm_dir());
+    let mut bundle = VmBundle::create(&dir, cfg)?;
+
+    let setup = (|| -> Result<()> {
+        for (src, slot) in [(&a.kernel, 0), (&a.initrd, 1)] {
+            if let Some(src) = src {
+                let p = if a.copy_boot { copy_into_bundle(&bundle, src, "boot")? } else { absolute(src)? };
+                if slot == 0 {
+                    bundle.config.boot.kernel = Some(p);
+                } else {
+                    bundle.config.boot.initrd = Some(p);
+                }
+            }
+        }
+        let interface = bundle.config.default_disk_interface();
+        if let Some(image) = &a.attach {
+            let format = DiskFormat::from_path(image).unwrap_or(DiskFormat::Raw);
+            let file = if a.copy { copy_into_bundle(&bundle, image, "disks")? } else { absolute(image)? };
+            bundle.config.disks.push(Disk { file, format, interface, readonly: false, cdrom: false });
+        } else {
+            let format = a.disk_format.unwrap_or(DiskFormat::Vhdx);
+            let size = a.disk_size.unwrap_or(16 << 30);
+            if size > 0 {
+                let rel = bundle.next_disk_path(format);
+                backends.create_disk(&bundle.resolve(&rel), format, size)?;
+                bundle.config.disks.push(Disk { file: rel, format, interface, readonly: false, cdrom: false });
+            }
+        }
+        bundle.save()?;
+        lib.add(&bundle.root)
+    })();
+    if let Err(e) = setup {
+        let _ = std::fs::remove_dir_all(&bundle.root);
+        return Err(e);
+    }
+    Ok((bundle, notes))
+}
+
+/// Settings to change; unset fields stay as they are.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VmPatch {
+    pub name: Option<String>,
+    pub cpus: Option<u32>,
+    pub cpu_model: Option<CpuModel>,
+    pub cpu_pinning: Option<CpuPinning>,
+    pub memory_mib: Option<u64>,
+    pub iso: Option<PathBuf>,
+    pub no_iso: bool,
+    pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
+    pub cmdline: Option<String>,
+    pub backend: Option<BackendKind>,
+    pub gpu: Option<GpuMode>,
+    pub video: Option<VideoAdapter>,
+    pub accel3d: Option<bool>,
+    pub monitors: Option<u32>,
+    pub tpm: Option<bool>,
+    pub audio_input: Option<bool>,
+    pub enlightenments: Option<bool>,
+    pub secure_boot: Option<bool>,
+    pub balloon: Option<bool>,
+    pub balloon_auto: Option<bool>,
+    pub balloon_min_mib: Option<u32>,
+    pub headless: bool,
+    pub graphical: bool,
+    pub network: Option<NetworkMode>,
+    pub network_name: Option<String>,
+    pub vnc: Option<bool>,
+    pub vnc_listen: Option<String>,
+    pub vnc_port: Option<u16>,
+    /// Write-only: never part of any output.
+    pub vnc_password: Option<String>,
+    pub group: Option<String>,
+    /// Comma separated, replacing the current tags.
+    pub tag: Option<String>,
+    pub autostart: Option<bool>,
+    pub autostart_delay: Option<u32>,
+    pub autostart_order: Option<i32>,
+    pub on_host_shutdown: Option<HostShutdown>,
+    pub auto_snapshot: Option<bool>,
+    pub auto_snapshot_hours: Option<u32>,
+    pub auto_snapshot_keep: Option<u32>,
+}
+
+impl VmPatch {
+    /// Only labels and policies, nothing that needs a powered-off VM.
+    pub fn only_management(&self) -> bool {
+        self.name.is_none()
+            && self.cpus.is_none()
+            && self.cpu_model.is_none()
+            && self.cpu_pinning.is_none()
+            && self.memory_mib.is_none()
+            && self.iso.is_none()
+            && !self.no_iso
+            && self.kernel.is_none()
+            && self.initrd.is_none()
+            && self.cmdline.is_none()
+            && self.backend.is_none()
+            && self.gpu.is_none()
+            && self.video.is_none()
+            && self.accel3d.is_none()
+            && self.monitors.is_none()
+            && self.tpm.is_none()
+            && self.audio_input.is_none()
+            && self.secure_boot.is_none()
+            && self.enlightenments.is_none()
+            && self.balloon.is_none()
+            && self.balloon_auto.is_none()
+            && self.balloon_min_mib.is_none()
+            && self.vnc.is_none()
+            && self.vnc_listen.is_none()
+            && self.vnc_port.is_none()
+            && self.vnc_password.is_none()
+            && !self.headless
+            && !self.graphical
+            && self.network.is_none()
+            && self.network_name.is_none()
+    }
+}
+
+/// What [`apply_patch`] has to tell the caller.
+#[derive(Debug, Default)]
+pub struct PatchOutcome {
+    pub notes: Vec<String>,
+    /// Set when VNC was enabled without a password and one was generated.
+    /// A secret: the CLI shows it, the API never does.
+    pub generated_vnc_password: Option<String>,
+    /// The sign-in entry could not be updated after an autostart change.
+    pub autostart_warning: Option<String>,
+}
+
+/// Applies `a` to the VM, saves it and updates the library's groups.
+pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<PatchOutcome> {
+    if !a.only_management() {
+        ensure_stopped(b)?;
+    }
+    let mut out = PatchOutcome::default();
+    // Work on a copy so that a rejected change leaves the VM untouched.
+    let mut bundle = b.clone();
+    let c = &mut bundle.config;
+    if let Some(g) = &a.group {
+        let g = g.trim();
+        let known = lib.groups();
+        // Keeps the spelling of an existing group; a new one is added to the list.
+        c.group = (!g.is_empty()).then(|| known.iter().find(|k| k.eq_ignore_ascii_case(g)).cloned().unwrap_or_else(|| g.to_string()));
+    }
+    if let Some(t) = &a.tag {
+        c.tags = vc_core::parse_tags(t);
+    }
+    if let Some(v) = a.autostart {
+        c.startup.autostart = v;
+    }
+    if let Some(v) = a.autostart_delay {
+        c.startup.delay_secs = v;
+    }
+    if let Some(v) = a.autostart_order {
+        c.startup.order = v;
+    }
+    if let Some(v) = a.on_host_shutdown {
+        c.startup.on_host_shutdown = v;
+    }
+    if let Some(v) = a.auto_snapshot {
+        c.auto_snapshot.before_start = v;
+    }
+    if let Some(v) = a.auto_snapshot_hours {
+        c.auto_snapshot.interval_hours = v;
+    }
+    if let Some(v) = a.auto_snapshot_keep {
+        c.auto_snapshot.keep = v;
+    }
+    if let Some(n) = &a.name {
+        c.name = n.clone();
+    }
+    if let Some(v) = a.cpus {
+        if !(1..=vc_core::config::MAX_CPUS).contains(&v) {
+            bail!("cpus must be between 1 and {}", vc_core::config::MAX_CPUS);
+        }
+        c.hardware.cpus = v;
+    }
+    if let Some(m) = a.memory_mib {
+        c.hardware.memory_mib = m;
+    }
+    if let Some(iso) = &a.iso {
+        c.boot.iso = Some(absolute(iso)?);
+    }
+    if a.no_iso {
+        c.boot.iso = None;
+    }
+    if let Some(k) = &a.kernel {
+        c.boot.kernel = Some(absolute(k)?);
+    }
+    if let Some(i) = &a.initrd {
+        c.boot.initrd = Some(absolute(i)?);
+    }
+    if let Some(cl) = &a.cmdline {
+        c.boot.cmdline = cl.clone();
+    }
+    if let Some(k) = a.backend {
+        c.backend.kind = k;
+    }
+    if let Some(g) = a.gpu {
+        c.hardware.gpu = g;
+    }
+    if a.backend.is_some() || a.gpu.is_some() {
+        out.notes.extend(hyperv_deprecation_note(c));
+    }
+    if let Some(v) = a.video {
+        c.display.adapter = v;
+    }
+    if let Some(on) = a.accel3d {
+        c.display.accel3d = on;
+    }
+    if let Some(n) = a.monitors {
+        if !(1..=4).contains(&n) {
+            bail!("monitors must be between 1 and 4");
+        }
+        c.display.monitors = n;
+    }
+    if let Some(t) = a.tpm {
+        c.hardware.tpm = t;
+    }
+    if let Some(on) = a.audio_input {
+        c.hardware.audio_input = on;
+    }
+    if let Some(on) = a.enlightenments {
+        c.hardware.enlightenments = on;
+    }
+    if let Some(m) = a.cpu_model {
+        c.hardware.cpu_model = m;
+    }
+    if let Some(p) = &a.cpu_pinning {
+        c.hardware.cpu_pinning = p.clone();
+    }
+    if a.cpu_model.is_some() || a.cpu_pinning.is_some() || a.cpus.is_some() {
+        check_cpu_settings(c, &mut out.notes)?;
+    }
+    if let Some(on) = a.secure_boot {
+        c.hardware.secure_boot = on;
+        if on && c.hardware.firmware != Firmware::Uefi {
+            bail!("Secure Boot needs UEFI firmware");
+        }
+        if on && c.hardware.firmware == Firmware::Uefi {
+            out.notes.push("note: the UEFI variables are recreated at the next start (boot entries reset)".into());
+        }
+    }
+    if let Some(on) = a.balloon {
+        c.hardware.balloon = on;
+    }
+    if let Some(on) = a.balloon_auto {
+        c.hardware.balloon_auto = on;
+    }
+    if let Some(m) = a.balloon_min_mib {
+        c.hardware.balloon_min_mib = m;
+    }
+    if a.headless {
+        c.display.mode = DisplayMode::Headless;
+    }
+    if a.graphical {
+        c.display.mode = DisplayMode::Graphical;
+    }
+    if let Some(n) = a.network {
+        c.network.mode = n;
+    }
+    if let Some(name) = &a.network_name {
+        c.network.name = Some(name.trim().to_string()).filter(|n| !n.is_empty());
+    }
+    if let Some(problem) = c.network.name_problem() {
+        bail!("{problem} (network name)");
+    }
+    if let Some(on) = a.vnc {
+        c.vnc.enabled = on;
+    }
+    if let Some(l) = &a.vnc_listen {
+        c.vnc.listen = if l == "127.0.0.1" { String::new() } else { l.clone() };
+    }
+    if let Some(p) = a.vnc_port {
+        c.vnc.port = p;
+    }
+    if let Some(p) = &a.vnc_password {
+        c.vnc.password = p.clone();
+    }
+    if c.vnc.enabled && c.vnc.password.is_empty() && a.vnc_password.is_none() {
+        c.vnc.password = vc_core::Vnc::generate_password();
+        out.generated_vnc_password = Some(c.vnc.password.clone());
+    }
+    if let Some(problem) = c.vnc.problem() {
+        bail!("{problem}");
+    }
+    bundle.save()?;
+    *b = bundle;
+    if let Some(g) = &b.config.group {
+        lib.add_group(g)?;
+    }
+    if a.autostart.is_some() {
+        if let Err(e) = vc_core::autostart::sync(lib) {
+            out.autostart_warning = Some(format!("the sign-in entry could not be updated: {e:#}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Removes a stopped VM from the library, optionally with its files.
+pub fn remove_vm(lib: &mut Library, b: &VmBundle, delete_files: bool) -> Result<()> {
+    ensure_stopped(b)?;
+    lib.remove(&b.root)?;
+    if delete_files {
+        std::fs::remove_dir_all(&b.root)?;
+    }
+    Ok(())
+}

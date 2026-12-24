@@ -4153,10 +4153,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vc-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "uuid",
+ "vc-backends",
+ "vc-core",
+]
+
+[[package]]
 name = "vc-backends"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde",
  "vc-core",
  "vc-disk",
  "vc-hyperv",
@@ -4281,6 +4296,7 @@ dependencies = [
  "clap",
  "crossterm",
  "serde_json",
+ "vc-api",
  "vc-backends",
  "vc-core",
  "vc-disk",
