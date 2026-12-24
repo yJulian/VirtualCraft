@@ -743,7 +743,7 @@ impl App {
                 if ui.button("Power off …").clicked() {
                     pick(ListAction::PowerOff(b.clone()), ui);
                 }
-            } else if ui.button("▶ Start").clicked() {
+            } else if ui.add_enabled(!b.config.template, egui::Button::new("▶ Start")).on_disabled_hover_text("A template cannot be started; make a linked clone").clicked() {
                 pick(ListAction::Start(b.clone()), ui);
             }
             ui.separator();
@@ -777,6 +777,20 @@ impl App {
             if ui.button("Clone …").clicked() {
                 pick(ListAction::Clone(b.clone()), ui);
             }
+            if b.config.template {
+                if ui.add_enabled(!active, egui::Button::new("Template mode off")).clicked() {
+                    pick(ListAction::EndTemplate(b.clone()), ui);
+                }
+            } else if ui
+                .add_enabled(!active && b.config.linked_base.is_none(), egui::Button::new("Make template"))
+                .on_hover_text("Freeze this VM as a template that linked clones build on")
+                .clicked()
+            {
+                pick(ListAction::MakeTemplate(b.clone()), ui);
+            }
+            if b.config.linked_base.is_some() && ui.add_enabled(!active, egui::Button::new("Make independent …")).clicked() {
+                pick(ListAction::MakeFull(b.clone()), ui);
+            }
             if ui.button("Show in folder").clicked() {
                 open_in_file_manager(&b.root);
                 ui.close_menu();
@@ -808,6 +822,21 @@ impl App {
             ListAction::PowerOff(vm) => self.confirm = Some(Confirm::PowerOff { root: vm.root.clone(), name: vm.config.name.clone() }),
             ListAction::Export(vm) => self.export_vm(ctx, vm),
             ListAction::Clone(vm) => self.open_clone(vm),
+            ListAction::MakeTemplate(mut vm) => match vc_core::template::mark(&mut vm) {
+                Ok(()) => self.toast(format!("“{}” is a template now. Create linked clones with “Clone …”.", vm.config.name), false),
+                Err(e) => self.toast(format!("{e:#}"), true),
+            },
+            ListAction::EndTemplate(mut vm) => match vc_core::template::unmark(&mut vm) {
+                Ok(()) => self.toast(format!("“{}” is a normal VM again", vm.config.name), false),
+                Err(e) => self.toast(format!("{e:#}"), true),
+            },
+            ListAction::MakeFull(mut vm) => {
+                let name = vm.config.name.clone();
+                self.spawn(ctx, format!("Make “{name}” independent"), move |p| {
+                    vc_core::template::make_full(&mut vm, &mut |d, t| p.set(d, t))?;
+                    Ok(JobDone::Message(format!("“{name}” no longer depends on its template")))
+                });
+            }
             ListAction::Remove(vm) => {
                 self.confirm = Some(Confirm::Remove { root: vm.root.clone(), name: vm.config.name.clone(), delete_files: false })
             }
@@ -907,7 +936,7 @@ impl App {
             // Power: the one main action first, accent-colored.
             if !active {
                 if ui
-                    .add_enabled_ui(!busy, |ui| chrome::glow_button(ui, "▶  Start", egui::vec2(96.0, 30.0)))
+                    .add_enabled_ui(!busy && !vm.config.template, |ui| chrome::glow_button(ui, "▶  Start", egui::vec2(96.0, 30.0)))
                     .inner
                     .on_hover_text("Start the VM (double-click in the list does the same)")
                     .clicked()
@@ -941,6 +970,25 @@ impl App {
                     if ui.button("Clone …").on_hover_text("Full or linked copy of this VM").clicked() {
                         ui.close_menu();
                         self.open_clone(vm.clone());
+                    }
+                    if vm.config.template {
+                        if ui.add_enabled(!active, egui::Button::new("Template mode off")).clicked() {
+                            ui.close_menu();
+                            self.list_action(ctx, ListAction::EndTemplate(vm.clone()));
+                        }
+                    } else if ui
+                        .add_enabled(!active && vm.config.linked_base.is_none(), egui::Button::new("Make template"))
+                        .on_hover_text("Freeze this VM as a template that linked clones build on")
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.list_action(ctx, ListAction::MakeTemplate(vm.clone()));
+                    }
+                    if vm.config.linked_base.is_some()
+                        && ui.add_enabled(!active, egui::Button::new("Make independent …")).on_hover_text("Copy the data shared with the template into this VM").clicked()
+                    {
+                        ui.close_menu();
+                        self.list_action(ctx, ListAction::MakeFull(vm.clone()));
                     }
                     if ui.button("Show in folder").clicked() {
                         ui.close_menu();
@@ -984,6 +1032,12 @@ impl App {
             }
             for n in self.backends.notes(vm) {
                 banner(ui, chrome::Palette::ACCENT, "ℹ", &n);
+            }
+            if c.template {
+                banner(ui, chrome::Palette::ACCENT, "ℹ", "This VM is a template: it cannot be started or changed, and its disks are write-protected. Linked clones build on it. Use “Clone …” for a new linked clone.");
+            }
+            if let Some(l) = &c.linked_base {
+                banner(ui, chrome::Palette::ACCENT, "ℹ", &format!("Linked clone of the template “{}”: it shares the template's unchanged disk data. “Make independent …” copies that data into this VM.", l.template_name));
             }
             if !c.description.is_empty() {
                 ui.label(RichText::new(&c.description).italics());
@@ -1519,7 +1573,8 @@ impl App {
             if act {
                 match self.confirm.take().unwrap() {
                     Confirm::Remove { root, name, delete_files } => {
-                        let result = self.lib.remove(&root).and_then(|_| {
+                        let guard = VmBundle::open(&root).map_or(Ok(()), |b| if delete_files { vc_core::template::release_for_removal(&b) } else { vc_core::template::guard_removal(&b) });
+                        let result = guard.and_then(|_| self.lib.remove(&root)).and_then(|_| {
                             if delete_files {
                                 std::fs::remove_dir_all(&root)?;
                             }
@@ -1830,6 +1885,11 @@ enum ListAction {
     PowerOff(VmBundle),
     Export(VmBundle),
     Clone(VmBundle),
+    /// Template mode on (the VM must be stopped).
+    MakeTemplate(VmBundle),
+    EndTemplate(VmBundle),
+    /// Copy a linked clone's shared data into its own disks.
+    MakeFull(VmBundle),
     Remove(VmBundle),
     /// Drop a library entry whose bundle is gone.
     Forget(PathBuf),

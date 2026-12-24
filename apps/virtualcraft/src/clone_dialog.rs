@@ -44,7 +44,7 @@ impl CloneDialog {
             .map(|d| format!("{} is {}; linked clones need VHDX disks.", d.file.display(), d.format.label()));
         CloneDialog {
             name: default_clone_name(&source.config.name, &taken),
-            linked: running && no_link.is_none(),
+            linked: (running || source.config.template) && no_link.is_none(),
             pick: None,
             snapshots,
             running,
@@ -59,7 +59,8 @@ impl CloneDialog {
         let frame = egui::Frame::popup(&ctx.style()).inner_margin(20).corner_radius(12.0);
         let resp = egui::Modal::new(egui::Id::new("clone")).frame(frame).show(ctx, |ui| {
             ui.set_width(440.0);
-            ui.label(RichText::new(format!("Clone “{}”", self.source.config.name)).size(17.0).strong());
+            let template = self.source.config.template;
+            ui.label(RichText::new(format!("{} “{}”", if template { "Clone template" } else { "Clone" }, self.source.config.name)).size(17.0).strong());
             ui.add_space(8.0);
             ui.label("Name");
             ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
@@ -77,7 +78,9 @@ impl CloneDialog {
                 }
             });
             ui.add_space(4.0);
-            if self.linked {
+            if self.linked && template {
+                ui.label(RichText::new("Starts instantly: its disks are differencing files on the template's disks, which stay write-protected until the last clone is deleted. It gets its own network identity, EFI variables and TPM.").weak());
+            } else if self.linked {
                 ui.label(
                     RichText::new("Starts instantly and shares the unchanged disk data with a snapshot of the original, which stays until the clone is deleted.")
                         .weak(),
