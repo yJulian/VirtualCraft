@@ -1,5 +1,6 @@
 //! `virtualcraft-cli` – manage, run, pack and transport VirtualCraft VMs.
 
+mod api;
 mod console;
 mod tpm;
 
@@ -9,12 +10,13 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use vc_backends::ops::{self, ensure_stopped};
 use vc_backends::Backends;
 use vc_core::package::{self, PackOptions};
 use vc_core::snapshot;
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
-    runtime, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, HostShutdown, Library, VideoAdapter,
+    runtime, BackendKind, Disk, DiskFormat, Firmware, GpuMode, HostShutdown, Library, VideoAdapter,
     NetworkMode, OsType, VmBundle, VmConfig, VmState, CpuModel, CpuPinning,
 };
 
@@ -207,6 +209,9 @@ enum Command {
     /// Catalog of installation images (Fedora, Ubuntu, Debian, ...)
     #[command(subcommand)]
     Iso(IsoCommand),
+    /// Local API for scripts and tools (JSON-RPC over a named pipe or Unix socket)
+    #[command(subcommand)]
+    Api(api::ApiCommand),
     /// Removes a VM from the library
     Remove {
         vm: String,
@@ -432,43 +437,6 @@ struct SetArgs {
     auto_snapshot_keep: Option<u32>,
 }
 
-impl SetArgs {
-    /// Only labels and policies, nothing that needs a powered-off VM.
-    fn only_management(&self) -> bool {
-        self.name.is_none()
-            && self.cpus.is_none()
-            && self.cpu_model.is_none()
-            && self.cpu_pinning.is_none()
-            && self.nested.is_none()
-            && self.memory.is_none()
-            && self.iso.is_none()
-            && !self.no_iso
-            && self.kernel.is_none()
-            && self.initrd.is_none()
-            && self.cmdline.is_none()
-            && self.backend.is_none()
-            && self.gpu.is_none()
-            && self.video.is_none()
-            && self.accel3d.is_none()
-            && self.monitors.is_none()
-            && self.tpm.is_none()
-            && self.audio_input.is_none()
-            && self.secure_boot.is_none()
-            && self.enlightenments.is_none()
-            && self.balloon.is_none()
-            && self.balloon_auto.is_none()
-            && self.balloon_min.is_none()
-            && self.vnc.is_none()
-            && self.vnc_listen.is_none()
-            && self.vnc_port.is_none()
-            && self.vnc_password.is_none()
-            && !self.headless
-            && !self.graphical
-            && self.network.is_none()
-            && self.network_name.is_none()
-    }
-}
-
 #[derive(Subcommand)]
 enum GroupCommand {
     /// Lists the groups with their VMs
@@ -646,29 +614,6 @@ enum SnapshotCommand {
 }
 
 /// "on"/"off" (also true/false, yes/no, 1/0) for switches.
-/// CPU pinning must fit the vCPUs and this host; a CPU model this host
-/// lacks is only a warning (the VM may move to another host).
-fn check_cpu_settings(cfg: &VmConfig) -> Result<()> {
-    if let Err(e) = cfg.hardware.cpu_pinning.validate(cfg.hardware.cpus, vc_backends::host_cpu_count()) {
-        bail!("CPU pinning: {e}");
-    }
-    if let Ok(models) = vc_backends::cpu_models() {
-        if let Some((_, missing)) = models.iter().find(|(m, missing)| *m == cfg.hardware.cpu_model && !missing.is_empty()) {
-            eprintln!(
-                "warning: this host cannot run CPU model {} (lacks {})",
-                cfg.hardware.cpu_model.id(),
-                missing.join(", ")
-            );
-        }
-    }
-    if cfg.hardware.nested {
-        if let Err(e) = vc_backends::nested_support() {
-            eprintln!("warning: nested virtualization is not possible on this host: {e}");
-        }
-    }
-    Ok(())
-}
-
 fn parse_on_off(s: &str) -> Result<bool, String> {
     match s.to_ascii_lowercase().as_str() {
         "on" | "true" | "yes" | "1" => Ok(true),
@@ -712,22 +657,10 @@ fn progress_printer(label: &str) -> impl FnMut(u64, u64) + '_ {
     }
 }
 
-/// The Hyper-V backend is deprecated and only runs VMs with GPU partitioning.
-fn warn_hyperv_deprecated(c: &VmConfig) {
-    if c.backend.kind == BackendKind::HyperV {
-        if c.hardware.gpu == GpuMode::Partition {
-            eprintln!("Note: the Hyper-V backend is deprecated; --gpu partition alone selects it (--backend auto)");
-        } else {
-            eprintln!("Warning: {}", vc_backends::HYPERV_DEPRECATED);
-        }
+fn print_notes(notes: &[String]) {
+    for n in notes {
+        eprintln!("{n}");
     }
-}
-
-fn ensure_stopped(vm: &VmBundle) -> Result<()> {
-    if runtime::state(vm).is_active() {
-        bail!("“{}” is running – stop it first", vm.config.name);
-    }
-    Ok(())
 }
 
 fn encrypted_tpm(vm: &VmBundle) -> bool {
@@ -736,16 +669,8 @@ fn encrypted_tpm(vm: &VmBundle) -> bool {
 
 /// Copies `src` into the bundle's `dir` folder and returns the relative path.
 fn copy_into_bundle(bundle: &VmBundle, src: &Path, dir: &str) -> Result<PathBuf> {
-    let name = src.file_name().context("invalid file name")?;
-    let target_dir = bundle.root.join(dir);
-    std::fs::create_dir_all(&target_dir)?;
-    let target = target_dir.join(name);
-    if target.exists() {
-        bail!("{} already exists", target.display());
-    }
     eprintln!("Copying {} …", src.display());
-    std::fs::copy(src, &target).with_context(|| format!("copy {}", src.display()))?;
-    Ok(bundle.relativize(&target))
+    ops::copy_into_bundle(bundle, src, dir)
 }
 
 fn absolute(p: &Path) -> Result<PathBuf> {
@@ -917,96 +842,38 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Command::Create(a) => {
-            let mut cfg = VmConfig::new(&a.name, a.os);
-            if let Some(c) = a.cpus {
-                cfg.hardware.cpus = c;
-            }
-            if let Some(m) = &a.memory {
-                cfg.hardware.memory_mib = parse_memory_mib(m)?;
-            }
-            if let Some(f) = a.firmware {
-                cfg.hardware.firmware = f;
-            }
-            if a.headless {
-                cfg.display.mode = DisplayMode::Headless;
-            }
-            cfg.backend.kind = a.backend;
-            if let Some(g) = a.gpu {
-                cfg.hardware.gpu = g;
-            }
-            warn_hyperv_deprecated(&cfg);
-            if let Some(m) = a.cpu_model {
-                cfg.hardware.cpu_model = m;
-            }
-            if let Some(p) = &a.cpu_pinning {
-                cfg.hardware.cpu_pinning = p.clone();
-            }
-            cfg.hardware.nested = a.nested;
-            check_cpu_settings(&cfg)?;
-            if let Some(v) = a.video {
-                cfg.display.adapter = v;
-            }
-            cfg.display.accel3d = a.accel3d;
-            if let Some(n) = a.monitors {
-                cfg.display.monitors = n;
-            }
-            if a.tpm || a.no_tpm {
-                cfg.hardware.tpm = a.tpm;
-            }
-            if a.no_network {
-                cfg.network.mode = NetworkMode::None;
-            }
-            if let Some(n) = a.network {
-                cfg.network.mode = n;
-            }
-            if let Some(name) = &a.network_name {
-                cfg.network.name = Some(name.trim().to_string());
-            }
-            if let Some(problem) = cfg.network.name_problem() {
-                bail!("{problem} (--network-name)");
-            }
-            for f in &a.forward {
-                cfg.network.forwards.push(parse_forward(f)?);
-            }
-            cfg.boot.iso = a.iso.as_deref().map(absolute).transpose()?;
-            if cfg.boot.iso.is_some() {
-                cfg.boot.order = vc_core::BootOrder::CdromFirst;
-            }
-            cfg.boot.cmdline = a.cmdline.clone().unwrap_or_default();
-            let dir = a.dir.clone().unwrap_or_else(|| lib.vm_dir());
-            let mut bundle = VmBundle::create(&dir, cfg)?;
-
-            let setup = (|| -> Result<()> {
-                for (src, slot) in [(&a.kernel, 0), (&a.initrd, 1)] {
-                    if let Some(src) = src {
-                        let p = if a.copy_boot { copy_into_bundle(&bundle, src, "boot")? } else { absolute(src)? };
-                        if slot == 0 {
-                            bundle.config.boot.kernel = Some(p);
-                        } else {
-                            bundle.config.boot.initrd = Some(p);
-                        }
-                    }
-                }
-                let interface = bundle.config.default_disk_interface();
-                if let Some(image) = &a.attach {
-                    let format = DiskFormat::from_path(image).unwrap_or(DiskFormat::Raw);
-                    let file = if a.copy { copy_into_bundle(&bundle, image, "disks")? } else { absolute(image)? };
-                    bundle.config.disks.push(Disk { file, format, interface, readonly: false, cdrom: false });
-                } else {
-                    let size = parse_size(&a.disk_size).map_err(anyhow::Error::msg)?;
-                    if size > 0 {
-                        let rel = bundle.next_disk_path(a.disk_format);
-                        backends.create_disk(&bundle.resolve(&rel), a.disk_format, size)?;
-                        bundle.config.disks.push(Disk { file: rel, format: a.disk_format, interface, readonly: false, cdrom: false });
-                    }
-                }
-                bundle.save()?;
-                lib.add(&bundle.root)
-            })();
-            if let Err(e) = setup {
-                let _ = std::fs::remove_dir_all(&bundle.root);
-                return Err(e);
-            }
+            let spec = ops::CreateSpec {
+                name: a.name,
+                os: a.os,
+                cpus: a.cpus,
+                cpu_model: a.cpu_model,
+                cpu_pinning: a.cpu_pinning,
+                nested: a.nested,
+                memory_mib: a.memory.as_deref().map(parse_memory_mib).transpose()?,
+                disk_size: Some(parse_size(&a.disk_size).map_err(anyhow::Error::msg)?),
+                disk_format: Some(a.disk_format),
+                iso: a.iso,
+                kernel: a.kernel,
+                initrd: a.initrd,
+                cmdline: a.cmdline,
+                firmware: a.firmware,
+                headless: a.headless,
+                backend: a.backend,
+                gpu: a.gpu,
+                video: a.video,
+                accel3d: a.accel3d,
+                monitors: a.monitors,
+                tpm: (a.tpm || a.no_tpm).then_some(a.tpm),
+                network: if a.no_network { Some(NetworkMode::None) } else { a.network },
+                network_name: a.network_name,
+                forwards: a.forward.iter().map(|f| parse_forward(f)).collect::<Result<_>>()?,
+                attach: a.attach,
+                copy: a.copy,
+                copy_boot: a.copy_boot,
+                dir: a.dir,
+            };
+            let (bundle, notes) = ops::create_vm(&mut lib, &backends, &spec)?;
+            print_notes(&notes);
             println!("VM “{}” created: {}", bundle.config.name, bundle.root.display());
         }
 
@@ -1120,164 +987,60 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::Set(a) => {
             let mut b = lib.find(&a.vm)?;
-            if !a.only_management() {
-                ensure_stopped(&b)?;
-            }
-            let c = &mut b.config;
-            if let Some(g) = &a.group {
-                let g = g.trim();
-                let known = lib.groups();
-                // Keeps the spelling of an existing group; a new one is added to the list.
-                c.group = (!g.is_empty()).then(|| known.iter().find(|k| k.eq_ignore_ascii_case(g)).cloned().unwrap_or_else(|| g.to_string()));
-            }
-            if let Some(t) = &a.tag {
-                c.tags = vc_core::parse_tags(t);
-            }
-            if let Some(v) = a.autostart {
-                c.startup.autostart = v;
-            }
-            if let Some(v) = a.autostart_delay {
-                c.startup.delay_secs = v;
-            }
-            if let Some(v) = a.autostart_order {
-                c.startup.order = v;
-            }
-            if let Some(v) = a.on_host_shutdown {
-                c.startup.on_host_shutdown = v;
-            }
-            if let Some(v) = a.auto_snapshot {
-                c.auto_snapshot.before_start = v;
-            }
-            if let Some(v) = a.auto_snapshot_hours {
-                c.auto_snapshot.interval_hours = v;
-            }
-            if let Some(v) = a.auto_snapshot_keep {
-                c.auto_snapshot.keep = v;
-            }
-            if let Some(n) = a.name {
-                c.name = n;
-            }
-            if let Some(v) = a.cpus {
-                c.hardware.cpus = v;
-            }
-            if let Some(m) = &a.memory {
-                c.hardware.memory_mib = parse_memory_mib(m)?;
-            }
-            if let Some(iso) = &a.iso {
-                c.boot.iso = Some(absolute(iso)?);
-            }
-            if a.no_iso {
-                c.boot.iso = None;
-            }
-            if let Some(k) = &a.kernel {
-                c.boot.kernel = Some(absolute(k)?);
-            }
-            if let Some(i) = &a.initrd {
-                c.boot.initrd = Some(absolute(i)?);
-            }
-            if let Some(cl) = a.cmdline {
-                c.boot.cmdline = cl;
-            }
-            if let Some(k) = a.backend {
-                c.backend.kind = k;
-            }
-            if let Some(g) = a.gpu {
-                c.hardware.gpu = g;
-            }
-            if a.backend.is_some() || a.gpu.is_some() {
-                warn_hyperv_deprecated(c);
-            }
-            if let Some(v) = a.video {
-                c.display.adapter = v;
-            }
-            if let Some(on) = a.accel3d {
-                c.display.accel3d = on;
-            }
-            if let Some(n) = a.monitors {
-                c.display.monitors = n;
-            }
-            if let Some(t) = a.tpm {
-                c.hardware.tpm = t;
-            }
-            if let Some(on) = a.audio_input {
-                c.hardware.audio_input = on;
-            }
-            if let Some(on) = a.enlightenments {
-                c.hardware.enlightenments = on;
-            }
-            if let Some(m) = a.cpu_model {
-                c.hardware.cpu_model = m;
-            }
-            if let Some(p) = &a.cpu_pinning {
-                c.hardware.cpu_pinning = p.clone();
-            }
-            if let Some(on) = a.nested {
-                c.hardware.nested = on;
-            }
-            if a.cpu_model.is_some() || a.cpu_pinning.is_some() || a.cpus.is_some() || a.nested.is_some() {
-                check_cpu_settings(c)?;
-            }
-            if let Some(on) = a.secure_boot {
-                c.hardware.secure_boot = on;
-                if on && c.hardware.firmware != Firmware::Uefi {
-                    bail!("Secure Boot needs UEFI firmware");
-                }
-                if on && c.hardware.firmware == Firmware::Uefi {
-                    eprintln!("note: the UEFI variables are recreated at the next start (boot entries reset)");
-                }
-            }
-            if let Some(on) = a.balloon {
-                c.hardware.balloon = on;
-            }
-            if let Some(on) = a.balloon_auto {
-                c.hardware.balloon_auto = on;
-            }
-            if let Some(m) = &a.balloon_min {
-                c.hardware.balloon_min_mib = parse_memory_mib(m)?.try_into().context("balloon minimum too large")?;
-            }
-            if a.headless {
-                c.display.mode = DisplayMode::Headless;
-            }
-            if a.graphical {
-                c.display.mode = DisplayMode::Graphical;
-            }
-            if let Some(n) = a.network {
-                c.network.mode = n;
-            }
-            if let Some(name) = a.network_name {
-                c.network.name = Some(name.trim().to_string()).filter(|n| !n.is_empty());
-            }
-            if let Some(problem) = c.network.name_problem() {
-                bail!("{problem} (--network-name)");
-            }
-            if let Some(on) = a.vnc {
-                c.vnc.enabled = on;
-            }
-            if let Some(l) = a.vnc_listen {
-                c.vnc.listen = if l == "127.0.0.1" { String::new() } else { l };
-            }
-            if let Some(p) = a.vnc_port {
-                c.vnc.port = p;
-            }
-            if let Some(p) = &a.vnc_password {
-                c.vnc.password = p.clone();
-            }
-            if c.vnc.enabled && c.vnc.password.is_empty() && a.vnc_password.is_none() {
-                c.vnc.password = vc_core::Vnc::generate_password();
-                println!("VNC password: {}", c.vnc.password);
-            }
-            if let Some(problem) = c.vnc.problem() {
-                bail!("{problem}");
-            }
-            b.save()?;
-            if let Some(g) = &b.config.group {
-                lib.add_group(g)?;
+            let patch = ops::VmPatch {
+                memory_mib: a.memory.as_deref().map(parse_memory_mib).transpose()?,
+                balloon_min_mib: a
+                    .balloon_min
+                    .as_deref()
+                    .map(|m| parse_memory_mib(m)?.try_into().context("balloon minimum too large"))
+                    .transpose()?,
+                name: a.name,
+                cpus: a.cpus,
+                cpu_model: a.cpu_model,
+                cpu_pinning: a.cpu_pinning,
+                nested: a.nested,
+                iso: a.iso,
+                no_iso: a.no_iso,
+                kernel: a.kernel,
+                initrd: a.initrd,
+                cmdline: a.cmdline,
+                backend: a.backend,
+                gpu: a.gpu,
+                video: a.video,
+                accel3d: a.accel3d,
+                monitors: a.monitors,
+                tpm: a.tpm,
+                audio_input: a.audio_input,
+                enlightenments: a.enlightenments,
+                secure_boot: a.secure_boot,
+                balloon: a.balloon,
+                balloon_auto: a.balloon_auto,
+                headless: a.headless,
+                graphical: a.graphical,
+                network: a.network,
+                network_name: a.network_name,
+                vnc: a.vnc,
+                vnc_listen: a.vnc_listen,
+                vnc_port: a.vnc_port,
+                vnc_password: a.vnc_password,
+                group: a.group,
+                tag: a.tag,
+                autostart: a.autostart,
+                autostart_delay: a.autostart_delay,
+                autostart_order: a.autostart_order,
+                on_host_shutdown: a.on_host_shutdown,
+                auto_snapshot: a.auto_snapshot,
+                auto_snapshot_hours: a.auto_snapshot_hours,
+                auto_snapshot_keep: a.auto_snapshot_keep,
+            };
+            let out = ops::apply_patch(&mut lib, &mut b, &patch)?;
+            print_notes(&out.notes);
+            if let Some(p) = &out.generated_vnc_password {
+                println!("VNC password: {p}");
             }
             println!("Saved.");
-            if a.autostart.is_some() {
-                if let Err(e) = vc_core::autostart::sync(&lib) {
-                    eprintln!("Warning: the Windows sign-in entry could not be updated: {e:#}");
-                }
+            if let Some(w) = &out.autostart_warning {
+                eprintln!("Warning: {w}");
             }
         }
 
@@ -1644,12 +1407,12 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
+        Command::Api(cmd) => api::run(cmd)?,
+
         Command::Remove { vm, delete_files } => {
             let b = lib.find(&vm)?;
-            ensure_stopped(&b)?;
-            lib.remove(&b.root)?;
+            ops::remove_vm(&mut lib, &b, delete_files)?;
             if delete_files {
-                std::fs::remove_dir_all(&b.root)?;
                 println!("“{}” removed and files deleted.", b.config.name);
             } else {
                 println!("“{}” removed from the library (files kept: {}).", b.config.name, b.root.display());

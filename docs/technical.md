@@ -30,7 +30,7 @@ the development tools. For an overview see the [README](../README.md).
   - [Continuous integration](#continuous-integration)
 - [Roadmap](#roadmap)
 
-Related documents: [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
+Related documents: [local API](api.md), [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
 [feature plan](feature-plan.md), [virtualization plan](virtualization-plan.md).
 
 ## Overview
@@ -660,17 +660,14 @@ can only read the repository and uses no secrets; actions are pinned to commits.
 
 Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF without SMM), KVM runs guests,
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
-<<<<<<< HEAD
-(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning,
-nested virtualization. Current plan: [virtualization-plan.md](virtualization-plan.md).
-=======
-(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state. Current plan: [hardening-plan.md](hardening-plan.md).
->>>>>>> main
+(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)), nested virtualization.
 
 Next:
 
-1. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
-2. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
-3. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space
-4. GPU: 3D acceleration ([graphics-plan.md](graphics-plan.md)); VFIO passthrough on Linux hosts as GPU-P successor
-5. Later: live migration (CPU models are in place), SMM
+1. In progress ([hardening-plan.md](hardening-plan.md)): guest clock after restore, virtio-rng/pvpanic/vsock,
+   cloud images and templates, headless service; then fuzzing, a sandboxed VMM, large pages and CPU/disk limits
+2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
+3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
+4. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space
+5. GPU: 3D acceleration ([graphics-plan.md](graphics-plan.md)); VFIO passthrough on Linux hosts as GPU-P successor
+6. Later: live migration (CPU models are in place), SMM

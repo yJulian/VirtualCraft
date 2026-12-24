@@ -6,6 +6,7 @@ members = [
     "crates/vc-vmm",
     "crates/vc-hyperv",
     "crates/vc-backends",
+    "crates/vc-api",
     "crates/vc-tpm",
     "crates/vc-svga3d",
     "apps/virtualcraft",
@@ -27,6 +28,7 @@ vc-disk = { path = "crates/vc-disk" }
 vc-vmm = { path = "crates/vc-vmm" }
 vc-hyperv = { path = "crates/vc-hyperv" }
 vc-backends = { path = "crates/vc-backends" }
+vc-api = { path = "crates/vc-api" }
 vc-tpm = { path = "crates/vc-tpm" }
 vc-svga3d = { path = "crates/vc-svga3d" }
 
