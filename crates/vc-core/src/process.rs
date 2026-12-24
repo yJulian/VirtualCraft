@@ -200,6 +200,28 @@ pub fn kill_process(pid: u32) -> bool {
     imp::kill(pid)
 }
 
+/// Keeps processes started from now on from inheriting this process's own
+/// standard handles. Windows passes every inheritable handle on, whatever the
+/// child's stdio is set to: a VM process would hold the pipe of
+/// `virtualcraft-cli start | ...` open and its reader would wait for the VM.
+/// (Children with inherited stdio still get it, as an explicit duplicate.)
+pub fn keep_stdio_private() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        for h in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+            // SAFETY: only changes a flag; without a console the handle is
+            // null and the call fails harmlessly.
+            unsafe { SetHandleInformation(h.cast(), HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
 /// Configures a command so the child runs without console window and is not
 /// affected by Ctrl+C in, or termination of, the launching terminal.
 pub fn detach(cmd: &mut Command) {
