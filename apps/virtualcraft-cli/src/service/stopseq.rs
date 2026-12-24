@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::json;
+use vc_core::control::Channel;
 use vc_core::monitor::Monitor;
 use vc_core::{runtime, BackendKind, HostShutdown, VmBundle};
 
@@ -139,7 +140,7 @@ impl Control for RealControl {
         let Some(info) = runtime::load(&t.bundle) else { return Ok(()) };
         let left = |min: Duration| deadline.saturating_duration_since(Instant::now()).max(min);
         if info.backend == BackendKind::Native {
-            let mut m = Monitor::connect(info.monitor_port, Duration::from_secs(5)).context("connect to the VM process")?;
+            let mut m = Monitor::connect(&info, Channel::Monitor, Duration::from_secs(5)).context("connect to the VM process")?;
             m.set_timeout(left(Duration::from_secs(5)))?;
             m.execute("vc-host-shutdown", Some(json!({ "action": t.action.id() }))).map(drop)
         } else {

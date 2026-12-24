@@ -45,7 +45,7 @@ pub(crate) use vc_core::runtime::SandboxLayer as Layer;
 /// How the supervisor starts the VM process.
 struct Spawn {
     args: Vec<String>,
-    /// For its standard input: the line with the TPM key.
+    /// For its standard input: the control key and the TPM key.
     stdin: Option<Zeroizing<String>>,
     /// With all restrictions, or (`Err`: why) only those that cannot get in
     /// the way of a device.
@@ -83,9 +83,16 @@ fn report(mode: SandboxMode, layers: Vec<Layer>) {
 }
 
 /// Entry point of a native VM: runs it as `vm.toml` says, in a confined
-/// process or in this one. `forward`: this process's arguments, for the VM
-/// process. `test`: see [`self_test`].
-pub fn start(mut args: VmmArgs, forward: Vec<String>, tpm_key: Option<Zeroizing<String>>, test: Option<PathBuf>) -> Result<()> {
+/// process or in this one. `forward` and `secrets`: this process's arguments
+/// and standard input, for the VM process. `tpm_key`: what the secrets say
+/// about it. `test`: see [`self_test`].
+pub fn start(
+    mut args: VmmArgs,
+    forward: Vec<String>,
+    secrets: Zeroizing<String>,
+    tpm_key: impl FnOnce() -> Result<Option<StateKey>>,
+    test: Option<PathBuf>,
+) -> Result<()> {
     let vm = VmBundle::open(&args.bundle)?;
     let cfg = &vm.config;
     let mode = cfg.sandbox;
@@ -99,7 +106,7 @@ pub fn start(mut args: VmmArgs, forward: Vec<String>, tpm_key: Option<Zeroizing<
         }
         let mut spawn = Spawn {
             args: forward,
-            stdin: tpm_key.clone(),
+            stdin: Some(secrets),
             full: Ok(()),
             accel3d: cfg.display.accel3d && cfg.display.adapter == VideoAdapter::Vmware,
         };
@@ -115,6 +122,8 @@ pub fn start(mut args: VmmArgs, forward: Vec<String>, tpm_key: Option<Zeroizing<
                     let _ = runtime::set_dropped_files(&vm.root, &[]);
                     #[cfg(unix)]
                     let _ = std::fs::remove_file(runtime::vsock_endpoint(&vm));
+                    // On Linux the process may have left a file for clients in `.runtime/`.
+                    runtime::forget_own(&vm);
                     std::process::exit(code);
                 }
                 Ok(Verdict::Unusable(why)) => why,
@@ -133,7 +142,7 @@ pub fn start(mut args: VmmArgs, forward: Vec<String>, tpm_key: Option<Zeroizing<
     if let Some(dir) = test {
         return self_test(&dir, &vm);
     }
-    args.tpm_key = tpm_key.map(|line| StateKey::from_line(&line)).transpose()?;
+    args.tpm_key = tpm_key()?;
     crate::vmm::run(args)
 }
 
@@ -253,13 +262,14 @@ pub fn hint(e: &anyhow::Error) -> &'static str {
 
 /// `--sandbox-test <folder>`: tries what the sandbox has to prevent and what
 /// it has to allow, prints one line of JSON and ends (tests/sandbox.rs). The
-/// folder lies outside the bundle and holds `secret.txt` and `pid`, the ID
-/// of a process to break into.
+/// folder lies outside the bundle and holds `secret.txt` and another
+/// VM, `other.vcvm`. VC_SANDBOX_TEST_PID is the ID of a process to break into.
 fn self_test(dir: &Path, vm: &VmBundle) -> Result<()> {
     let show = |r: Result<()>| r.map_or_else(|e| format!("{e:#}"), |()| "ok".into());
     let io = |r: io::Result<()>| show(r.map_err(Into::into));
-    let runtime = vm.runtime_dir();
-    let _ = std::fs::create_dir_all(&runtime);
+    let other = VmBundle { root: dir.join("other.vcvm"), config: vm.config.clone() };
+    let own = vm.runtime_dir();
+    let _ = std::fs::create_dir_all(&own);
     let pid = std::env::var("VC_SANDBOX_TEST_PID").unwrap_or_default().parse().unwrap_or(0);
     let program = if cfg!(windows) { r"C:\Windows\System32\whoami.exe" } else { "/bin/true" };
     let results = serde_json::json!({
@@ -269,23 +279,33 @@ fn self_test(dir: &Path, vm: &VmBundle) -> Result<()> {
         "ask for a file outside": io(ask_open(&dir.join("secret.txt"))),
         "change vm.toml": io(File::options().write(true).open(vm.config_path()).map(drop)),
         "replace vm.toml": io((|| {
-            std::fs::write(runtime.join("new.toml"), "x")?;
-            std::fs::rename(runtime.join("new.toml"), vm.root.join("vm.toml.test"))
+            std::fs::write(own.join("new.toml"), "x")?;
+            std::fs::rename(own.join("new.toml"), vm.root.join("vm.toml.test"))
         })()),
+        "change the control file": io(File::options().write(true).open(vm.control_dir().join(runtime::RUNTIME_FILE)).map(drop)),
+        "replace the control file": io((|| {
+            std::fs::write(own.join("new.json"), "x")?;
+            std::fs::rename(own.join("new.json"), vm.control_dir().join("new.json"))
+        })()),
+        "add a control file": io(std::fs::write(vm.control_dir().join("planted"), "x")),
+        // The folder of this VM is open to every account, except for that.
+        "read another VM's key": io(std::fs::read(other.control_dir().join(runtime::RUNTIME_FILE)).map(drop)),
+        "ask for another VM's key": io(ask_open(&other.control_dir().join(runtime::RUNTIME_FILE))),
+        "read another VM's vm.toml": io(std::fs::read(other.config_path()).map(drop)),
         "start a program": io(std::process::Command::new(program).stdout(std::process::Stdio::null()).status().map(drop)),
         "open a process": show(sys::open_process(pid)),
         // These have to work.
         "read vm.toml": io(std::fs::read(vm.config_path()).map(drop)),
         "use own folder": show((|| {
-            let (a, b, sub) = (runtime.join("a.test"), runtime.join("b.test"), runtime.join("sub.test"));
+            let (a, b, sub) = (own.join("a.test"), own.join("b.test"), own.join("sub.test"));
             std::fs::write(&a, "1234").context("write")?;
-            std::fs::copy(&a, runtime.join("c.test")).context("copy")?;
+            std::fs::copy(&a, own.join("c.test")).context("copy")?;
             std::fs::rename(&a, &b).context("rename")?;
             std::fs::create_dir_all(sub.join("deep")).context("create a folder")?;
             std::fs::rename(&b, sub.join("deep/b")).context("move")?;
             let names: Vec<_> = std::fs::read_dir(sub.join("deep")).context("list")?.flatten().map(|e| e.file_name()).collect();
             ensure!(names == ["b"] && std::fs::read(sub.join("deep/b"))? == b"1234", "found {names:?}");
-            std::fs::remove_file(runtime.join("c.test")).context("delete")?;
+            std::fs::remove_file(own.join("c.test")).context("delete")?;
             std::fs::remove_file(sub.join("deep/b")).context("delete the moved file")?;
             std::fs::remove_dir(sub.join("deep")).and_then(|()| std::fs::remove_dir(&sub)).context("delete a folder")?;
             ensure!(!sub.exists() && !a.exists(), "not deleted");

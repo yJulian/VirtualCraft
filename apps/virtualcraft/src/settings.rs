@@ -755,6 +755,9 @@ impl SettingsEditor {
                     ui.end_row();
                 });
                 ui.weak("Native backend only. Keeps a guest that breaks out of its VM away from your files and programs. Turn it off only to find a problem.");
+                ui.add_space(4.0);
+                ui.checkbox(&mut c.serial_open, "Serial console for other programs (PuTTY, telnet)")
+                    .on_hover_text("Without authentication: every program on this computer can use the console, also those of other users and the guests of other VMs. This program needs no such permission.");
 
                 ui.add_space(8.0);
                 ui.heading("Automatic snapshots");

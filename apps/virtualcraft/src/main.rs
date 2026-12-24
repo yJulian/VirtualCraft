@@ -1118,7 +1118,7 @@ impl App {
                     kv_grid(ui, "ov-run", vec![
                         ("Backend", format!("{} – {}", s.backend.label(), s.accelerator)),
                         ("Process", format!("PID {} since {}", s.pid, s.started.with_timezone(&chrono_local()).format("%H:%M:%S"))),
-                        ("Serial console", s.serial.clone()),
+                        ("Serial console", if s.serial_open { format!("{} (open)", s.serial) } else { s.serial.clone() }),
                         ("VNC", s.vnc.clone().unwrap_or_else(|| "–".into())),
                     ]);
                 });

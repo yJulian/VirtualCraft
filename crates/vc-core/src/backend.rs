@@ -144,6 +144,8 @@ pub struct RuntimeSummary {
     pub accelerator: String,
     pub started: chrono::DateTime<chrono::Utc>,
     pub serial: String,
+    /// The serial console takes every program, not only VirtualCraft's own.
+    pub serial_open: bool,
     pub vnc: Option<String>,
 }
 

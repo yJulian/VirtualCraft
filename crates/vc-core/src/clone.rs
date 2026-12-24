@@ -9,7 +9,7 @@
 //!
 //! The clone gets a new VM ID (the native backend derives the NIC's MAC
 //! address from it) and a new creation time. Not carried over: snapshots,
-//! the runtime directory, logs, and the **TPM state** – a clone must not
+//! the runtime and control directories, logs, and the **TPM state** – a clone must not
 //! share the TPM identity (keys, BitLocker/Hello bindings) of the original,
 //! so it starts with a fresh TPM (not encrypted, also when the original's
 //! is: see [`crate::tpmkey`]). It also starts with fresh UEFI variables:
@@ -30,7 +30,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::bundle::{VmBundle, DISKS_DIR, NVRAM_DIR, RUNTIME_DIR, SNAPSHOTS_DIR};
+use crate::bundle::{VmBundle, CONTROL_DIR, DISKS_DIR, NVRAM_DIR, RUNTIME_DIR, SNAPSHOTS_DIR};
 use crate::config::{Disk, DiskFormat};
 use crate::package::Progress;
 use crate::runtime;
@@ -198,7 +198,7 @@ fn skipped(src: &VmBundle, path: &Path, linked: bool) -> bool {
     let top = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
     let is_log = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log"));
     let boot_iso = linked && src.config.boot.iso.as_ref().is_some_and(|i| src.resolve(i) == path);
-    matches!(top.as_str(), RUNTIME_DIR | SNAPSHOTS_DIR | SNAPSHOTS_FILE | DISKS_DIR | NVRAM_DIR | "vm.toml" | crate::template::TEMPLATE_FILE)
+    matches!(top.as_str(), RUNTIME_DIR | CONTROL_DIR | SNAPSHOTS_DIR | SNAPSHOTS_FILE | DISKS_DIR | NVRAM_DIR | "vm.toml" | crate::template::TEMPLATE_FILE)
         || top.ends_with(".tmp")
         || is_log
         || boot_iso

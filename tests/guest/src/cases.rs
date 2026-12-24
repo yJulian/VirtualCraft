@@ -6,7 +6,10 @@ use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use vc_core::control::{AuthError, Channel};
+use vc_core::monitor::Monitor;
+use vc_core::runtime::{Credential, RuntimeInfo};
 use vc_core::{DiskInterface, NicModel};
 
 use crate::image::{self, Images};
@@ -53,6 +56,7 @@ pub const CASES: &[Case] = &[
     case("reboot", "reboot in the guest, reset from the host", reboot),
     case("halt", "a halted guest counts as powered off", halt),
     case("nat", "virtio-net: DHCP, DNS, TCP to the host and through a port forward", nat_virtio),
+    case("control", "monitor, session and console take nobody without the VM's key: host programs, its guest, other guests", control),
     case("snapshot", "live snapshot round trip: RAM, processes, disk", |e| snapshot(e, false)),
     enlightened("snapshot+hv", |e| snapshot(e, true)),
     case("uefi-iso", "UEFI boot of the ISO, DVD, e1000 NAT, reboot, ACPI shutdown", |e| iso(e, "uefi", false)),
@@ -292,6 +296,83 @@ fn nat(e: &Env, vm: &mut Vm, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// The control ports of two VMs, tried from the host and from inside a guest.
+fn control(e: &Env) -> Result<Outcome> {
+    const QUERY: &str = r#"{"execute":"query-status"}"#;
+    let mut vm = e.host.direct_vm(e.images, "control", &["--network", "user"])?;
+    let mut other = e.host.direct_vm(e.images, "control2", &[])?;
+    vm.boot()?;
+    other.boot()?;
+    vm.sh("ip link set lo up; ip link set eth0 up && udhcpc -i eth0 -n -q -t 10")?;
+    let load = |vm: &Vm| vc_core::runtime::load(&vm.bundle).context("no runtime file");
+    let ports = |i: &RuntimeInfo| [(Channel::Monitor, i.monitor_port), (Channel::Session, i.session_port), (Channel::Serial, i.serial_port)];
+    let (own, others) = (load(&vm)?, load(&other)?);
+    // What a stranger may see: a greeting without anything about the VM.
+    let harmless = |text: &str| {
+        let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let greeting = lines.first().is_some_and(|l| l.starts_with(r#"{"VirtualCraft-Auth":1,"nonce":""#));
+        greeting && lines[1..].iter().all(|l| *l == r#"{"error":"not authenticated"}"#)
+    };
+
+    // A program on the host: without a key, and with that of another VM.
+    let wrong = RuntimeInfo { credential: own.credential.clone(), ..others.clone() };
+    for (channel, port) in ports(&others) {
+        let mut s = TcpStream::connect(("127.0.0.1", port))?;
+        set_timeouts(&s, Duration::from_secs(20))?;
+        s.write_all(format!("{QUERY}\n").as_bytes())?;
+        let mut text = Vec::new();
+        let _ = s.read_to_end(&mut text);
+        let text = String::from_utf8_lossy(&text).into_owned();
+        ensure!(harmless(&text), "{} without a key: {text}", channel.name());
+        let Err(refusal) = wrong.connect(channel, Duration::from_secs(5)) else { bail!("{} takes another VM's key", channel.name()) };
+        ensure!(AuthError::caused(&refusal), "{} with another VM's key: {refusal:#}", channel.name());
+        others.connect(channel, Duration::from_secs(5)).with_context(|| format!("{} with the right key", channel.name()))?;
+    }
+
+    // The guest: its own VM's ports are closed to it ...
+    for (channel, port) in ports(&own) {
+        let out = vm.sh(&format!("(echo '{QUERY}'; sleep 1) | nc -w 5 10.0.2.2 {port}; echo rc=$?"))?;
+        ensure!(out.contains("rc=1") && !out.contains("VirtualCraft"), "the guest got through to its own {}: {out}", channel.name());
+    }
+    // ... and it can connect to another VM's, as to any service of the host, but not use them.
+    for (channel, port) in ports(&others) {
+        let out = vm.sh(&format!("(echo '{QUERY}'; echo '{{\"execute\":\"stop\"}}'; sleep 1) | nc -w 5 10.0.2.2 {port} >/tmp/out 2>/dev/null; cat /tmp/out"))?;
+        ensure!(harmless(&out), "another guest got through to the {}: {out}", channel.name());
+    }
+    ensure!(vc_core::runtime::state(&other.bundle) == vc_core::VmState::Running, "the other VM was paused");
+    other.sh("true").context("the other VM's console")?;
+    ensure!(!other.process_log().contains(&*key_text(&others)?), "the key is in the log");
+    other.kill()?;
+    ensure!(!other.bundle.control_dir().exists(), "the key outlives the VM");
+
+    // Opened on purpose: a plain byte stream, only for the console.
+    other.set(&["--serial-open", "true"])?;
+    other.boot()?;
+    let others = load(&other)?;
+    let mut s = TcpStream::connect(("127.0.0.1", others.serial_port))?;
+    set_timeouts(&s, e.host.limit(Duration::from_secs(20)))?;
+    s.write_all(b"echo open-$((40+2))\n")?;
+    let mut text = String::new();
+    while !text.contains("open-42") {
+        let mut buf = [0; 256];
+        let n = s.read(&mut buf).with_context(|| format!("open console, so far: {text}"))?;
+        ensure!(n > 0, "the open console was closed after: {text}");
+        text += &String::from_utf8_lossy(&buf[..n]);
+    }
+    let bare = RuntimeInfo { credential: Credential::Legacy, ..others };
+    ensure!(Monitor::connect(&bare, Channel::Monitor, Duration::from_secs(5)).is_err(), "the monitor is open as well");
+    power_off(&mut other)?;
+    power_off(&mut vm)
+}
+
+/// The key of a running VM as it would show up in a file.
+fn key_text(info: &RuntimeInfo) -> Result<String> {
+    match &info.credential {
+        Credential::Key(key) => Ok(key.to_hex().to_string()),
+        other => bail!("the VM runs without a key: {other:?}"),
+    }
+}
+
 fn snapshot(e: &Env, hv: bool) -> Result<Outcome> {
     let mut vm = e.host.direct_vm(e.images, "snap", &["--cpus", "2", "--disk-size", "256M"])?;
     vm.set(&["--enlightenments", on_off(hv)])?;
@@ -407,7 +488,7 @@ fn sandbox(e: &Env) -> Result<Outcome> {
     // What Windows' shutdown does: save and resume, then again by hand.
     vm.sh("echo saved > /tmp/marker; echo 1 > /mnt/rw/before")?;
     let info = vc_core::runtime::load(&vm.bundle).context("no runtime file")?;
-    let mut monitor = vc_core::monitor::Monitor::connect(info.monitor_port, Duration::from_secs(5))?;
+    let mut monitor = Monitor::connect(&info, Channel::Monitor, Duration::from_secs(5))?;
     monitor.set_timeout(Duration::from_secs(120))?;
     monitor.execute("vc-host-shutdown", Some(serde_json::json!({ "action": "save" })))?;
     vm.wait_exit()?;

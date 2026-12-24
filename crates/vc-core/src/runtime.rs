@@ -1,12 +1,15 @@
 //! Launching and controlling VM processes (shared by all backends).
 //!
-//! A running VM is described by `<bundle>/.runtime/runtime.json`. Any
-//! VirtualCraft process (GUI or CLI) can use it to query and control the VM.
+//! A running VM is described by `<bundle>/.control/runtime.json`. Any
+//! VirtualCraft process (GUI or CLI) of the same user can use it to query and
+//! control the VM: it holds the ports and the key for them ([`crate::control`]),
+//! so only the user can read it. The folder is not `.runtime/`, because the
+//! confined VM process may write there.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,11 +22,15 @@ use serde_json::json;
 use crate::backend::{DisplaySession, Frame, InputEvent, RuntimeSummary, VmState};
 use crate::bundle::VmBundle;
 use crate::config::BackendKind;
+use crate::control::{self, AuthError, Channel, ControlKey};
 use crate::framebuffer::{FrameUpdate, FramebufferReader, Rect};
 use crate::process;
 use crate::monitor::Monitor;
+use crate::private;
 
 pub const RUNTIME_FILE: &str = "runtime.json";
+/// The key for a VM process that is started with administrator rights (see [`launch`]).
+const START_KEY_FILE: &str = "start.key";
 pub const SERIAL_LOG: &str = "serial.log";
 pub const PROCESS_LOG: &str = "process.log";
 
@@ -43,6 +50,53 @@ pub struct RuntimeInfo {
     pub vnc_port: Option<u16>,
     pub accelerator: String,
     pub started: DateTime<Utc>,
+    /// The serial console takes everybody (`serial_open` in vm.toml at the start).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial_open: bool,
+    /// Not part of what is written with this structure, see [`record`].
+    #[serde(skip)]
+    pub credential: Credential,
+}
+
+/// What a client has to show to a VM process.
+#[derive(Debug, Clone, Default)]
+pub enum Credential {
+    Key(ControlKey),
+    /// Started by a version of VirtualCraft without authentication.
+    Legacy,
+    /// It wants a key that is not there: the VM belongs to another account, or
+    /// its control file is damaged or missing. Never treated as `Legacy`.
+    #[default]
+    Unavailable,
+}
+
+impl RuntimeInfo {
+    /// Connects to a control channel of the VM process; both ends have
+    /// proved who they are afterwards.
+    pub fn connect(&self, channel: Channel, timeout: Duration) -> Result<TcpStream> {
+        let port = match channel {
+            Channel::Monitor => self.monitor_port,
+            Channel::Session => self.session_port,
+            Channel::Serial => self.serial_port,
+        };
+        let key = match &self.credential {
+            _ if channel == Channel::Serial && self.serial_open => None,
+            Credential::Key(key) => Some(key),
+            Credential::Legacy => None,
+            Credential::Unavailable => return Err(AuthError(UNAVAILABLE.into()).into()),
+        };
+        control::connect(port, channel, key, timeout).with_context(|| format!("{} on port {port} unreachable", channel.name()))
+    }
+}
+
+const UNAVAILABLE: &str = "the key for this VM's control channels cannot be read (does it run under another user account?)";
+
+/// `.control/runtime.json`.
+#[derive(Serialize, Deserialize)]
+struct Recorded {
+    #[serde(flatten)]
+    info: RuntimeInfo,
+    key: String,
 }
 
 /// TCP ports for a VM process (all bound to 127.0.0.1).
@@ -113,17 +167,123 @@ pub fn process_log_path(vm: &VmBundle) -> PathBuf {
     vm.runtime_dir().join(PROCESS_LOG)
 }
 
-fn runtime_file(vm: &VmBundle) -> PathBuf {
+/// The file with the key.
+fn control_file(vm: &VmBundle) -> PathBuf {
+    vm.control_dir().join(RUNTIME_FILE)
+}
+
+/// Where versions without authentication keep (and look for) the ports.
+fn legacy_file(vm: &VmBundle) -> PathBuf {
     vm.runtime_dir().join(RUNTIME_FILE)
 }
 
+/// Marks the copy for older versions in [`legacy_file`].
+const AUTHENTICATED: &str = "authenticated";
+
 pub fn load(vm: &VmBundle) -> Option<RuntimeInfo> {
-    let text = fs::read_to_string(runtime_file(vm)).ok()?;
-    serde_json::from_str(&text).ok()
+    let text = fs::read_to_string(control_file(vm)).map(zeroize::Zeroizing::new);
+    if let Some(r) = text.as_ref().ok().and_then(|t| serde_json::from_str::<Recorded>(t).ok()) {
+        let credential = ControlKey::from_hex(&r.key).map_or(Credential::Unavailable, Credential::Key);
+        return Some(RuntimeInfo { credential, ..r.info });
+    }
+    // Another account's VM, or a version without authentication.
+    let value: serde_json::Value = serde_json::from_str(&fs::read_to_string(legacy_file(vm)).ok()?).ok()?;
+    let legacy = matches!(&text, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && value.get(AUTHENTICATED).is_none();
+    let info: RuntimeInfo = serde_json::from_value(value).ok()?;
+    Some(RuntimeInfo { credential: if legacy { Credential::Legacy } else { Credential::Unavailable }, ..info })
 }
 
+/// Creates the empty folder for the control file, with nobody else's rights
+/// left from a copied bundle. Returns why others can read what will be in it,
+/// if they can.
+fn prepare_control_dir(vm: &VmBundle) -> Result<Option<String>> {
+    let dir = vm.control_dir();
+    let removed = match fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    removed.and_then(|()| private::create_dir(&dir)).with_context(|| {
+        format!("create {} (if the VM last ran under another user account, that account or an administrator can delete it)", dir.display())
+    })?;
+    let probe = dir.join("probe");
+    let exposed = private::create_file(&probe).and_then(|f| private::exposed(&f));
+    let _ = fs::remove_file(&probe);
+    exposed.with_context(|| format!("write to {}", dir.display()))
+}
+
+/// Writes down how to reach a VM process: with the key for this user, and
+/// without it where older versions look, so that they see that the VM runs.
+pub fn record(vm: &VmBundle, info: &RuntimeInfo) -> Result<()> {
+    let Credential::Key(key) = &info.credential else { bail!("no control key") };
+    let path = control_file(vm);
+    match private::create_dir(&vm.control_dir()) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e).with_context(|| format!("create {}", vm.control_dir().display())),
+        _ => {}
+    }
+    let recorded = Recorded { info: info.clone(), key: key.to_hex().to_string() };
+    let text = zeroize::Zeroizing::new(serde_json::to_string_pretty(&recorded)?);
+    private::write(&path, text.as_bytes()).with_context(|| format!("write {}", path.display()))?;
+    let mut public = serde_json::to_value(info)?;
+    public[AUTHENTICATED] = json!(true);
+    fs::write(legacy_file(vm), serde_json::to_string_pretty(&public)?)?;
+    Ok(())
+}
+
+/// Also forgets what the VM process may have left in its own folder, first:
+/// it only counts when the control file is missing.
 fn cleanup(vm: &VmBundle) {
-    let _ = fs::remove_file(runtime_file(vm));
+    let _ = fs::remove_file(legacy_file(vm));
+    let _ = fs::remove_dir_all(vm.control_dir());
+}
+
+/// [`cleanup`] after the process of `info` has ended, unless the VM was
+/// started again meanwhile.
+fn cleanup_after(vm: &VmBundle, info: &RuntimeInfo) {
+    if load(vm).is_some_and(|now| (now.pid, now.started) == (info.pid, info.started)) {
+        cleanup(vm);
+    }
+}
+
+/// The supervisor of a VM process, before it ends: nothing is left that
+/// clients could take for a running VM.
+pub fn forget_own(vm: &VmBundle) {
+    if load(vm).is_some_and(|i| i.pid == std::process::id()) {
+        cleanup(vm);
+    }
+}
+
+/// What the launcher passes to the VM process through its standard input:
+/// the control key, then other secrets.
+fn secret_input(key: &ControlKey, more: Option<&str>) -> zeroize::Zeroizing<String> {
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(4096));
+    text.push_str(CONTROL_KEY);
+    text.push_str(&key.to_hex());
+    text.push('\n');
+    text.push_str(more.unwrap_or_default());
+    text
+}
+
+const CONTROL_KEY: &str = "control-key:";
+
+/// The VM process's side of it: the control key and what follows it. There is no
+/// way to run without a key.
+pub fn parse_secret_input(text: &str) -> Result<(ControlKey, &str)> {
+    let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let key = line.strip_prefix(CONTROL_KEY).and_then(|k| ControlKey::from_hex(k.trim_end()));
+    // Without what was found there: it may be another secret.
+    let key = key.context("no control key from the program that starts the VM (an older VirtualCraft still running? close and reopen it)")?;
+    Ok((key, rest))
+}
+
+/// The same for a VM process with administrator rights, which gets no standard
+/// input: reads the file [`launch`] left for it and deletes it.
+pub fn take_start_key(vm: &VmBundle) -> Result<ControlKey> {
+    let path = vm.control_dir().join(START_KEY_FILE);
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(4096));
+    let read = File::open(&path).and_then(|f| f.take(4096).read_to_string(&mut text));
+    let _ = fs::remove_file(&path);
+    read.context("read the control key")?;
+    parse_secret_input(&text).map(|(key, _)| key)
 }
 
 /// Returns the last `max` bytes of a text file.
@@ -148,8 +308,8 @@ pub struct Launch {
     pub elevated: bool,
     /// How long the process may take until its monitor answers.
     pub start_timeout: Option<Duration>,
-    /// Secrets for the process, passed through a pipe to its standard input
-    /// (never on the command line or in the environment).
+    /// Further secrets for the process, passed after the control key through a
+    /// pipe to its standard input (never on the command line or in the environment).
     pub stdin: Option<zeroize::Zeroizing<String>>,
 }
 
@@ -223,16 +383,41 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
     }
     crate::guestcrash::clear(vm);
     let log_path = process_log_path(vm);
-    let log = File::create(&log_path)?;
+    let mut log = File::create(&log_path)?;
     if launch.elevated && launch.stdin.is_some() {
         bail!("secrets cannot be passed to an elevated VM process");
     }
+    let key = ControlKey::generate().context("random key")?;
+    if let Some(why) = prepare_control_dir(vm)? {
+        writeln!(log, "Control: other accounts may be able to read {} and control this VM: {why}", control_file(vm).display())?;
+    }
+    let mut info = RuntimeInfo {
+        backend: launch.backend,
+        pid: 0,
+        monitor_port: launch.ports.monitor,
+        session_port: launch.ports.session,
+        serial_port: launch.ports.serial,
+        vnc_port: launch.ports.vnc,
+        accelerator: launch.accelerator,
+        started: Utc::now(),
+        serial_open: vm.config.serial_open,
+        credential: Credential::Key(key.clone()),
+    };
+    let mut args = launch.args;
+    if info.serial_open {
+        args.push("--serial-open".into());
+    }
     let mut child = if launch.elevated {
         drop(log);
-        let mut args = launch.args.clone();
+        // It has no standard input. Its folder is already closed to others,
+        // and so is the file; the process deletes it as soon as it has it.
+        let path = vm.control_dir().join(START_KEY_FILE);
+        private::write(&path, secret_input(&key, None).as_bytes()).with_context(|| format!("write {}", path.display()))?;
+        args.push("--control-key-file".into());
         args.push("--log".into());
         args.push(log_path.clone().into_os_string());
         let pid = process::spawn_elevated(&launch.program, &args, &vm.root).map_err(|e| {
+            cleanup(vm);
             if e.raw_os_error() == Some(1223) {
                 anyhow::anyhow!("Start aborted: administrator rights were not granted")
             } else {
@@ -242,33 +427,31 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         Spawned::Elevated(pid)
     } else {
         let mut cmd = Command::new(&launch.program);
-        cmd.args(&launch.args)
+        cmd.args(&args)
             .current_dir(&vm.root)
-            .stdin(if launch.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(Stdio::piped())
             .stdout(log.try_clone()?)
             .stderr(log);
         process::detach(&mut cmd);
         process::keep_stdio_private();
-        let mut child = cmd.spawn().with_context(|| format!("start {}", launch.program.display()))?;
-        if let (Some(secret), Some(mut pipe)) = (&launch.stdin, child.stdin.take()) {
-            use std::io::Write;
+        let mut child = cmd.spawn().map_err(|e| {
+            cleanup(vm);
+            anyhow::Error::new(e).context(format!("start {}", launch.program.display()))
+        })?;
+        if let Some(mut pipe) = child.stdin.take() {
             // A process that ended already is reported below, with its log.
-            let _ = pipe.write_all(secret.as_bytes());
+            let more = launch.stdin.as_ref().map(|s| s.as_str());
+            let _ = pipe.write_all(secret_input(&key, more).as_bytes());
         }
         Spawned::Child(child)
     };
 
-    let info = RuntimeInfo {
-        backend: launch.backend,
-        pid: child.id(),
-        monitor_port: launch.ports.monitor,
-        session_port: launch.ports.session,
-        serial_port: launch.ports.serial,
-        vnc_port: launch.ports.vnc,
-        accelerator: launch.accelerator,
-        started: Utc::now(),
-    };
-    fs::write(runtime_file(vm), serde_json::to_string_pretty(&info)?)?;
+    (info.pid, info.started) = (child.id(), Utc::now());
+    if let Err(e) = record(vm, &info) {
+        child.kill();
+        cleanup(vm);
+        return Err(e);
+    }
 
     let deadline = Instant::now() + launch.start_timeout.unwrap_or(START_TIMEOUT);
     loop {
@@ -279,7 +462,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
                 tail(&log_path, 4096).trim()
             );
         }
-        if Monitor::connect(info.monitor_port, Duration::from_millis(200)).is_ok() {
+        if Monitor::connect(&info, Channel::Monitor, Duration::from_millis(200)).is_ok() {
             child.reap_when_done();
             return Ok(());
         }
@@ -294,7 +477,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
 
 pub fn state(vm: &VmBundle) -> VmState {
     let Some(info) = load(vm) else { return VmState::Stopped };
-    match Monitor::connect(info.monitor_port, CONTROL_TIMEOUT)
+    match Monitor::connect(&info, Channel::Monitor, CONTROL_TIMEOUT)
         .and_then(|mut q| q.execute("query-status", None))
     {
         Ok(status) => match status.get("status").and_then(|s| s.as_str()).unwrap_or("") {
@@ -304,15 +487,19 @@ pub fn state(vm: &VmBundle) -> VmState {
             "shutdown" => VmState::Stopped,
             other => VmState::Error(other.to_string()),
         },
-        Err(_) if process::process_alive(info.pid) => {
+        // Only the owner knows more, or may tidy up.
+        Err(e) if matches!(info.credential, Credential::Unavailable) && process::process_exists(info.pid) => VmState::Unknown(format!("{e:#}")),
+        Err(e) if process::process_alive(info.pid) => {
             if Utc::now() - info.started < chrono::Duration::seconds(20) {
                 VmState::Starting
+            } else if AuthError::caused(&e) {
+                VmState::Unknown(format!("{e:#}"))
             } else {
                 VmState::Unknown("Monitor is not responding".into())
             }
         }
         Err(_) => {
-            cleanup(vm);
+            cleanup_after(vm, &info);
             VmState::Stopped
         }
     }
@@ -326,6 +513,7 @@ pub fn summary(vm: &VmBundle) -> Option<RuntimeSummary> {
         accelerator: info.accelerator,
         started: info.started,
         serial: format!("127.0.0.1:{}", info.serial_port),
+        serial_open: info.serial_open || matches!(info.credential, Credential::Legacy),
         vnc: info.vnc_port.map(|p| {
             // Only the native VMM's own server can listen elsewhere.
             let host = if info.backend == BackendKind::Native { vm.config.vnc.listen_addr() } else { "127.0.0.1" };
@@ -336,7 +524,7 @@ pub fn summary(vm: &VmBundle) -> Option<RuntimeSummary> {
 
 fn control(vm: &VmBundle) -> Result<Monitor> {
     let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
-    Monitor::connect(info.monitor_port, CONTROL_TIMEOUT)
+    Monitor::connect(&info, Channel::Monitor, CONTROL_TIMEOUT)
 }
 
 /// Asks the guest to shut down (ACPI power button / Ctrl+Alt+Del).
@@ -347,7 +535,11 @@ pub fn shutdown(vm: &VmBundle) -> Result<()> {
 /// Hard power off.
 pub fn power_off(vm: &VmBundle) -> Result<()> {
     let Some(info) = load(vm) else { return Ok(()) };
-    if let Ok(mut q) = Monitor::connect(info.monitor_port, CONTROL_TIMEOUT) {
+    if matches!(info.credential, Credential::Unavailable) {
+        // The process ID is from a file that others can write.
+        bail!("{UNAVAILABLE}");
+    }
+    if let Ok(mut q) = Monitor::connect(&info, Channel::Monitor, CONTROL_TIMEOUT) {
         let _ = q.execute("quit", None);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -357,7 +549,7 @@ pub fn power_off(vm: &VmBundle) -> Result<()> {
     if process::process_alive(info.pid) {
         process::kill_process(info.pid);
     }
-    cleanup(vm);
+    cleanup_after(vm, &info);
     Ok(())
 }
 
@@ -622,11 +814,7 @@ pub fn usb_set_auto_attach(vm: &VmBundle, vendor: u16, product: u16, serial: Opt
 /// Connects to the guest's serial console.
 pub fn open_console(vm: &VmBundle) -> Result<TcpStream> {
     let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
-    let addr = SocketAddr::from(([127, 0, 0, 1], info.serial_port));
-    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .context("serial console unreachable")?;
-    s.set_nodelay(true)?;
-    Ok(s)
+    info.connect(Channel::Serial, Duration::from_secs(2))
 }
 
 /// Opens the long-lived display/input session of a running VM.
@@ -639,7 +827,7 @@ pub fn open_display(vm: &VmBundle) -> Result<Box<dyn DisplaySession>> {
 /// pointer positions relative to it.
 pub fn open_display_screen(vm: &VmBundle, screen: usize) -> Result<Box<dyn DisplaySession>> {
     let info = load(vm).with_context(|| format!("“{}” is not running", vm.config.name))?;
-    let mut monitor = Monitor::connect(info.session_port, Duration::from_secs(2))
+    let mut monitor = Monitor::connect(&info, Channel::Session, Duration::from_secs(2))
         .context("display session unavailable (already in use by another window?)")?;
     monitor.set_timeout(Duration::from_secs(5))?;
     let dump = vm
@@ -1050,6 +1238,149 @@ mod tests {
         assert_eq!(s.outcome(), Err("unknown error".into()));
         s.state = "idle".into();
         assert_eq!(s.outcome(), Err("the drop did not start".into()));
+    }
+
+    fn bundle(name: &str) -> (PathBuf, VmBundle) {
+        let dir = std::env::temp_dir().join(format!("vc-runtime-{name}-{}", uuid::Uuid::new_v4()));
+        let vm = VmBundle::create(&dir, crate::VmConfig::new(name, crate::OsType::Linux)).unwrap();
+        fs::create_dir_all(vm.runtime_dir()).unwrap();
+        (dir, vm)
+    }
+
+    /// Of this process, with ports nobody listens on.
+    fn info(key: &ControlKey) -> RuntimeInfo {
+        RuntimeInfo {
+            backend: BackendKind::Native,
+            pid: std::process::id(),
+            monitor_port: 1,
+            session_port: 1,
+            serial_port: 1,
+            vnc_port: None,
+            accelerator: "test".into(),
+            started: Utc::now(),
+            serial_open: false,
+            credential: Credential::Key(key.clone()),
+        }
+    }
+
+    #[test]
+    fn the_key_is_only_in_the_control_file() {
+        let (dir, vm) = bundle("record");
+        let key = ControlKey::generate().unwrap();
+        let info = info(&key);
+        assert_eq!(prepare_control_dir(&vm).unwrap(), None);
+        record(&vm, &info).unwrap();
+        assert!(matches!(load(&vm).unwrap().credential, Credential::Key(k) if k == key));
+        assert!(fs::read_to_string(control_file(&vm)).unwrap().contains(key.to_hex().as_str()));
+        for text in [fs::read_to_string(legacy_file(&vm)).unwrap(), serde_json::to_string(&info).unwrap(), format!("{info:?}")] {
+            assert!(!text.contains(key.to_hex().as_str()), "{text}");
+        }
+        // An older version sees a running VM.
+        let old: serde_json::Value = serde_json::from_str(&fs::read_to_string(legacy_file(&vm)).unwrap()).unwrap();
+        assert_eq!((&old["pid"], &old["monitor_port"]), (&json!(std::process::id()), &json!(1)));
+
+        // Neither a package nor a clone has it.
+        let packed = dir.join("x.vcraft");
+        crate::package::pack(&vm, &packed, &Default::default(), &mut |_, _| {}).unwrap();
+        let data = fs::read(&packed).unwrap();
+        assert!(!String::from_utf8_lossy(&data).contains(key.to_hex().as_str()));
+        let files = crate::package::inspect(&packed).unwrap().files;
+        assert!(files.iter().all(|f| !f.path.starts_with('.')), "{files:?}");
+        // (A full clone needs a VM that is not running.)
+        let kept = fs::read(control_file(&vm)).unwrap();
+        cleanup(&vm);
+        assert!(load(&vm).is_none() && !vm.control_dir().exists());
+        private::create_dir(&vm.control_dir()).unwrap();
+        private::write(&vm.control_dir().join("other"), &kept).unwrap();
+        let clone = crate::clone::clone_vm(&vm, "copy", crate::clone::CloneMode::Full, &dir, &mut |_, _| {}).unwrap();
+        assert!(!clone.control_dir().exists() && !clone.runtime_dir().exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_key_is_never_taken_for_an_old_version() {
+        let (dir, vm) = bundle("downgrade");
+        record(&vm, &info(&ControlKey::generate().unwrap())).unwrap();
+        let unavailable = || matches!(load(&vm).unwrap().credential, Credential::Unavailable);
+        // A key that is damaged, a file that is, one that is gone.
+        let text = fs::read_to_string(control_file(&vm)).unwrap();
+        private::write(&control_file(&vm), text.replace("\"key\": \"", "\"key\": \"x").as_bytes()).unwrap();
+        assert!(unavailable());
+        private::write(&control_file(&vm), b"{").unwrap();
+        assert!(unavailable());
+        fs::remove_file(control_file(&vm)).unwrap();
+        assert!(unavailable());
+        // It counts as running, but nobody connects to it or ends its process.
+        assert!(matches!(state(&vm), VmState::Unknown(_)), "{:?}", state(&vm));
+        assert!(power_off(&vm).is_err() && open_console(&vm).is_err() && pause(&vm).is_err());
+
+        // What a hijacked VM process writes to its own folder is not looked at.
+        let key = ControlKey::generate().unwrap();
+        record(&vm, &info(&key)).unwrap();
+        let mut forged = serde_json::to_value(info(&key)).unwrap();
+        forged["pid"] = json!(4);
+        fs::write(legacy_file(&vm), forged.to_string()).unwrap();
+        assert_eq!(load(&vm).unwrap().pid, std::process::id());
+        // The supervisor removes it with the rest.
+        forget_own(&vm);
+        assert!(load(&vm).is_none());
+
+        // A VM of an older version.
+        fs::write(legacy_file(&vm), forged.to_string()).unwrap();
+        assert!(matches!(load(&vm).unwrap().credential, Credential::Legacy));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_foreign_program_on_the_port_is_reported() {
+        let (dir, vm) = bundle("foreign");
+        let l = control::listen(0).unwrap();
+        let mut info = info(&ControlKey::generate().unwrap());
+        info.monitor_port = l.local_addr().unwrap().port();
+        info.started = Utc::now() - chrono::Duration::seconds(60);
+        control::serve(l, Channel::Monitor, control::Access::Key(ControlKey::generate().unwrap()), |_| panic!("got in"));
+        record(&vm, &info).unwrap();
+        let VmState::Unknown(why) = state(&vm) else { panic!("{:?}", state(&vm)) };
+        assert!(why.contains("not the process of this VM"), "{why}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_look_does_not_forget_a_new_start() {
+        let (dir, vm) = bundle("late");
+        let key = ControlKey::generate().unwrap();
+        let old = RuntimeInfo { pid: 1, ..info(&key) };
+        record(&vm, &info(&key)).unwrap();
+        cleanup_after(&vm, &old);
+        assert!(load(&vm).is_some());
+        // Between two starts there is only the folder.
+        cleanup(&vm);
+        prepare_control_dir(&vm).unwrap();
+        cleanup_after(&vm, &old);
+        assert!(vm.control_dir().exists());
+        // A folder that somebody else prepared is not used.
+        fs::write(vm.control_dir().join("planted"), "x").unwrap();
+        prepare_control_dir(&vm).unwrap();
+        assert_eq!(fs::read_dir(vm.control_dir()).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_vm_process_gets_the_key() {
+        let key = ControlKey::generate().unwrap();
+        let text = secret_input(&key, Some("tpm-line"));
+        assert_eq!(parse_secret_input(&text).unwrap(), (key.clone(), "tpm-line"));
+        for bad in ["", "\n", "secret-line", "control-key:\n", "control-key:abcd\nsecret-line"] {
+            let e = format!("{:#}", parse_secret_input(bad).unwrap_err());
+            assert!(!e.contains("abcd") && !e.contains("secret-line"), "{e}");
+        }
+        // With administrator rights: from a file, once.
+        let (dir, vm) = bundle("start-key");
+        prepare_control_dir(&vm).unwrap();
+        private::write(&vm.control_dir().join(START_KEY_FILE), secret_input(&key, None).as_bytes()).unwrap();
+        assert_eq!(take_start_key(&vm).unwrap(), key);
+        assert!(take_start_key(&vm).is_err() && fs::read_dir(vm.control_dir()).unwrap().count() == 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

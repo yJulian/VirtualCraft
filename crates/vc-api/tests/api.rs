@@ -464,6 +464,8 @@ fn fake_vm_process(bundle: &vc_core::VmBundle) -> std::net::TcpListener {
         vnc_port: None,
         accelerator: "fake".into(),
         started: chrono::Utc::now() - chrono::Duration::seconds(60),
+        serial_open: false,
+        credential: Default::default(),
     };
     std::fs::create_dir_all(bundle.runtime_dir()).unwrap();
     std::fs::write(bundle.runtime_dir().join(vc_core::runtime::RUNTIME_FILE), serde_json::to_string(&info).unwrap()).unwrap();
