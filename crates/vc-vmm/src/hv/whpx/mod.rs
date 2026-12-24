@@ -470,6 +470,8 @@ const VMX_REGISTERS: u32 = vmx::TRUE_ENTRY_CTLS - vmx::BASIC + 1;
 const TSC: u32 = 0x2000;
 const TSC_DEADLINE: u32 = 0x2095;
 const INTERNAL_ACTIVITY_STATE: u32 = 0x8000_0005;
+/// The vCPU waits in HLT (`WHV_INTERNAL_ACTIVITY_REGISTER.HaltSuspend`).
+const HALT_SUSPEND: u64 = 1 << 1;
 
 impl HvVm for WhpxVm {
     fn hypervisor(&self) -> &'static str {
@@ -832,6 +834,12 @@ impl PicDelivery {
         if self.interruptible {
             let vector = exits.ext_int_acknowledge();
             self.interruptible = false;
+            // An injected ExtINT does not end a HLT by itself: the vCPU would
+            // sleep on, and the interrupt with it.
+            let activity = partition.get_register(0, INTERNAL_ACTIVITY_STATE)?.low;
+            if activity & HALT_SUSPEND != 0 {
+                partition.set_register(0, INTERNAL_ACTIVITY_STATE, RegisterValue::u64(activity & !HALT_SUSPEND))?;
+            }
             partition.set_register(0, reg::PENDING_EVENT, sys::ext_int_event(vector))
         } else if !self.window_requested {
             self.window_requested = true;

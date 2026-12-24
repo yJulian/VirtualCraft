@@ -643,8 +643,7 @@ other than 0) and `Vm::wait_for`.
 * **Logs** of all VMs are in `target/guest-tests/<case>/`; a failure also prints the end of the serial and process log.
 * **Exit code**: 0 passed, 1 failed, 77 nothing tested. Without a usable hypervisor all cases are reported as
   skipped (77), never as passed. Single cases are skipped if the host lacks a CPU model or the enlightenments.
-* **Known failures** (WHPX, December 2026): `halt` (a `CLI; HLT` does not leave the hypervisor) and `bios-iso`
-  (ISOLINUX sleeps in `HLT` through injected PIC interrupts). Both pass on KVM.
+* **Known failure** (WHPX, December 2026): `halt` (a `CLI; HLT` does not leave the hypervisor). It passes on KVM.
 * **Guest image**: one Alpine `virt` ISO, version and SHA-256 pinned in `src/image.rs`, downloaded once into the
   user's cache directory and verified on every run. Kernel and initramfs of the direct boot cases come out of
   the same ISO. `--bench` installs fio in the guest from Alpine's (signed) package repository.
