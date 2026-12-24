@@ -21,6 +21,7 @@ use crate::blkio::{self, IoQueue, Quiesce};
 use crate::bus::{read_le, write_le, IrqLine};
 use crate::devices::ioapic::IoApic;
 use crate::memory::GuestMemory;
+use crate::disklimit::{DiskLimits, LimitedDisk, Limiter};
 use crate::hv::HvVm;
 use crate::pci::{self, BarKind, BarSpec, PciConfig, PciDevice};
 use crate::state::{load_fields, save_fields};
@@ -40,8 +41,46 @@ const MDTS: u8 = 8;
 const MAX_TRANSFER: u64 = PAGE << MDTS;
 const NSID: u32 = 1;
 
-// CAP: MQES, CQR, TO (5 s), DSTRD 0, NVM command set, MPSMIN/MAX = 4 KiB.
-const CAP: u64 = (MAX_QUEUE_ENTRIES as u64 - 1) | 1 << 16 | 10 << 24 | 1 << 37;
+/// Linux gives up on a command after 30 s (and resets the controller). With
+/// limits the queues are kept so short that a full one takes no longer than
+/// this many seconds.
+const LIMITED_QUEUE_SECS: u64 = 10;
+/// ... and with a byte limit a command moves at most 2^5 pages (128 KiB).
+const LIMITED_MDTS: u8 = 5;
+
+/// What the controller offers the guest; less for a disk with limits.
+#[derive(Debug, Clone, Copy)]
+struct Offer {
+    io_queues: u32,
+    entries: u32,
+    mdts: u8,
+}
+
+impl Offer {
+    fn new(limits: DiskLimits) -> Self {
+        if limits.is_none() {
+            return Offer { io_queues: MAX_IO_QUEUES as u32, entries: MAX_QUEUE_ENTRIES, mdts: MDTS };
+        }
+        let mut entries = MAX_QUEUE_ENTRIES as u64;
+        let mut mdts = MDTS;
+        if limits.iops > 0 {
+            entries = entries.min(limits.iops as u64 * LIMITED_QUEUE_SECS);
+        }
+        if limits.bytes_per_sec > 0 {
+            mdts = LIMITED_MDTS;
+            entries = entries.min(limits.bytes_per_sec.saturating_mul(LIMITED_QUEUE_SECS) / (PAGE << mdts));
+        }
+        // A single queue: the depth counts for the disk, not for each vCPU.
+        Offer { io_queues: 1, entries: 1 << entries.max(4).ilog2(), mdts }
+    }
+
+    fn cap(&self) -> u64 {
+        CAP | (self.entries as u64 - 1)
+    }
+}
+
+// CAP without MQES (see `Offer`): CQR, TO (5 s), DSTRD 0, NVM command set, MPSMIN/MAX = 4 KiB.
+const CAP: u64 = 1 << 16 | 10 << 24 | 1 << 37;
 const VERSION: u32 = 0x0001_0300;
 
 const CC_EN: u32 = 1;
@@ -161,11 +200,13 @@ pub struct Nvme {
     msix_pending: Vec<bool>,
     /// Asynchronous event requests are held forever (no events are generated).
     pending_aer: u32,
+    offer: Offer,
 }
 
 impl Nvme {
     pub fn new(
-        disk: Box<dyn DiskImage>,
+        mut disk: Box<dyn DiskImage>,
+        limiter: Option<Arc<Limiter>>,
         serial: String,
         mem: Arc<GuestMemory>,
         hv: Arc<dyn HvVm>,
@@ -189,6 +230,10 @@ impl Nvme {
         uuid[6] = (uuid[6] & 0x0F) | 0x40;
         uuid[8] = (uuid[8] & 0x3F) | 0x80;
 
+        if let Some(l) = &limiter {
+            disk = LimitedDisk::wrap(disk, l.clone());
+        }
+        let offer = Offer::new(limiter.as_ref().map(|l| l.limits()).unwrap_or_default());
         let sectors = disk.size() / SECTOR;
         let mut ns = Namespace { disk, mem: mem.clone(), sectors };
         let io = IoQueue::spawn(&format!("nvme-{serial}"), move |job| match job {
@@ -198,6 +243,9 @@ impl Nvme {
                 None
             }
         });
+        if let Some(l) = limiter {
+            io.set_limiter(l);
+        }
 
         Nvme {
             cfg,
@@ -221,6 +269,7 @@ impl Nvme {
             msix: vec![MsixEntry { masked: true, ..Default::default() }; MAX_QUEUES],
             msix_pending: vec![false; MAX_QUEUES],
             pending_aer: 0,
+            offer,
         }
     }
 
@@ -495,7 +544,7 @@ impl Nvme {
         if qid == 0 || qid >= MAX_QUEUES || self.cqs[qid].active {
             return (SC_INVALID_QID, 0);
         }
-        if entries < 2 || entries > MAX_QUEUE_ENTRIES {
+        if entries < 2 || entries > self.offer.entries {
             return (SC_INVALID_QSIZE, 0);
         }
         if c.cdw11 & 1 == 0 || c.prp1 & (PAGE - 1) != 0 {
@@ -527,7 +576,7 @@ impl Nvme {
         if cqid == 0 || cqid >= MAX_QUEUES || !self.cqs[cqid].active {
             return (SC_INVALID_CQ, 0);
         }
-        if entries < 2 || entries > MAX_QUEUE_ENTRIES {
+        if entries < 2 || entries > self.offer.entries {
             return (SC_INVALID_QSIZE, 0);
         }
         if c.cdw11 & 1 == 0 || c.prp1 & (PAGE - 1) != 0 {
@@ -619,7 +668,7 @@ impl Nvme {
         ascii(&mut p[24..64], "VirtualCraft NVMe Controller");
         ascii(&mut p[64..72], "1.0");
         p[72] = 6; // RAB
-        p[77] = MDTS;
+        p[77] = self.offer.mdts;
         p[80..84].copy_from_slice(&VERSION.to_le_bytes());
         p[258] = 3; // ACL: 4 abort commands
         p[259] = 3; // AERL: 4 async event requests
@@ -648,8 +697,8 @@ impl Nvme {
         match c.cdw10 & 0xFF {
             0x07 => {
                 // Number of queues: grant what was asked for, within limits.
-                let nsq = (c.cdw11 & 0xFFFF).min(MAX_IO_QUEUES as u32 - 1);
-                let ncq = (c.cdw11 >> 16).min(MAX_IO_QUEUES as u32 - 1);
+                let nsq = (c.cdw11 & 0xFFFF).min(self.offer.io_queues - 1);
+                let ncq = (c.cdw11 >> 16).min(self.offer.io_queues - 1);
                 (SC_OK, ncq << 16 | nsq)
             }
             // Arbitration, power, temperature, error recovery, write cache,
@@ -662,7 +711,7 @@ impl Nvme {
     fn get_features(&mut self, c: &Command) -> Outcome {
         match c.cdw10 & 0xFF {
             0x07 => {
-                let n = MAX_IO_QUEUES as u32 - 1;
+                let n = self.offer.io_queues - 1;
                 (SC_OK, n << 16 | n)
             }
             0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0x08 | 0x09 | 0x0B | 0x0E => (SC_OK, 0),
@@ -676,9 +725,9 @@ impl Nvme {
     /// read whole (`wide`) or as two dwords.
     fn reg_read(&self, off: u64, wide: bool) -> u64 {
         match off {
-            0x00 if wide => CAP,
-            0x00 => CAP & 0xFFFF_FFFF,
-            0x04 => CAP >> 32,
+            0x00 if wide => self.offer.cap(),
+            0x00 => self.offer.cap() & 0xFFFF_FFFF,
+            0x04 => self.offer.cap() >> 32,
             0x08 => VERSION as u64,
             0x0C | 0x10 => self.intms as u64,
             0x14 => self.cc as u64,
@@ -1020,6 +1069,31 @@ mod tests {
 
     fn walk(prp1: u64, prp2: u64, len: u64, lists: &HashMap<u64, u64>) -> Option<Vec<(u64, usize)>> {
         prp_walk(prp1, prp2, len, |gpa| lists.get(&gpa).copied())
+    }
+
+    /// A full queue of the largest commands is through before Linux gives up
+    /// on them (30 s), at every limit.
+    #[test]
+    fn limited_disks_offer_short_queues() {
+        let max = Offer::new(DiskLimits::default());
+        assert_eq!((max.io_queues, max.entries, max.mdts), (63, 1024, 8));
+        assert_eq!(max.cap() & 0xFFFF, 1023);
+        for bytes_per_sec in [0, 1 << 20, 10 << 20, 1 << 30, 1 << 40, u64::MAX] {
+            for iops in [0, 10, 500, 100_000_000, u32::MAX] {
+                if bytes_per_sec == 0 && iops == 0 {
+                    continue;
+                }
+                let o = Offer::new(DiskLimits { bytes_per_sec, iops });
+                assert!((2..=MAX_QUEUE_ENTRIES).contains(&o.entries) && o.io_queues == 1, "{o:?}");
+                let n = o.entries as f64;
+                if iops > 0 {
+                    assert!(n / iops as f64 <= 15.0, "{iops} IOPS: {o:?}");
+                }
+                if bytes_per_sec > 0 {
+                    assert!(n * (PAGE << o.mdts) as f64 / bytes_per_sec as f64 <= 15.0, "{bytes_per_sec} B/s: {o:?}");
+                }
+            }
+        }
     }
 
     #[test]

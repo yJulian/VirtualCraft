@@ -664,6 +664,7 @@ mod tests {
             interface: DiskInterface::Virtio,
             readonly: false,
             cdrom: false,
+            limit: Default::default(),
         });
         let vm = VmBundle::create(dir, cfg).unwrap();
         vc_disk::vhdx::create_dynamic(&vm.root.join("disks/disk0.vhdx"), 8 << 20, vc_disk::vhdx::DEFAULT_BLOCK_SIZE).unwrap();
@@ -1034,6 +1035,7 @@ mod tests {
             interface: DiskInterface::Virtio,
             readonly: false,
             cdrom: false,
+            limit: Default::default(),
         });
         assert!(mark(&mut raw).unwrap_err().to_string().contains("VHDX"));
         let mut none = VmBundle::create(&lib, VmConfig::new("N", OsType::Linux)).unwrap();

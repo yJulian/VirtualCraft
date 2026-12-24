@@ -1153,7 +1153,7 @@ impl App {
                     let size = std::fs::metadata(vm.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or_else(|_| "missing!".into());
                     let kind = if d.cdrom { "CD/DVD".to_string() } else { d.interface.label().to_string() };
                     let name = d.file.file_name().map_or_else(|| d.file.display().to_string(), |n| n.to_string_lossy().into_owned());
-                    (name, format!("{} · {kind} · {size}{}", d.format.id().to_uppercase(), if d.readonly { " · read-only" } else { "" }))
+                    (name, format!("{} · {kind} · {size}{}{}", d.format.id().to_uppercase(), if d.readonly { " · read-only" } else { "" }, if d.cdrom || d.limit.is_none() { String::new() } else { format!(" · at most {}", d.limit.effective()) }))
                 })
                 .collect();
             let snapshots = snapshot::load(vm).ok().filter(|t| !t.is_empty()).map(|tree| {
@@ -1170,7 +1170,7 @@ impl App {
                             display += &format!(" · {} monitors", c.display.effective_monitors());
                         }
                     }
-                    kv_grid(ui, "ov-hw", vec![
+                    let mut rows = vec![
                         ("Display", display),
                         ("TPM", match tpm_dialog::status(ui.ctx(), vm) {
                             _ if !c.hardware.tpm => "off".into(),
@@ -1183,7 +1183,17 @@ impl App {
                         ("Network", c.network.mode.label().into()),
                         ("Backend", c.backend.kind.label().into()),
                         ("Will start with", will_start.clone()),
-                    ]);
+                    ];
+                    if let Some(p) = c.hardware.effective_cpu_limit() {
+                        rows.push(("CPU limit", format!("{p} % of {} vCPU", c.hardware.cpus)));
+                    }
+                    if c.hardware.large_pages != vc_core::LargePages::Off {
+                        rows.push(("Large pages", match vc_backends::large_page_support() {
+                            Ok(()) => "on".into(),
+                            Err(_) => "not available on this computer".into(),
+                        }));
+                    }
+                    kv_grid(ui, "ov-hw", rows);
                     if ui.link(RichText::new("Edit settings").color(chrome::Palette::ACCENT)).clicked() {
                         goto = Some(Tab::Settings);
                     }
@@ -1490,7 +1500,7 @@ impl App {
                     let rel = b.next_disk_path(format);
                     backends.create_disk(&b.resolve(&rel), format, size_gib << 30)?;
                     let interface = b.config.default_disk_interface();
-                    b.config.disks.push(vc_core::Disk { file: rel.clone(), format, interface, readonly: false, cdrom: false });
+                    b.config.disks.push(vc_core::Disk { file: rel.clone(), format, interface, readonly: false, cdrom: false, limit: Default::default() });
                     b.save()?;
                     Ok(JobDone::Message(format!("Disk {} ({size_gib} GiB) added", rel.display())))
                 });

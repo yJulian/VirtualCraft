@@ -217,6 +217,7 @@ mod tests {
             interface: DiskInterface::Sata,
             readonly: false,
             cdrom: false,
+            limit: Default::default(),
         });
         cfg.auto_snapshot = crate::config::AutoSnapshot { before_start: true, interval_hours: 0, keep: 2 };
         let vm = VmBundle::create(&tmp, cfg).unwrap();

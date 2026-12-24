@@ -74,7 +74,7 @@ fn pc() -> Pc {
         slot(0x28, Arc::new(Mutex::new(e1000))),
         slot(
             0x30,
-            Arc::new(Mutex::new(crate::nvme::Nvme::new(Box::new(MemDisk::new(64, 512, false)), "f".into(), env.mem.clone(), env.hv.clone(), env.ioapic.clone(), 11))),
+            Arc::new(Mutex::new(crate::nvme::Nvme::new(Box::new(MemDisk::new(64, 512, false)), None, "f".into(), env.mem.clone(), env.hv.clone(), env.ioapic.clone(), 11))),
         ),
     ]);
     bus.set_pci(pci.clone());
@@ -261,7 +261,7 @@ pub fn device_state(data: &[u8]) {
         2 => restore_pci(rest, vpci(Box::new(virtio::balloon::Balloon::new(RAM, true, env.mem.clone()).0))),
         3 => restore_pci(rest, vpci(Box::new(virtio::vsock::Vsock::new(Arc::default())))),
         4 => {
-            let dev = Arc::new(Mutex::new(crate::nvme::Nvme::new(Box::new(MemDisk::new(64, 512, false)), "f".into(), env.mem.clone(), env.hv.clone(), env.ioapic.clone(), 11)));
+            let dev = Arc::new(Mutex::new(crate::nvme::Nvme::new(Box::new(MemDisk::new(64, 512, false)), None, "f".into(), env.mem.clone(), env.hv.clone(), env.ioapic.clone(), 11)));
             crate::nvme::Nvme::bind(&dev);
             restore_pci(rest, dev)
         }

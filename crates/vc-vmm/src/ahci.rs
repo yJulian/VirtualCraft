@@ -166,7 +166,11 @@ impl Ahci {
             }
             let drive = Arc::new(Mutex::new(drive));
             let (d, mem) = (drive.clone(), mem.clone());
-            port.io = Some(IoQueue::spawn(&format!("ahci-p{i}"), move |job: SlotJob| run_slot(&d, &mem, i, job)));
+            let io = IoQueue::spawn(&format!("ahci-p{i}"), move |job: SlotJob| run_slot(&d, &mem, i, job));
+            if let Some(l) = drive.lock().unwrap().limiter() {
+                io.set_limiter(l.clone());
+            }
+            port.io = Some(io);
             port.drive = Some(drive);
         }
         for p in &mut ports {

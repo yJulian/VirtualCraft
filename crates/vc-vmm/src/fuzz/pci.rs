@@ -4,7 +4,7 @@
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use super::{ptr, Cur, Env, MemDisk, HEAP, RAM};
+use super::{limiter, ptr, Cur, Env, MemDisk, HEAP, RAM};
 use crate::ata::{AtaDrive, DriveKind};
 use crate::bus::PioDevice;
 use crate::memory::GuestMemory;
@@ -128,6 +128,7 @@ pub fn nvme(data: &[u8]) {
     let env = Env::new();
     let dev = Arc::new(Mutex::new(crate::nvme::Nvme::new(
         Box::new(MemDisk::new(256, 512, false)),
+        limiter(data),
         "fuzz".into(),
         env.mem.clone(),
         env.hv.clone(),
@@ -206,16 +207,16 @@ const SCSI_COMMANDS: &[u8] = &[
     0x00, 0x03, 0x12, 0x1A, 0x1B, 0x1E, 0x25, 0x28, 0x43, 0x46, 0x4A, 0x51, 0x5A, 0xA8, 0xBE, 0x42, 0x44, 0x55, 0x2A, 0x35, 0xBD, 0x4B, 0x23, 0xAD,
 ];
 
-fn drives() -> Vec<AtaDrive> {
+fn drives(data: &[u8]) -> Vec<AtaDrive> {
     vec![
-        AtaDrive::new(DriveKind::Disk, Box::new(MemDisk::new(128, 512, false)), "FUZZDISK".into()),
+        AtaDrive::new(DriveKind::Disk, Box::new(MemDisk::new(128, 512, false)), "FUZZDISK".into()).with_limiter(limiter(data)),
         AtaDrive::new(DriveKind::Cdrom, Box::new(MemDisk::new(64, 2048, true)), "FUZZCD".into()),
     ]
 }
 
 pub fn ahci(data: &[u8]) {
     let env = Env::new();
-    let dev = Arc::new(Mutex::new(crate::ahci::Ahci::new(drives(), env.mem.clone(), env.hv.clone(), env.ioapic.clone(), 10)));
+    let dev = Arc::new(Mutex::new(crate::ahci::Ahci::new(drives(data), env.mem.clone(), env.hv.clone(), env.ioapic.clone(), 10)));
     crate::ahci::Ahci::bind(&dev);
     let quiesce = dev.lock().unwrap().quiesce();
     let mut cur = Cur::new(data);
@@ -295,7 +296,7 @@ pub fn ide(data: &[u8]) {
     let env = Env::new();
     let ide = Arc::new(Mutex::new(crate::ide::Ide::new(
         [
-            Some(AtaDrive::new(DriveKind::Disk, Box::new(MemDisk::new(128, 512, false)), "FUZZDISK".into())),
+            Some(AtaDrive::new(DriveKind::Disk, Box::new(MemDisk::new(128, 512, false)), "FUZZDISK".into()).with_limiter(limiter(data))),
             None,
             Some(AtaDrive::new(DriveKind::Cdrom, Box::new(MemDisk::new(64, 2048, true)), "FUZZCD".into())),
             None,
@@ -303,6 +304,7 @@ pub fn ide(data: &[u8]) {
         env.mem.clone(),
         [env.irq(14), env.irq(15)],
     )));
+    let quiesce = crate::ide::Ide::bind(&ide);
     let mut ports = [
         crate::ide::IdePort::new(ide.clone(), 0, false),
         crate::ide::IdePort::new(ide.clone(), 0, true),
@@ -315,6 +317,10 @@ pub fn ide(data: &[u8]) {
     rig.host = Box::new(move |cur| {
         let ch = cur.below(2);
         let (cmd, ctl) = (ch * 2, ch * 2 + 1);
+        // A command held back by the limits ends now and then.
+        if let Some(q) = quiesce.as_ref().filter(|_| cur.u8() % 4 == 0) {
+            q.drain();
+        }
         match cur.u8() % 6 {
             // A task file register, or the data port.
             0 | 1 => {

@@ -163,6 +163,7 @@ pub fn enter(channel: &str, bundle: &Path, test: Option<&Path>) -> Result<()> {
             crate::vsock_host::prepare(&runtime::vsock_endpoint(&vm));
         }
     }
+    let _ = crate::largepages::support(); // reads /sys, which is closed afterwards
     let layers = sys::confine(&setup)?;
     let mode = setup.policy.mode;
     let missing: Vec<_> = layers.iter().filter(|l| !l.active).map(|l| format!("{} ({})", l.name, l.detail)).collect();

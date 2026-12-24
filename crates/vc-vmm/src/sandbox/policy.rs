@@ -266,6 +266,7 @@ mod tests {
             interface: vc_core::DiskInterface::Virtio,
             readonly: false,
             cdrom: false,
+            limit: Default::default(),
         });
         let p = Policy::for_vm(&vm, &[1234]);
         let ok = |path: &Path, access| p.allows(&path.canonicalize().unwrap(), access);

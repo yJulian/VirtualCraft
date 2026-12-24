@@ -20,12 +20,19 @@
 //! [`spin`]). Controllers that only ever have one command in flight (AHCI
 //! without NCQ) run a lone request on the vCPU instead
 //! ([`IoQueue::run_or_submit`]).
+//!
+//! A disk with limits ([`crate::disklimit`]) holds the completion of a request
+//! back until its budget covers it; only the worker waits for that. Whoever
+//! needs the queue empty (pause, snapshot, reset, power-off) ends the waiting:
+//! what is queued then runs at full speed and is worked off afterwards.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError, Weak};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
+
+use crate::disklimit::Limiter;
 
 /// Completions are reported at least every this many requests while more
 /// are queued (interrupt coalescing without adding latency to the last one).
@@ -70,13 +77,21 @@ pub fn deliver<T: ?Sized>(weak: &Weak<Mutex<T>>, block: bool, f: impl FnOnce(&mu
     true
 }
 
+enum Work<J, C> {
+    Run(J),
+    /// Ran on the submitting thread; its completion is held back by the limits.
+    Hold(C),
+}
+
 struct State<J, C> {
-    jobs: VecDeque<J>,
+    jobs: VecDeque<Work<J, C>>,
     done: Vec<C>,
     /// Submitted requests whose completion is not queued yet.
     busy: usize,
     /// Completions wait for the delivery thread.
     undelivered: bool,
+    /// Threads waiting for the queue to empty: limits do not count for them.
+    hurry: usize,
     stop: bool,
 }
 
@@ -90,6 +105,8 @@ struct Inner<J, C> {
     state: Mutex<State<J, C>>,
     work: Condvar,
     idle: Condvar,
+    /// Ends the worker's wait for the limiter (`hurry`, `stop`).
+    unhold: Condvar,
     /// Wakes the delivery thread.
     pending: Condvar,
     hook: OnceLock<Hook>,
@@ -97,13 +114,52 @@ struct Inner<J, C> {
     exec: Exec<J, C>,
     /// Counts submissions to the worker (it polls this before parking).
     submitted: AtomicUsize,
+    limiter: OnceLock<Arc<Limiter>>,
 }
 
 impl<J, C> Inner<J, C> {
     fn wait_idle(&self) {
         let mut s = self.state.lock().unwrap();
+        if s.busy == 0 {
+            return;
+        }
+        s.hurry += 1;
+        self.unhold.notify_all();
         while s.busy > 0 {
             s = self.idle.wait(s).unwrap();
+        }
+        s.hurry -= 1;
+    }
+
+    /// Whether the request that just ran put the disk over its limits.
+    fn over_limit(&self) -> bool {
+        self.limiter.get().is_some_and(|l| l.take_charged() && !l.debt().is_zero())
+    }
+
+    /// Waits (on the worker) until the disk is within its limits again.
+    fn hold(&self) {
+        let Some(limiter) = self.limiter.get() else { return };
+        let mut s = self.state.lock().unwrap();
+        if !s.done.is_empty() {
+            // Earlier requests are not part of this wait.
+            drop(s);
+            self.signal();
+            s = self.state.lock().unwrap();
+        }
+        while s.hurry == 0 && !s.stop {
+            let debt = limiter.debt();
+            if debt.is_zero() {
+                return;
+            }
+            s = self.unhold.wait_timeout(s, debt).unwrap().0;
+        }
+    }
+
+    /// Delivers the queued completions from the worker.
+    fn signal(&self) {
+        if !self.deliver_soon() {
+            self.state.lock().unwrap().undelivered = true;
+            self.pending.notify_one();
         }
     }
 
@@ -177,14 +233,17 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
                 done: Vec::new(),
                 busy: 0,
                 undelivered: false,
+                hurry: 0,
                 stop: false,
             }),
             work: Condvar::new(),
             idle: Condvar::new(),
+            unhold: Condvar::new(),
             pending: Condvar::new(),
             hook: OnceLock::new(),
             exec: Mutex::new(Box::new(exec)),
             submitted: AtomicUsize::new(0),
+            limiter: OnceLock::new(),
         });
         let shared = inner.clone();
         let handle = std::thread::Builder::new()
@@ -209,7 +268,19 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
                         None => return, // stopped and nothing left
                     }
                 };
-                let c = (shared.exec.lock().unwrap())(job);
+                let c = match job {
+                    Work::Run(job) => {
+                        let c = (shared.exec.lock().unwrap())(job);
+                        if shared.over_limit() {
+                            shared.hold();
+                        }
+                        c
+                    }
+                    Work::Hold(c) => {
+                        shared.hold();
+                        c
+                    }
+                };
                 let signal = {
                     let mut s = shared.state.lock().unwrap();
                     s.done.push(c);
@@ -219,9 +290,8 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
                     }
                     s.jobs.is_empty() || s.done.len() >= BATCH
                 };
-                if signal && !shared.deliver_soon() {
-                    shared.state.lock().unwrap().undelivered = true;
-                    shared.pending.notify_one();
+                if signal {
+                    shared.signal();
                 }
             })
             .expect("start disk I/O thread");
@@ -265,10 +335,22 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
         Binder(self.inner.clone())
     }
 
+    /// Holds completions back while the disk is over its limits (set once,
+    /// before the first request). The requests charge `limiter` themselves,
+    /// see [`crate::disklimit::LimitedDisk`].
+    pub fn set_limiter(&self, limiter: Arc<Limiter>) {
+        let _ = self.inner.limiter.set(limiter);
+    }
+
     pub fn submit(&self, job: J) {
         let mut s = self.inner.state.lock().unwrap();
-        s.jobs.push_back(job);
         s.busy += 1;
+        self.enqueue(&mut s, Work::Run(job));
+    }
+
+    /// Queues work that already counts as busy.
+    fn enqueue(&self, s: &mut State<J, C>, work: Work<J, C>) {
+        s.jobs.push_back(work);
         self.inner.submitted.fetch_add(1, Ordering::Release);
         self.inner.work.notify_one();
     }
@@ -286,16 +368,19 @@ impl<J: Send + 'static, C: Send + 'static> IoQueue<J, C> {
         {
             let mut s = self.inner.state.lock().unwrap();
             if s.busy > 0 || s.stop {
-                s.jobs.push_back(job);
                 s.busy += 1;
-                self.inner.submitted.fetch_add(1, Ordering::Release);
-                self.inner.work.notify_one();
+                self.enqueue(&mut s, Work::Run(job));
                 return false;
             }
             s.busy += 1;
         }
         let c = (self.inner.exec.lock().unwrap())(job);
+        let over_limit = self.inner.over_limit();
         let mut s = self.inner.state.lock().unwrap();
+        if over_limit {
+            self.enqueue(&mut s, Work::Hold(c)); // the worker waits, not the vCPU
+            return false;
+        }
         s.done.push(c);
         s.busy -= 1;
         if s.busy == 0 {
@@ -331,6 +416,7 @@ impl<J, C> Drop for IoQueue<J, C> {
     fn drop(&mut self) {
         self.inner.state.lock().unwrap().stop = true;
         self.inner.work.notify_all();
+        self.inner.unhold.notify_all();
         self.inner.pending.notify_all();
         // The worker finishes what is queued and exits. It may itself drop
         // the last reference to the controller (from the hook), so only
@@ -346,6 +432,8 @@ impl<J, C> Drop for IoQueue<J, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disklimit::{DiskLimits, LimitedDisk};
+    use vc_disk::DiskImage;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -430,6 +518,80 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("completion not delivered");
+    }
+
+    /// A queue whose jobs charge a 10 IOPS limiter. The burst covers one
+    /// request, every further one costs 100 ms.
+    fn limited_queue() -> IoQueue<u32, u32> {
+        let limiter = Limiter::new(DiskLimits { bytes_per_sec: 0, iops: 10 }).unwrap();
+        let mut disk = LimitedDisk::wrap(Box::new(NoDisk), limiter.clone());
+        let q = IoQueue::spawn("test-io", move |n: u32| {
+            disk.flush().unwrap();
+            n
+        });
+        q.set_limiter(limiter);
+        q
+    }
+
+    struct NoDisk;
+    impl DiskImage for NoDisk {
+        fn size(&self) -> u64 {
+            0
+        }
+        fn read_at(&mut self, _: u64, _: &mut [u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn write_at(&mut self, _: u64, _: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn limits_hold_completions_back_in_order() {
+        let q = limited_queue();
+        let start = Instant::now();
+        let mut got = Vec::new();
+        for n in 0..5 {
+            q.submit(n);
+        }
+        while got.len() < 5 {
+            got.extend(q.take_done());
+            std::thread::sleep(Duration::from_millis(1));
+            assert!(start.elapsed() < Duration::from_secs(20));
+        }
+        assert_eq!(got, (0..5).collect::<Vec<_>>());
+        // 5 requests at 10 per second, one of them from the burst.
+        assert!(start.elapsed() >= Duration::from_millis(350), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn nobody_waits_for_a_throttled_queue() {
+        // 200 requests at 10 per second would take 20 s.
+        let q = limited_queue();
+        for n in 0..200 {
+            q.submit(n);
+        }
+        let start = Instant::now();
+        q.wait_idle();
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(q.take_done(), (0..200).collect::<Vec<_>>());
+        // The debt stays: a reset is no way around the limit. The lone
+        // request runs here, but its completion waits on the worker.
+        let start = Instant::now();
+        assert!(!q.run_or_submit(7));
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        assert_eq!(q.busy(), 1);
+        assert!(q.take_done().is_empty());
+        let start = Instant::now();
+        q.submit(8);
+        drop(q);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]

@@ -204,6 +204,9 @@ pub fn hyperv_notes(vm: &VmBundle) -> Vec<String> {
     if cfg.network.mode.is_named() {
         notes.push("Internal and host-only networks run on the native backend only (Hyper-V uses the Default Switch)".into());
     }
+    if cfg.hardware.effective_cpu_limit().is_some() || cfg.disks.iter().any(|d| !d.limit.is_none()) {
+        notes.push("CPU and disk limits apply on the native backend only".into());
+    }
     if cfg.os == OsType::Windows {
         notes.push("Windows guests get Secure Boot and a virtual TPM (Windows 11 compatible)".into());
     }

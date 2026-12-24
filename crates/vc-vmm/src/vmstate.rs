@@ -83,6 +83,7 @@ pub(crate) struct DiskSlot {
     size: u64,
     read_only: bool,
     granularity: u64,
+    discard_writes: bool,
 }
 
 impl DiskSlot {
@@ -91,6 +92,7 @@ impl DiskSlot {
             size: image.size(),
             read_only: image.is_read_only(),
             granularity: image.discard_granularity(),
+            discard_writes: image.discard_writes_zeros(),
             image: Arc::new(Mutex::new(Some(image))),
         }
     }
@@ -134,6 +136,10 @@ impl DiskImage for DiskSlot {
 
     fn discard_granularity(&self) -> u64 {
         self.granularity
+    }
+
+    fn discard_writes_zeros(&self) -> bool {
+        self.discard_writes
     }
 }
 

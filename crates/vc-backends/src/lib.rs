@@ -13,7 +13,7 @@ pub mod ops;
 pub use vc_hyperv::{hyperv_notes, DEPRECATED as HYPERV_DEPRECATED};
 #[cfg(windows)]
 pub use vc_hyperv::grant_hyperv_access;
-pub use vc_vmm::backend::{cpu_models, native_notes, nested_support};
+pub use vc_vmm::backend::{cpu_models, large_page_support, native_notes, nested_support};
 pub use vc_vmm::pinning::host_cpu_count;
 pub use vc_vmm::bridge::{list_adapters as bridge_adapters, npcap_installed, BridgeAdapter, NPCAP_URL};
 
@@ -112,6 +112,40 @@ mod tests {
     use super::*;
     use vc_core::{Disk, DiskFormat, DiskInterface, OsType, VmConfig};
 
+    #[test]
+    fn resource_limits_are_checked_when_set() {
+        use ops::{apply_patch, DiskLimitPatch, VmPatch};
+        let dir = std::env::temp_dir().join(format!("vc-backends-{}", uuid::Uuid::new_v4()));
+        let mut lib = vc_core::Library::open_home(dir.join("home")).unwrap();
+        let mut cfg = VmConfig::new("Limits", OsType::Linux);
+        for cdrom in [false, true] {
+            cfg.disks.push(Disk { file: "disks/d.img".into(), format: DiskFormat::Raw, interface: DiskInterface::Virtio, readonly: cdrom, cdrom, limit: Default::default() });
+        }
+        let mut vm = VmBundle::create(&dir, cfg).unwrap();
+        let disk = |disk, bytes_per_sec, iops| VmPatch { disk_limits: Some(vec![DiskLimitPatch { disk, bytes_per_sec, iops }]), ..Default::default() };
+
+        apply_patch(&mut lib, &mut vm, &VmPatch { cpu_limit: Some(50), ..disk(0, 50 << 20, 500) }).unwrap();
+        let saved = VmBundle::open(&vm.root).unwrap().config;
+        assert_eq!(saved.hardware.effective_cpu_limit(), Some(50));
+        assert_eq!((saved.disks[0].limit.bytes_per_sec, saved.disks[0].limit.iops), (50 << 20, 500));
+
+        let cpu = |p| VmPatch { cpu_limit: Some(p), ..Default::default() };
+        for bad in [cpu(0), cpu(9), cpu(101), disk(0, 1000, 0), disk(0, 0, 1), disk(1, 50 << 20, 0), disk(2, 0, 500)] {
+            assert!(apply_patch(&mut lib, &mut vm, &bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(VmBundle::open(&vm.root).unwrap().config, saved);
+        // Zero takes the limits away, also "from" a CD/DVD drive.
+        apply_patch(&mut lib, &mut vm, &VmPatch { cpu_limit: Some(100), ..disk(0, 0, 0) }).unwrap();
+        apply_patch(&mut lib, &mut vm, &disk(1, 0, 0)).unwrap();
+        assert!(vm.config.disks[0].limit.is_none() && vm.config.hardware.effective_cpu_limit().is_none());
+
+        // Only the CPU limit can change while the VM runs.
+        assert!(cpu(50).only_management());
+        assert!(!disk(0, 0, 0).only_management());
+        assert!(!VmPatch { large_pages: Some(vc_core::LargePages::Auto), ..Default::default() }.only_management());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A template must be refused before anything is touched: the automatic
     /// "before start" snapshot would freeze (rename) the base disk of its clones.
     #[test]
@@ -119,7 +153,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vc-backends-{}", uuid::Uuid::new_v4()));
         let mut cfg = VmConfig::new("Tpl", OsType::Linux);
         cfg.auto_snapshot.before_start = true;
-        cfg.disks.push(Disk { file: "disks/disk0.vhdx".into(), format: DiskFormat::Vhdx, interface: DiskInterface::Virtio, readonly: false, cdrom: false });
+        cfg.disks.push(Disk { file: "disks/disk0.vhdx".into(), format: DiskFormat::Vhdx, interface: DiskInterface::Virtio, readonly: false, cdrom: false, limit: Default::default() });
         let mut vm = VmBundle::create(&dir, cfg).unwrap();
         vc_disk::vhdx::create_dynamic(&vm.root.join("disks/disk0.vhdx"), 8 << 20, vc_disk::vhdx::DEFAULT_BLOCK_SIZE).unwrap();
         vc_core::template::mark(&mut vm).unwrap();

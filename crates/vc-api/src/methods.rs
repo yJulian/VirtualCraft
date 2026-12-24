@@ -228,7 +228,8 @@ fn vm_detail(_shared: &Shared, b: &VmBundle) -> Value {
         vnc.insert("password_set".into(), json!(!b.config.vnc.password.is_empty()));
     }
     let rt = runtime::summary(b).map(|s| {
-        json!({ "backend": s.backend.id(), "pid": s.pid, "accelerator": s.accelerator, "started": s.started.to_rfc3339(), "serial": s.serial, "vnc": s.vnc, "sandbox": runtime::sandbox_status(b) })
+        json!({ "backend": s.backend.id(), "pid": s.pid, "accelerator": s.accelerator, "started": s.started.to_rfc3339(), "serial": s.serial, "vnc": s.vnc, "sandbox": runtime::sandbox_status(b),
+            "large_pages": runtime::large_page_status(b) })
     });
     let o = v.as_object_mut().unwrap();
     o.insert("config".into(), config);

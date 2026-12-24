@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vc_disk::DiskImage;
 
+use crate::disklimit::{LimitedDisk, Limiter};
 use crate::state::{load_fields, save_fields};
 
 pub const STATUS_ERR: u8 = 0x01;
@@ -134,6 +135,7 @@ pub struct AtaDrive {
     /// UNIT ATTENTION "medium may have changed".
     unit_attention: bool,
     media: MediaSlot,
+    limiter: Option<Arc<Limiter>>,
 }
 
 /// Reads `len` bytes the host transfers for a write command.
@@ -156,7 +158,21 @@ impl AtaDrive {
             removal_pending: false,
             unit_attention: false,
             media: Arc::new(Mutex::new(None)),
+            limiter: None,
         }
+    }
+
+    /// Limits of a hard disk; the controller holds its completions back.
+    pub fn with_limiter(mut self, limiter: Option<Arc<Limiter>>) -> Self {
+        if let Some(l) = &limiter {
+            self.image = LimitedDisk::wrap(self.image, l.clone());
+        }
+        self.limiter = limiter;
+        self
+    }
+
+    pub fn limiter(&self) -> Option<&Arc<Limiter>> {
+        self.limiter.as_ref()
     }
 
     /// Where the host hands in a new medium (or an eject) at runtime.

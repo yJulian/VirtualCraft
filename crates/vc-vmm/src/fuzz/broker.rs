@@ -85,7 +85,7 @@ pub fn broker(data: &[u8]) {
     if flags & 1 != 0 {
         let _ = vc_disk::vhdx::create_dynamic(&vm.disks_dir().join("base.vhdx"), 16 << 20, vc_disk::vhdx::DEFAULT_BLOCK_SIZE);
     }
-    vm.config.disks.push(vc_core::Disk { file: "disks/disk0.vhdx".into(), format: DiskFormat::Vhdx, interface: vc_core::DiskInterface::Virtio, readonly: false, cdrom: false });
+    vm.config.disks.push(vc_core::Disk { file: "disks/disk0.vhdx".into(), format: DiskFormat::Vhdx, interface: vc_core::DiskInterface::Virtio, readonly: false, cdrom: false, limit: Default::default() });
     let _ = vm.save();
     // The policy follows the parent chain of the image (parsing the file).
     let Ok(broker) = Broker::new(&vm, &[5900]) else { return };

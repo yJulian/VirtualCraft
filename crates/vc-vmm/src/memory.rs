@@ -63,6 +63,37 @@ mod os {
         }
     }
 
+    /// Like [`alloc`], but placed so that the 2 MiB blocks of the guest
+    /// (`gpa`) are 2 MiB blocks of the host, and with huge pages asked for.
+    /// `None`: no memory; the error: memory, but no huge pages.
+    #[cfg(target_os = "linux")]
+    pub fn alloc_large(size: usize, gpa: u64) -> Option<(*mut u8, std::io::Result<()>)> {
+        const LARGE: usize = 2 << 20;
+        let total = size.checked_add(LARGE)?;
+        let start = alloc(total);
+        if start.is_null() {
+            return None;
+        }
+        let skip = (gpa as usize % LARGE).wrapping_sub(start as usize) % LARGE;
+        // SAFETY: cuts the unused ends (whole pages) off the mapping just made
+        // and advises on the rest.
+        unsafe {
+            let p = start.add(skip);
+            if skip > 0 {
+                libc::munmap(start as _, skip);
+            }
+            libc::munmap(p.add(size) as _, total - skip - size);
+            let r = libc::madvise(p as _, size, libc::MADV_HUGEPAGE);
+            Some((p, if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }))
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn alloc_large(size: usize, _gpa: u64) -> Option<(*mut u8, std::io::Result<()>)> {
+        let p = alloc(size);
+        (!p.is_null()).then(|| (p, Err(std::io::ErrorKind::Unsupported.into())))
+    }
+
     #[cfg(unix)]
     pub fn alloc(size: usize) -> *mut u8 {
         // SAFETY: anonymous private mapping, no file involved. MAP_NORESERVE:
@@ -116,6 +147,8 @@ struct Region {
 /// vCPUs; accessors therefore copy data instead of handing out references.
 pub struct GuestMemory {
     regions: Vec<Region>,
+    /// Whether large pages were asked for and what came of it.
+    large: Option<Result<(), String>>,
 }
 
 // SAFETY: the allocations live as long as GuestMemory and are only accessed
@@ -126,12 +159,31 @@ unsafe impl Sync for GuestMemory {}
 impl GuestMemory {
     /// Allocates the given `(gpa, size)` ranges.
     pub fn new(ranges: &[(u64, u64)]) -> Result<Self> {
+        Self::with_large_pages(ranges, false)
+    }
+
+    /// [`GuestMemory::new`], with 2 MiB pages where the host has them if
+    /// `large` is set. Without them the memory still works.
+    pub fn with_large_pages(ranges: &[(u64, u64)], large: bool) -> Result<Self> {
         let mut regions = Vec::new();
+        let mut outcome = large.then_some(Ok(()));
         for &(gpa, size) in ranges {
             if size == 0 {
                 continue;
             }
-            let host = os::alloc(size as usize);
+            let host = if large {
+                match os::alloc_large(size as usize, gpa) {
+                    Some((p, r)) => {
+                        if let Err(e) = r {
+                            outcome = Some(Err(e.to_string()));
+                        }
+                        p
+                    }
+                    None => std::ptr::null_mut(),
+                }
+            } else {
+                os::alloc(size as usize)
+            };
             if host.is_null() {
                 bail!(
                     "Guest memory ({} MiB) could not be allocated",
@@ -140,7 +192,12 @@ impl GuestMemory {
             }
             regions.push(Region { gpa, size, host });
         }
-        Ok(GuestMemory { regions })
+        Ok(GuestMemory { regions, large: outcome })
+    }
+
+    /// `None`: not asked for; the error: asked for but not available.
+    pub fn large_pages(&self) -> Option<Result<(), String>> {
+        self.large.clone()
     }
 
     /// `(gpa, size, host pointer)` of every region, for mapping.
@@ -361,6 +418,29 @@ mod tests {
         // Untouched neighbours keep their contents.
         mem.read(0x12_0000, &mut b).unwrap();
         assert_eq!(b, [0xAB; 8]);
+    }
+
+    /// Large pages: same content and discard behaviour, and on Linux the
+    /// blocks of guest and host line up.
+    #[test]
+    fn large_page_memory_works_like_any_other() {
+        let ranges = [(0, 0xA_0000), (0xC_0000, 6 << 20), (4 << 30, 4 << 20)];
+        let mem = GuestMemory::with_large_pages(&ranges, true).unwrap();
+        assert!(mem.large_pages().is_some());
+        for (gpa, size, host) in mem.regions() {
+            if cfg!(target_os = "linux") {
+                assert_eq!(host as u64 % (2 << 20), gpa % (2 << 20));
+            }
+            mem.write(gpa, &vec![0xAB; size as usize]).unwrap();
+        }
+        // One 4 KiB page out of a 2 MiB block.
+        assert_eq!(mem.discard(0x40_1000, 0x1000), 0x1000);
+        let base = mem.regions().nth(1).unwrap().2;
+        assert!(!resident(unsafe { base.add(0x40_1000 - 0xC_0000) }));
+        assert_eq!(mem.read_u64(0x40_0FF8).unwrap(), 0xABAB_ABAB_ABAB_ABAB);
+        assert_eq!(mem.read_u64(0x40_2000).unwrap(), 0xABAB_ABAB_ABAB_ABAB);
+        mem.write_u64(0x40_1000, 5).unwrap();
+        assert_eq!(mem.read_u64(0x40_1000).unwrap(), 5);
     }
 
     #[test]

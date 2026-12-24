@@ -248,6 +248,15 @@ struct CreateArgs {
     /// Nested virtualization (native backend): the guest can run its own hypervisor (KVM, Hyper-V, WSL2)
     #[arg(long)]
     nested: bool,
+    /// CPU limit in percent of the VM's vCPUs, 10 to 100 (native backend; 100 = no limit)
+    #[arg(long, value_parser = parse_cpu_limit)]
+    cpu_limit: Option<u32>,
+    /// Large pages for the VM's memory (native backend): off, auto or require
+    #[arg(long)]
+    large_pages: Option<vc_core::LargePages>,
+    /// Limits of the disk (native backend), e.g. bps=50M,iops=500
+    #[arg(long, value_parser = vc_core::DiskLimit::parse)]
+    disk_limit: Option<vc_core::DiskLimit>,
     /// Memory, e.g. 2G or 512M
     #[arg(long)]
     memory: Option<String>,
@@ -349,6 +358,15 @@ struct SetArgs {
     /// Nested virtualization on or off (native backend: the guest can run its own hypervisor)
     #[arg(long, value_parser = parse_on_off)]
     nested: Option<bool>,
+    /// CPU limit in percent of the VM's vCPUs, 10 to 100 (native backend; 100 = no limit; also while the VM runs)
+    #[arg(long, value_parser = parse_cpu_limit)]
+    cpu_limit: Option<u32>,
+    /// Large pages for the VM's memory (native backend): off, auto or require
+    #[arg(long)]
+    large_pages: Option<vc_core::LargePages>,
+    /// Limits of a disk (native backend), e.g. 0:bps=50M,iops=500 or 0:off (can be repeated)
+    #[arg(long, value_name = "DISK:LIMITS", value_parser = parse_disk_limit)]
+    disk_limit: Vec<ops::DiskLimitPatch>,
     #[arg(long)]
     memory: Option<String>,
     #[arg(long)]
@@ -730,6 +748,19 @@ enum SnapshotCommand {
     Prune { vm: String },
 }
 
+fn parse_cpu_limit(s: &str) -> Result<u32, String> {
+    let percent = s.trim().trim_end_matches('%').parse().map_err(|_| format!("invalid percentage: \"{s}\""))?;
+    vc_core::check_cpu_limit(percent).map(|()| percent)
+}
+
+/// Parses `DISK:LIMITS`, e.g. `0:bps=50M,iops=500`.
+fn parse_disk_limit(s: &str) -> Result<ops::DiskLimitPatch, String> {
+    let (disk, limits) = s.split_once(':').ok_or("expected <disk>:<limits>, e.g. 0:bps=50M,iops=500 or 0:off")?;
+    let disk = disk.trim().parse().map_err(|_| format!("invalid disk number: \"{disk}\""))?;
+    let l = vc_core::DiskLimit::parse(limits)?;
+    Ok(ops::DiskLimitPatch { disk, bytes_per_sec: l.bytes_per_sec, iops: l.iops })
+}
+
 /// "on"/"off" (also true/false, yes/no, 1/0) for switches.
 fn parse_on_off(s: &str) -> Result<bool, String> {
     match s.to_ascii_lowercase().as_str() {
@@ -943,6 +974,9 @@ fn run(cli: Cli) -> Result<()> {
                 cpu_model: a.cpu_model,
                 cpu_pinning: a.cpu_pinning,
                 nested: a.nested,
+                cpu_limit: a.cpu_limit,
+                large_pages: a.large_pages,
+                disk_limit: a.disk_limit.map(|l| ops::NewDiskLimit { bytes_per_sec: l.bytes_per_sec, iops: l.iops }),
                 memory_mib: a.memory.as_deref().map(parse_memory_mib).transpose()?,
                 disk_size: Some(parse_size(&a.disk_size).map_err(anyhow::Error::msg)?),
                 disk_format: Some(a.disk_format),
@@ -1007,6 +1041,14 @@ fn run(cli: Cli) -> Result<()> {
             }
             if c.hardware.nested {
                 println!("Nested virt: on");
+            }
+            if let Some(p) = c.hardware.effective_cpu_limit() {
+                println!("CPU limit:   {p} % of {} vCPU(s)", c.hardware.cpus);
+            }
+            match runtime::large_page_status(&b) {
+                Some(s) if s.mode != "off" => println!("Large pages: {}: {}", s.mode, s.detail),
+                None if c.hardware.large_pages != vc_core::LargePages::Off => println!("Large pages: {}", c.hardware.large_pages.id()),
+                _ => {}
             }
             println!("Firmware:    {}", c.hardware.firmware.label());
             let accel = if c.display.accel3d { ", 3D" } else { "" };
@@ -1085,7 +1127,8 @@ fn run(cli: Cli) -> Result<()> {
             for (i, d) in c.disks.iter().enumerate() {
                 let size = std::fs::metadata(b.resolve(&d.file)).map(|m| format_size(m.len())).unwrap_or("missing".into());
                 let kind = if d.cdrom { "CD/DVD" } else { d.interface.id() };
-                println!("Disk {i}:      {} ({}, {kind}, {size})", d.file.display(), d.format.id());
+                let limit = if d.cdrom || d.limit.is_none() { String::new() } else { format!(", at most {}", d.limit.effective()) };
+                println!("Disk {i}:      {} ({}, {kind}, {size}{limit})", d.file.display(), d.format.id());
             }
             for p in b.validate() {
                 println!("Problem:     {p}");
@@ -1112,6 +1155,9 @@ fn run(cli: Cli) -> Result<()> {
                 cpu_model: a.cpu_model,
                 cpu_pinning: a.cpu_pinning,
                 nested: a.nested,
+                cpu_limit: a.cpu_limit,
+                large_pages: a.large_pages,
+                disk_limits: (!a.disk_limit.is_empty()).then_some(a.disk_limit),
                 iso: a.iso,
                 no_iso: a.no_iso,
                 kernel: a.kernel,
@@ -1270,7 +1316,7 @@ fn run(cli: Cli) -> Result<()> {
                 let bytes = parse_size(&size).map_err(anyhow::Error::msg)?;
                 backends.create_disk(&b.resolve(&rel), format, bytes)?;
                 let interface = b.config.default_disk_interface();
-                b.config.disks.push(Disk { file: rel.clone(), format, interface, readonly: false, cdrom: false });
+                b.config.disks.push(Disk { file: rel.clone(), format, interface, readonly: false, cdrom: false, limit: Default::default() });
                 b.save()?;
                 println!("Disk {} ({}) added.", rel.display(), format_size(bytes));
             }
@@ -1281,7 +1327,7 @@ fn run(cli: Cli) -> Result<()> {
                 let cdrom = cdrom || image.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"));
                 let file = if copy { copy_into_bundle(&b, &image, "disks")? } else { absolute(&image)? };
                 let interface = b.config.default_disk_interface();
-                b.config.disks.push(Disk { file, format, interface, readonly: false, cdrom });
+                b.config.disks.push(Disk { file, format, interface, readonly: false, cdrom, limit: Default::default() });
                 b.save()?;
                 println!("{} attached.", if cdrom { "CD/DVD image" } else { "Image" });
             }

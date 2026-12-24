@@ -733,6 +733,7 @@ mod tests {
             interface: crate::DiskInterface::Sata,
             readonly: cdrom,
             cdrom,
+            limit: Default::default(),
         };
         cfg.disks.push(disk("disks/disk0.img", false));
         if other_cd {

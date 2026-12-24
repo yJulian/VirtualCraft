@@ -334,7 +334,7 @@ pub fn blk(data: &[u8]) {
     let mem = guest_ram();
     let mut cur = Cur::new(data);
     let disk = MemDisk::new(64, 512, cur.u8() % 4 == 0);
-    let blk = virtio::blk::Block::new(Box::new(disk), "fuzz".into(), mem.clone());
+    let blk = virtio::blk::Block::new(Box::new(disk), super::limiter(data), "fuzz".into(), mem.clone());
     let (binder, quiesce) = (blk.binder(), blk.quiesce());
     let pci = Arc::new(Mutex::new(VirtioPci::new(Box::new(blk), mem.clone(), Arc::new(NullVm), None)));
     binder.bind(&pci);

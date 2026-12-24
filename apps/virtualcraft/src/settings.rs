@@ -57,6 +57,33 @@ fn tool_item(ui: &mut egui::Ui, label: &str, reason: Option<&str>) -> bool {
     .clicked()
 }
 
+/// Limits of a disk, in a menu whose button shows whether there are any.
+fn disk_limit_menu(ui: &mut egui::Ui, limit: &mut vc_core::DiskLimit) {
+    const MIB: u64 = 1 << 20;
+    let title = if limit.is_none() { "Limits".to_string() } else { limit.effective().to_string() };
+    ui.menu_button(title, |ui| {
+        ui.label("At most, reads and writes together (native backend)");
+        let off = |v: f64, _: std::ops::RangeInclusive<usize>| if v == 0.0 { "no limit".to_string() } else { format!("{v}") };
+        ui.horizontal(|ui| {
+            // Keeps a value from vm.toml that is not whole MiB unless it is edited.
+            let mut mib = limit.bytes_per_sec.div_ceil(MIB);
+            let max = vc_core::DiskLimit::MAX_BYTES_PER_SEC / MIB;
+            if ui.add(egui::DragValue::new(&mut mib).range(0..=max).custom_formatter(off)).changed() {
+                limit.bytes_per_sec = mib * MIB;
+            }
+            ui.label("MiB per second");
+        });
+        ui.horizontal(|ui| {
+            let mut iops = limit.iops;
+            if ui.add(egui::DragValue::new(&mut iops).range(0..=vc_core::DiskLimit::MAX_IOPS).custom_formatter(off)).changed() {
+                // Between 0 and the minimum: the minimum.
+                limit.iops = if iops == 0 { 0 } else { iops.max(vc_core::DiskLimit::MIN_IOPS) };
+            }
+            ui.label("operations per second");
+        });
+    });
+}
+
 fn show_in_folder(path: &std::path::Path) {
     let native: PathBuf = path.components().collect();
     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", native.display())).spawn();
@@ -350,8 +377,35 @@ impl SettingsEditor {
                         }
                     });
                     ui.end_row();
+                    ui.label("CPU limit").on_hover_text(
+                        "Most CPU time the VM may use, in percent of its CPUs: with 4 CPUs, 50 % is as much as two processors \
+                         of this computer give. A running VM is changed with virtualcraft-cli set --cpu-limit.",
+                    );
+                    ui.horizontal(|ui| {
+                        let mut percent = c.hardware.effective_cpu_limit().unwrap_or(100);
+                        let slider = egui::Slider::new(&mut percent, vc_core::MIN_CPU_LIMIT..=100).suffix(" %");
+                        if ui.add(slider).changed() {
+                            c.hardware.cpu_limit = percent;
+                        }
+                        ui.label(RichText::new(if percent == 100 { "no limit" } else { "(native backend)" }).weak());
+                    });
+                    ui.end_row();
                     ui.label("Memory");
                     ui.add(egui::DragValue::new(&mut c.hardware.memory_mib).range(64..=1_048_576).speed(64).suffix(" MiB"));
+                    ui.end_row();
+                    ui.label("Large pages").on_hover_text(
+                        "2 MiB pages for the VM's memory (native backend, Linux hosts): faster for programs that use much memory, \
+                         but the VM can take more memory from the host.",
+                    );
+                    ui.horizontal(|ui| {
+                        combo!(ui, "set-large-pages", c.hardware.large_pages, vc_core::LargePages);
+                        if c.hardware.large_pages != vc_core::LargePages::Off {
+                            if let Err(e) = vc_backends::large_page_support() {
+                                ui.label(RichText::new("not available on this computer").color(egui::Color32::from_rgb(230, 180, 60)))
+                                    .on_hover_text(e);
+                            }
+                        }
+                    });
                     ui.end_row();
                     ui.label("Firmware");
                     combo!(ui, "set-fw", c.hardware.firmware, Firmware);
@@ -531,6 +585,9 @@ impl SettingsEditor {
                             if ui.button("Detach").on_hover_text(if d.file.to_string_lossy().contains("unattend") { "Easy-install setup disc (holds the password): it is ejected and deleted automatically when the guest reports that the installation is done. Detach it yourself if that does not happen. The file is kept in the unattend folder." } else { "The file is kept" }).clicked() {
                                 remove = Some(i);
                             }
+                            if !d.cdrom {
+                                disk_limit_menu(ui, &mut d.limit);
+                            }
                             let reason = if dirty {
                                 Some("Save or discard your changes first".to_string())
                             } else {
@@ -610,7 +667,7 @@ impl SettingsEditor {
                             let format = DiskFormat::from_path(&p).unwrap_or(DiskFormat::Raw);
                             let interface = c.default_disk_interface();
                             let cdrom = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"));
-                            c.disks.push(vc_core::Disk { file: p, format, interface, readonly: false, cdrom });
+                            c.disks.push(vc_core::Disk { file: p, format, interface, readonly: false, cdrom, limit: Default::default() });
                         }
                     }
                 });
