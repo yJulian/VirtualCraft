@@ -21,7 +21,7 @@ use serde_json::json;
 
 use self::partition::{Partition, PartitionOptions};
 use self::sys::{exit_reason, reg, Hresult, RegisterValue, RunVpExitContext};
-use super::cpumodel::{self, CpuModel, CpuidTable};
+use super::cpumodel::{self, vmx, CpuModel, CpuidTable};
 use super::hyperv::{self, HvFeatures};
 use super::{
     BackdoorRegs, CpuidChange, CpuidPatch, DeliveryMode, ExitHandler, HvProbe, HvVcpu, HvVm, Hypervisor, Interrupt,
@@ -38,6 +38,10 @@ impl Hypervisor for Whpx {
     }
 
     fn create_vm(&self, opts: &VmOptions) -> Result<Arc<dyn HvVm>> {
+        if opts.nested {
+            let api = sys::api().map_err(anyhow::Error::msg)?;
+            nested_support(api).map_err(|e| anyhow::anyhow!("nested virtualization: {e}"))?;
+        }
         let mut cpuid = opts.cpuid.clone();
         let processor_features = model_features(opts.cpu_model)?;
         let synthetic = if opts.enlightenments {
@@ -71,6 +75,8 @@ impl Hypervisor for Whpx {
             x2apic,
             enlightened: synthetic != 0,
             model: opts.cpu_model,
+            nested: opts.nested,
+            cpus: opts.cpus,
         }))
     }
 
@@ -85,6 +91,7 @@ impl Hypervisor for Whpx {
             cpuid_exit_leaves: Vec::new(),
             synthetic_features: 0,
             processor_features: None,
+            nested: false,
         })?;
         p.create_vcpu(0)?;
         let leaves = cpumodel::HOST_LEAVES.iter().copied().chain((2..19).map(|i| (0xD, i)));
@@ -225,6 +232,7 @@ fn create_partition(
         cpuid_exit_leaves,
         synthetic_features: synthetic,
         processor_features,
+        nested: opts.nested,
     })
 }
 
@@ -244,6 +252,20 @@ fn capability<T: Default>(api: &sys::Api, code: u32) -> Option<T> {
         )
     };
     (hr >= 0).then_some(value)
+}
+
+/// Nested virtualization: a processor feature the hypervisor reports only
+/// where it can nest.
+fn nested_support(api: &sys::Api) -> Result<String, String> {
+    const NESTED_VIRT: u64 = 1 << 6; // WHV_X64_PROCESSOR_FEATURES1.NestedVirtSupport
+    match capability::<sys::ProcessorFeaturesBanks>(api, sys::capability::PROCESSOR_FEATURES_BANKS) {
+        Some(b) if b.banks_count >= 2 && b.bank1 & NESTED_VIRT != 0 => {}
+        _ => return Err("this Windows version or processor offers no nested virtualization to WHPX guests".into()),
+    }
+    Ok(match capability::<u64>(api, sys::capability::VMX_PROCBASED_CTLS2) {
+        Some(ctls2) => vmx::summary(ctls2),
+        None => "AMD-V".into(),
+    })
 }
 
 fn probe() -> HvProbe {
@@ -273,6 +295,7 @@ fn probe() -> HvProbe {
         tsc_frequency_hz: tsc,
         apic_frequency_hz: apic,
         enlightenments: features_of(supported_synthetic_features(api) & WANTED_SYNTHETIC),
+        nested: nested_support(api),
     }
 }
 
@@ -284,6 +307,58 @@ struct WhpxVm {
     /// The partition has Hyper-V synthetic processor features.
     enlightened: bool,
     model: CpuModel,
+    nested: bool,
+    cpus: u32,
+}
+
+/// The guest's hypervisor is active on this vCPU (VMXON, EFER.SVME).
+fn nested_in_use(p: &Partition, vp: u32) -> bool {
+    p.get_register(vp, reg::NESTED_GUEST_STATE).is_ok_and(|s| s.low & sys::NESTED_VIRT_ACTIVE != 0)
+}
+
+/// The vCPU is executing its nested guest.
+fn in_nested_guest(p: &Partition, vp: u32) -> bool {
+    p.get_register(vp, reg::NESTED_GUEST_STATE).is_ok_and(|s| s.low & sys::NESTED_GUEST_MODE != 0)
+}
+
+/// Sets the TSC of a vCPU that is executing its nested guest so that it
+/// reads `saved` again. Reading gives the nested guest's TSC (with the
+/// offset and scale its hypervisor chose), writing sets the guest's own –
+/// the one its other vCPUs share. The partition time is suspended.
+fn restore_nested_tsc(p: &Partition, vp: u32, saved: u64) -> Result<()> {
+    let own = invert_tsc(saved, |own| {
+        p.set_register(vp, TSC, RegisterValue::u64(own))?;
+        Ok(p.get_register(vp, TSC)?.low)
+    })?;
+    if own.is_none() {
+        eprintln!("VM state: vCPU {vp}: no TSC found that gives the nested guest {saved:#x}");
+    }
+    Ok(())
+}
+
+/// Finds the argument for which `view` (linear, wrapping) returns `target`,
+/// up to the time a few calls take; `view` was last called with it.
+fn invert_tsc(target: u64, mut view: impl FnMut(u64) -> Result<u64>) -> Result<Option<u64>> {
+    const TOLERANCE: u64 = 1 << 20; // under a millisecond
+    let mut own = target;
+    let mut scale = 1.0;
+    let mut last: Option<(u64, u64)> = None;
+    for _ in 0..6 {
+        let seen = view(own)?;
+        let error = target.wrapping_sub(seen) as i64;
+        if error.unsigned_abs() < TOLERANCE {
+            return Ok(Some(own));
+        }
+        if let Some((own0, seen0)) = last {
+            let slope = seen.wrapping_sub(seen0) as i64 as f64 / own.wrapping_sub(own0) as i64 as f64;
+            if slope.is_finite() && slope > 0.0 {
+                scale = slope;
+            }
+        }
+        last = Some((own, seen));
+        own = own.wrapping_add((error as f64 / scale) as i64 as u64);
+    }
+    Ok(None)
 }
 
 /// Synthetic registers of an enlightened vCPU, in restore order (guest OS
@@ -384,6 +459,14 @@ const SAVED_REGISTERS: &[u32] = &[
     0x8000_0000, 0x8000_0001, 0x8000_0002, 0x8000_0005,
 ];
 
+/// Registers of nested virtualization besides the nested state (Intel and
+/// AMD; the host has one or the other).
+const NESTED_REGISTERS: &[u32] = &[reg::FEATURE_CONTROL, reg::AMD_VM_HSAVE_PA, reg::AMD_VM_CR];
+
+/// The VMX capability registers, in the order of the MSRs from
+/// `IA32_VMX_BASIC` to `IA32_VMX_TRUE_ENTRY_CTLS`.
+const VMX_REGISTERS: u32 = vmx::TRUE_ENTRY_CTLS - vmx::BASIC + 1;
+
 const TSC: u32 = 0x2000;
 const TSC_DEADLINE: u32 = 0x2095;
 const INTERNAL_ACTIVITY_STATE: u32 = 0x8000_0005;
@@ -422,7 +505,36 @@ impl HvVm for WhpxVm {
 
     fn cpuid(&self, leaf: u32, subleaf: u32) -> Result<[u32; 4]> {
         let host = self.partition.cpuid_output(0, leaf, subleaf)?;
-        Ok(guest_cpuid(self.model, &self.cpuid, leaf, subleaf, host))
+        Ok(guest_cpuid(self.model, self.nested, &self.cpuid, leaf, subleaf, host))
+    }
+
+    fn vmx_capabilities(&self) -> Vec<(u32, u64)> {
+        if !self.nested {
+            return Vec::new();
+        }
+        (0..VMX_REGISTERS)
+            .filter_map(|i| self.partition.get_register(0, reg::VMX_BASIC + i).ok().map(|v| (vmx::BASIC + i, v.low)))
+            .collect()
+    }
+
+    fn check_save(&self) -> Result<()> {
+        if !self.nested {
+            return Ok(());
+        }
+        for vp in 0..self.cpus {
+            let state = self.partition.get_state(vp, sys::vp_state::NESTED).context(
+                "this Windows version cannot save the state of nested virtualization; shut the VM down for a snapshot",
+            )?;
+            // SVM's global interrupt flag is not part of it: a hypervisor
+            // stopped between CLGI and STGI would come back broken.
+            if state.starts_with(&sys::NESTED_STATE_SVM.to_le_bytes()) && nested_in_use(&self.partition, vp) {
+                anyhow::bail!(
+                    "the guest is using AMD-V, whose state WHPX does not hand out completely; \
+                     shut the VM down for a snapshot (or stop the hypervisor in it)"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn interrupt(&self, irq: &Interrupt) -> Result<()> {
@@ -460,12 +572,23 @@ impl HvVm for WhpxVm {
                 .map(|n| format!("{n:#x}"))
                 .collect();
             eprintln!("[state] vCPU {vp}: {} registers, not available: {}", regs.len(), missing.join(" "));
+            if self.nested {
+                eprintln!("[state]   nested: in use {}, guest running {}", nested_in_use(p, vp), in_nested_guest(p, vp));
+            }
             for r in &regs {
                 eprintln!("[state]   {:#x} = {:#x} {:#x}", r.0, r.1, r.2);
             }
         }
         w.json(&format!("cpu:{vp}"), &json!(regs))?;
         w.bytes(&format!("xsave:{vp}"), &p.get_state(vp, sys::vp_state::XSAVE)?)?;
+        if self.nested {
+            let regs: Vec<(u32, u64)> = NESTED_REGISTERS
+                .iter()
+                .filter_map(|&name| p.get_register(vp, name).ok().map(|v| (name, v.low)))
+                .collect();
+            w.json(&format!("nested-regs:{vp}"), &json!(regs))?;
+            w.bytes(&format!("nested:{vp}"), &p.get_state(vp, sys::vp_state::NESTED)?)?;
+        }
         w.bytes(&format!("lapic:{vp}"), &p.get_state(vp, sys::vp_state::INTERRUPT_CONTROLLER)?)?;
         if self.enlightened {
             let hv: Vec<(u32, u64, u64)> = HV_REGISTERS
@@ -480,10 +603,16 @@ impl HvVm for WhpxVm {
                 }
             }
         }
+        if vp + 1 == self.cpus {
+            p.resume_time(); // stopped by `save_vm`
+        }
         Ok(())
     }
 
     fn save_vm(&self, w: &mut StateWriter) -> Result<()> {
+        // The TSCs stand still until all vCPUs are saved: read one after the
+        // other they would come back apart.
+        self.partition.suspend_time();
         if self.enlightened {
             let time: u64 = self.partition.get_property(sys::property::REFERENCE_TIME)?;
             w.json("hv-reference-time", &json!(time))?;
@@ -498,6 +627,9 @@ impl HvVm for WhpxVm {
             // where it stopped instead of at the new partition's zero.
             self.partition.set_reference_time(time).context("reference time")?;
         }
+        // The TSCs stand still while they are set and start together with
+        // the first vCPU.
+        self.partition.suspend_time();
         Ok(())
     }
 
@@ -511,6 +643,27 @@ impl HvVm for WhpxVm {
             for (name, value) in names.iter().zip(&values) {
                 if let Err(e) = p.set_register(vp, *name, *value) {
                     eprintln!("VM state: vCPU {vp} register {name:#x} not restored: {e:#}");
+                }
+            }
+        }
+        if self.nested && r.has(&format!("nested:{vp}")) {
+            // Not a reason for a cold boot, which would lose the state.
+            let refused = |e: anyhow::Error| {
+                crate::vmstate::CpuMismatch(format!("WHPX refuses the nested virtualization state ({e:#})"))
+            };
+            let nested: Vec<(u32, u64)> = serde_json::from_value(r.json(&format!("nested-regs:{vp}"))?)?;
+            for (name, value) in nested {
+                // IA32_FEATURE_CONTROL is locked: only written if it differs.
+                if p.get_register(vp, name).is_ok_and(|now| now.low == value) {
+                    continue;
+                }
+                p.set_register(vp, name, RegisterValue::u64(value)).map_err(refused)?;
+            }
+            // Needs CR4.VMXE, so after the registers.
+            p.set_state(vp, sys::vp_state::NESTED, &r.bytes(&format!("nested:{vp}"))?).map_err(refused)?;
+            if in_nested_guest(p, vp) {
+                if let Some(tsc) = regs.iter().find(|r| r.0 == TSC) {
+                    restore_nested_tsc(p, vp, tsc.1)?;
                 }
             }
         }
@@ -564,6 +717,7 @@ impl HvVm for WhpxVm {
             cpuid: self.cpuid.clone(),
             vp,
             model: self.model,
+            nested: self.nested,
             exit: RunVpExitContext::default(),
             pic: PicDelivery::default(),
             trace: trace_limit(),
@@ -582,6 +736,7 @@ struct WhpxVcpu {
     partition: Arc<Partition>,
     cpuid: Arc<[CpuidPatch]>,
     model: CpuModel,
+    nested: bool,
     vp: u32,
     emulator: Emulator,
     exit: RunVpExitContext,
@@ -624,8 +779,8 @@ impl HvVcpu for WhpxVcpu {
             exit_reason::MEMORY_ACCESS => {
                 emulate(&self.emulator, &mut EmuContext { partition: p, vp, exits }, exit, false)?
             }
-            exit_reason::X64_CPUID => handle_cpuid(p, vp, self.model, &self.cpuid, exit)?,
-            exit_reason::EXCEPTION => handle_exception(p, vp, exits, exit)?,
+            exit_reason::X64_CPUID => handle_cpuid(p, vp, self.model, self.nested, &self.cpuid, exit)?,
+            exit_reason::EXCEPTION => handle_exception(p, vp, self.nested, exits, exit)?,
             exit_reason::X64_MSR_ACCESS => {
                 // Unknown MSRs read as 0, writes are ignored.
                 let msr = *exit.msr();
@@ -637,7 +792,9 @@ impl HvVcpu for WhpxVcpu {
             exit_reason::X64_HALT => {
                 // With the emulated LAPIC, HLT only exits when the guest can
                 // never be woken up again (interrupts disabled).
-                if exit.vp_context.rflags & (1 << 9) == 0 {
+                // A nested guest's hypervisor can still be, whatever the
+                // nested guest's own RFLAGS say.
+                if exit.vp_context.rflags & (1 << 9) == 0 && !(self.nested && in_nested_guest(p, vp)) {
                     return Ok(VcpuExit::Halted);
                 }
             }
@@ -784,9 +941,16 @@ fn backdoor(p: &Partition, vp: u32, exits: &dyn ExitHandler, rax: u64, rip: u64)
 }
 
 /// A #GP exit: an `IN` from user mode to the backdoor port is executed as
-/// VMware does; everything else goes back to the guest.
-fn handle_exception(p: &Partition, vp: u32, exits: &dyn ExitHandler, exit: &RunVpExitContext) -> Result<()> {
+/// VMware does; everything else goes back to the guest. The exit also comes
+/// for a nested guest, which must not reach this VMM's backdoor (clipboard,
+/// guest tools channels of the VM around it): its #GP belongs to its own
+/// hypervisor.
+fn handle_exception(p: &Partition, vp: u32, nested: bool, exits: &dyn ExitHandler, exit: &RunVpExitContext) -> Result<()> {
     let e = exit.exception();
+    let error_code = (e.exception_info & 1 != 0).then_some(e.error_code);
+    if nested && in_nested_guest(p, vp) {
+        return p.set_register(vp, reg::PENDING_EVENT, sys::exception_event(e.exception_type, error_code));
+    }
     if e.exception_type == sys::VECTOR_GP {
         let bytes = &e.instruction_bytes[..(e.instruction_byte_count as usize).min(16)];
         // Operand/address size and REX prefixes, then IN EAX, DX.
@@ -802,21 +966,28 @@ fn handle_exception(p: &Partition, vp: u32, exits: &dyn ExitHandler, exit: &RunV
             }
         }
     }
-    let error_code = (e.exception_info & 1 != 0).then_some(e.error_code);
     p.set_register(vp, reg::PENDING_INTERRUPTION, sys::pending_exception(e.exception_type, error_code))
 }
 
-/// The guest's CPUID result from the hypervisor's: the CPU model's mask,
-/// then every change of the leaf in order (the VMM's, then the backend's own).
-fn guest_cpuid(model: CpuModel, patches: &[CpuidPatch], leaf: u32, subleaf: u32, host: [u32; 4]) -> [u32; 4] {
-    let masked = cpumodel::mask(model, leaf, subleaf, host);
+/// The guest's CPUID result from the hypervisor's: the CPU model's mask
+/// with VT-x/AMD-V shown or hidden, then every change of the leaf in order
+/// (the VMM's, then the backend's own).
+fn guest_cpuid(model: CpuModel, nested: bool, patches: &[CpuidPatch], leaf: u32, subleaf: u32, host: [u32; 4]) -> [u32; 4] {
+    let masked = cpumodel::apply_nested(nested, leaf, host, cpumodel::mask(model, leaf, subleaf, host));
     patches.iter().filter(|patch| patch.leaf == leaf).fold(masked, |r, patch| patch.change.apply(r))
 }
 
-fn handle_cpuid(p: &Partition, vp: u32, model: CpuModel, patches: &[CpuidPatch], exit: &RunVpExitContext) -> Result<()> {
+fn handle_cpuid(
+    p: &Partition,
+    vp: u32,
+    model: CpuModel,
+    nested: bool,
+    patches: &[CpuidPatch],
+    exit: &RunVpExitContext,
+) -> Result<()> {
     let c = *exit.cpuid();
     let host = [c.default_result_rax, c.default_result_rbx, c.default_result_rcx, c.default_result_rdx].map(|v| v as u32);
-    let result = guest_cpuid(model, patches, c.rax as u32, c.rcx as u32, host);
+    let result = guest_cpuid(model, nested, patches, c.rax as u32, c.rcx as u32, host);
     p.set_registers(
         vp,
         &[reg::RAX, reg::RBX, reg::RCX, reg::RDX, reg::RIP],
@@ -980,5 +1151,28 @@ unsafe extern "system" fn emu_translate_gva(
             S_OK
         }
         Err(_) => E_FAIL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A nested guest's TSC: its own offset and scale on top of the guest's.
+    fn found(target: u64, scale: f64, offset: u64) -> Option<u64> {
+        let view = |own: u64| Ok(((own as f64 * scale) as u64).wrapping_add(offset));
+        invert_tsc(target, view).unwrap()
+    }
+
+    #[test]
+    fn nested_tsc_is_inverted() {
+        let saved = 0x22_2b1e_f106;
+        assert_eq!(found(saved, 1.0, 0), Some(saved));
+        // The usual case: a TSC that began at 0 when the nested guest started.
+        assert_eq!(found(saved, 1.0, 0u64.wrapping_sub(40_000_000_000)), Some(saved + 40_000_000_000));
+        let own = found(saved, 0.5, 0u64.wrapping_sub(1 << 30)).unwrap();
+        assert!(own.abs_diff((saved + (1 << 30)) * 2) < 1 << 22, "{own:#x}");
+        // Writes without effect.
+        assert_eq!(invert_tsc(saved, |_| Ok(0)).unwrap(), None);
     }
 }

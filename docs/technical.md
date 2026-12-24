@@ -16,6 +16,7 @@ the development tools. For an overview see the [README](../README.md).
   - [Hypervisor layer (`vc_vmm::hv`)](#hypervisor-layer-vc_vmmhv)
     - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
+    - [Nested virtualization](#nested-virtualization-hardwarenested)
   - [Linux hosts (KVM) – experimental](#linux-hosts-kvm--experimental)
   - [Hyper-V backend (deprecated, GPU partitioning only)](#hyper-v-backend-deprecated-gpu-partitioning-only)
 - [Formats](#formats)
@@ -211,8 +212,8 @@ second hypervisor slots in without touching the devices:
 
 | Trait | Role |
 |---|---|
-| `Hypervisor` | one per host API: `probe()` (availability, TSC/APIC frequency, Hyper-V enlightenments), `create_vm(&VmOptions)` (vCPU count, CPUID changes, enlightenments) |
-| `HvVm` | one per VM, usable from any thread: map/unmap guest memory (`MapFlags`: RAM, ROM, dirty-tracked), query dirty pages, report x2APIC support, send interrupts to the local APICs (`Interrupt` with 32-bit destination, also from MSI messages), kick a vCPU, set registers (`Reg`/`RegValue`), save/restore a vCPU's complete state and the VM-wide hypervisor state (`save_vm`: guest reference clock), hand out vCPU runners |
+| `Hypervisor` | one per host API: `probe()` (availability, TSC/APIC frequency, Hyper-V enlightenments, nested virtualization), `create_vm(&VmOptions)` (vCPU count, CPUID changes, enlightenments, nested virtualization) |
+| `HvVm` | one per VM, usable from any thread: map/unmap guest memory (`MapFlags`: RAM, ROM, dirty-tracked), query dirty pages, report x2APIC support, send interrupts to the local APICs (`Interrupt` with 32-bit destination, also from MSI messages), kick a vCPU, set registers (`Reg`/`RegValue`), save/restore a vCPU's complete state and the VM-wide hypervisor state (`save_vm`: guest reference clock; `check_save` refuses beforehand what cannot be saved), hand out vCPU runners |
 | `HvVcpu` | one per vCPU thread: `run(&dyn ExitHandler)` runs the guest until the VM loop has to act (`VcpuExit::Continue`, `Halted`, `Shutdown`) |
 
 The VMM implements `ExitHandler`: port and MMIO accesses, the VMware backdoor, IOAPIC EOIs, the 8259 PIC's
@@ -311,6 +312,46 @@ virtualcraft-cli set Alpine --cpu-pinning 0,2,4,6       # one host logical CPU p
   features 0x7, context size is 832 bytes, using 'standard' format`, live snapshot round trips for both
   models, x2APIC and Hyper-V enlightenments with v3, pinning checked with `taskset -p` (KVM) and the
   affinity log line (WHPX), and a state whose fingerprint was edited to need AVX-512F refused on both.
+
+#### Nested virtualization (`hardware.nested`)
+
+```powershell
+virtualcraft-cli host                       # "Nested virtualization: VT-x with EPT, ..." or why not
+virtualcraft-cli set Alpine --nested on     # also `create --nested`; GUI: Hardware > Nested virtualization
+```
+
+Shows the guest the processor's VT-x (or AMD-V), so that it can run a hypervisor of its own. Off by default;
+a host that cannot do it refuses the start (`Backend::check`) with the reason. With the setting off, CPUID
+shows neither VMX nor SVM. On WHPX that was always so; KVM used to show VMX to every `host` guest.
+
+* **WHPX**: the host can nest if `NestedVirtSupport` is set in the capability `ProcessorFeaturesBanks`. The
+  partition property `NestedVirtualization` (0x4) switches it on, and needs the hypervisor's local APIC
+  emulation, which the VMM always uses. IA32_FEATURE_CONTROL reads 5 (locked, VMX on).
+* **KVM**: `KVM_GET_SUPPORTED_CPUID` contains VMX/SVM if the module parameter `nested` of `kvm_intel`/`kvm_amd`
+  is on. The VMM sets IA32_FEATURE_CONTROL to 5, as firmware would.
+* **CPU models**: `nested` is independent of the model. The baseline models hide VMX and SVM, the setting
+  adds that bit (and AMD's leaf 0x8000_000A) back. The VMX capability MSRs are the host's under any model, so
+  they join the fingerprint: a state restores only where every control the guest was offered exists, which
+  makes a nested v2/v3 state less portable than the model alone. The saved state, not the
+  current setting, decides whether a resumed guest has nested virtualization. KVM `host` states from before
+  the setting have VMX in their fingerprint and resume with it.
+* **Snapshots** save the nested state, also while a nested guest is running. KVM: `KVM_GET/SET_NESTED_STATE`
+  plus the VMX or SVM MSRs. WHPX: the nested state (`WHV_X64_NESTED_STATE`: VMXON region, current VMCS) plus
+  IA32_FEATURE_CONTROL or the SVM MSRs. While a vCPU runs its nested guest, WHPX reads the *nested* guest's TSC
+  but writes the guest's own, so restoring searches for the value that reads back as saved. The
+  partition time stands still while vCPUs are saved and restored; otherwise their TSCs come back apart.
+  Refused: guests using AMD-V on WHPX (the nested state lacks the global interrupt flag), and KVM without
+  `KVM_CAP_NESTED_STATE`.
+* **Isolation**: the VMware backdoor (`kvm.enable_vmware_backdoor`-style port access from user mode) answers
+  the guest, not its nested guests: on WHPX their #GP goes to the guest's hypervisor.
+* Tested on an i7-1360P with Alpine 6.12 (`kvm_intel` loads, `/dev/kvm` exists) on WHPX (Windows 11
+  build 26300) and on KVM (WSL2, itself nested): `hello_guest`, and VirtualCraft's own VMM booting Alpine
+  inside the guest. Live snapshot round trips with KVM loaded and idle, with a counting guest and with a busy
+  2-vCPU Linux guest running (checksums stayed right, TSCs in sync); on WHPX also with enlightenments and
+  with x86-64-v3 on one vCPU. Under x86-64-v2 the modules load, but VirtualCraft itself does not run inside such a guest: it needs
+  XSAVE.
+* Not tested: AMD hosts, Windows guests with Hyper-V or WSL2, KVM on bare metal, restoring on another
+  processor.
 
 ### Linux hosts (KVM) – experimental
 
@@ -469,7 +510,7 @@ the environment variable `VIRTUALCRAFT_HOME`.
 cargo test --workspace
 # Test the native VMM directly (serial console on stdout):
 cargo run -p vc-vmm --example boot_linux -- <bzImage> <initrd> <seconds> "rdinit=/bin/sh"
-#   Environment variables: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2",
+#   Environment variables: VC_CPUS, VC_CPU_MODEL, VC_NESTED=1, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2",
 #   VC_NET=internal:<name>|host-only:<name> (named network), VC_MAC=<last byte> (several VMs on one network)
 cargo run -p vc-vmm --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.png [disk.vhdx|install.iso ...]
 cargo run -p vc-vmm --example boot_uefi -- bios - <seconds> shot.png [disk.vhdx|install.iso ...]   # SeaBIOS
@@ -490,7 +531,8 @@ cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX int
 
 Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF without SMM), KVM runs guests,
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
-(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning. Current plan: [virtualization-plan.md](virtualization-plan.md).
+(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning,
+nested virtualization. Current plan: [virtualization-plan.md](virtualization-plan.md).
 
 Next:
 

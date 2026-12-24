@@ -33,6 +33,8 @@ pub struct PartitionOptions {
     /// (CPU models): the hypervisor then also refuses the hidden ones, e.g.
     /// XSETBV with masked components.
     pub processor_features: Option<(sys::ProcessorFeaturesBanks, u64)>,
+    /// VT-x/AMD-V for the guest; setup fails without `local_apic`.
+    pub nested: bool,
 }
 
 impl Partition {
@@ -60,6 +62,9 @@ impl Partition {
         if let Some((banks, xsave)) = &opts.processor_features {
             p.set_property(sys::property::PROCESSOR_FEATURES_BANKS, banks).context("processor features of the CPU model")?;
             p.set_property(sys::property::PROCESSOR_XSAVE_FEATURES, xsave).context("XSAVE features of the CPU model")?;
+        }
+        if opts.nested {
+            p.set_property(sys::property::NESTED_VIRTUALIZATION, &1i32).context("nested virtualization")?;
         }
         if !opts.cpuid_exit_leaves.is_empty() {
             // SAFETY: slice of u32 leaves as documented for CpuidExitList.
@@ -111,19 +116,30 @@ impl Partition {
     /// Sets the guest's reference time (100 ns units, Hyper-V clock); the
     /// partition time is suspended meanwhile where the host can do that.
     pub fn set_reference_time(&self, time: u64) -> Result<()> {
-        let suspended = match self.api.suspend_partition_time {
+        let suspended = self.suspend_time();
+        let result = self.set_property(sys::property::REFERENCE_TIME, &time);
+        if suspended {
+            self.resume_time();
+        }
+        result
+    }
+
+    /// Stops the guest's TSCs and reference time (no vCPU is running) until
+    /// [`Partition::resume_time`] or the next [`Partition::run`]. False on
+    /// hosts without the function; the clocks then just run on.
+    pub fn suspend_time(&self) -> bool {
+        match self.api.suspend_partition_time {
             // SAFETY: handle is valid.
             Some(suspend) => (unsafe { suspend(self.handle) }) >= 0,
             None => false,
-        };
-        let result = self.set_property(sys::property::REFERENCE_TIME, &time);
-        if suspended {
-            if let Some(resume) = self.api.resume_partition_time {
-                // SAFETY: handle is valid.
-                check(unsafe { resume(self.handle) }, "WHvResumePartitionTime")?;
-            }
         }
-        result
+    }
+
+    pub fn resume_time(&self) {
+        if let Some(resume) = self.api.resume_partition_time {
+            // SAFETY: handle is valid; running a vCPU resumes the time anyway.
+            unsafe { resume(self.handle) };
+        }
     }
 
     /// Maps host memory into the guest.

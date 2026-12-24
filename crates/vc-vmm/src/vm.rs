@@ -154,6 +154,9 @@ pub struct VmSpec {
     pub enlightenments: bool,
     /// Processor model of the guest ([`hv::cpumodel`]).
     pub cpu_model: hv::cpumodel::CpuModel,
+    /// Nested virtualization (VT-x/AMD-V for the guest); a host that cannot
+    /// nest refuses the VM.
+    pub nested: bool,
     /// Host logical processor of every vCPU thread ([`crate::pinning`]).
     pub cpu_pinning: Option<Vec<u32>>,
 }
@@ -290,6 +293,7 @@ pub(crate) struct Shared {
     /// saved states).
     pub(crate) cpu_model: hv::cpumodel::CpuModel,
     pub(crate) cpu_fingerprint: hv::cpumodel::CpuFingerprint,
+    pub(crate) nested: bool,
     cpu_pinning: Option<Vec<u32>>,
     tsc_hz: u64,
     apic_hz: u64,
@@ -363,7 +367,10 @@ impl Vm {
         } else if enlightened {
             eprintln!("Hyper-V enlightenments: {}", probe.enlightenments.summary());
         }
-        let hv = hv::host().create_vm(&vm_options(spec.cpus, enlightened, spec.cpu_model))?;
+        let hv = hv::host().create_vm(&vm_options(spec.cpus, enlightened, spec.cpu_model, spec.nested))?;
+        if spec.nested {
+            eprintln!("Nested virtualization: {}", probe.nested.as_deref().unwrap_or_else(|e| e));
+        }
         let cpu_fingerprint = check_cpu_model(&*hv, spec.cpu_model)?;
         if !spec.cpu_model.is_host() {
             let xsave = hv.cpuid(0xD, 0).unwrap_or([0; 4]);
@@ -827,6 +834,7 @@ impl Vm {
             enlightened,
             cpu_model: spec.cpu_model,
             cpu_fingerprint,
+            nested: spec.nested,
             cpu_pinning: spec.cpu_pinning.clone(),
             tsc_hz,
             apic_hz,
@@ -1516,11 +1524,11 @@ impl ExitHandler for VcpuExits<'_> {
 
 /// The hypervisor VM options of a VM; also for checking a saved state's
 /// CPU feature set against this host ([`cpu_fingerprint`]).
-fn vm_options(cpus: u32, enlightened: bool, cpu_model: hv::cpumodel::CpuModel) -> VmOptions {
+fn vm_options(cpus: u32, enlightened: bool, cpu_model: hv::cpumodel::CpuModel, nested: bool) -> VmOptions {
     let probe = crate::probe();
     let tsc_hz = probe.tsc_frequency_hz.unwrap_or(2_000_000_000);
     let apic_hz = probe.apic_frequency_hz.unwrap_or(100_000_000);
-    VmOptions { cpus, cpuid: cpuid_patches(tsc_hz, apic_hz, enlightened), enlightenments: enlightened, cpu_model }
+    VmOptions { cpus, cpuid: cpuid_patches(tsc_hz, apic_hz, enlightened), enlightenments: enlightened, cpu_model, nested }
 }
 
 /// Refuses a CPU model the host cannot give the guest and returns the
@@ -1529,7 +1537,8 @@ fn check_cpu_model(hv: &dyn HvVm, model: hv::cpumodel::CpuModel) -> Result<hv::c
     use hv::cpumodel;
     let cpuid = |leaf, subleaf| hv.cpuid(leaf, subleaf).unwrap_or([0; 4]);
     cpumodel::check(model, cpuid).map_err(anyhow::Error::msg)?;
-    let fingerprint = cpumodel::fingerprint(cpuid);
+    let mut fingerprint = cpumodel::fingerprint(cpuid);
+    fingerprint.vmx = hv.vmx_capabilities();
     if !model.is_host() {
         let xsave = cpuid(0xD, 0);
         let components = xsave[0] as u64 | (xsave[3] as u64) << 32;
@@ -1547,9 +1556,14 @@ fn check_cpu_model(hv: &dyn HvVm, model: hv::cpumodel::CpuModel) -> Result<hv::c
 
 /// The CPUID feature set a VM with these settings would see on this host
 /// (a scratch hypervisor VM without memory), for checks before a start.
-pub fn cpu_fingerprint(cpus: u32, enlightenments: bool, model: hv::cpumodel::CpuModel) -> Result<hv::cpumodel::CpuFingerprint> {
+pub fn cpu_fingerprint(
+    cpus: u32,
+    enlightenments: bool,
+    model: hv::cpumodel::CpuModel,
+    nested: bool,
+) -> Result<hv::cpumodel::CpuFingerprint> {
     let enlightened = enlightenments && crate::probe().enlightenments.available();
-    let hv = hv::host().create_vm(&vm_options(cpus, enlightened, model))?;
+    let hv = hv::host().create_vm(&vm_options(cpus, enlightened, model, nested))?;
     check_cpu_model(&*hv, model)
 }
 

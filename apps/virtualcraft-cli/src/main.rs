@@ -217,6 +217,9 @@ struct CreateArgs {
     /// Pin the vCPUs to host logical CPUs (native backend): off, auto or a list such as 0,2,4,6
     #[arg(long)]
     cpu_pinning: Option<CpuPinning>,
+    /// Nested virtualization (native backend): the guest can run its own hypervisor (KVM, Hyper-V, WSL2)
+    #[arg(long)]
+    nested: bool,
     /// Memory, e.g. 2G or 512M
     #[arg(long)]
     memory: Option<String>,
@@ -315,6 +318,9 @@ struct SetArgs {
     /// Pin the vCPUs to host logical CPUs (native backend): off, auto or a list such as 0,2,4,6
     #[arg(long)]
     cpu_pinning: Option<CpuPinning>,
+    /// Nested virtualization on or off (native backend: the guest can run its own hypervisor)
+    #[arg(long, value_parser = parse_on_off)]
+    nested: Option<bool>,
     #[arg(long)]
     memory: Option<String>,
     #[arg(long)]
@@ -420,6 +426,7 @@ impl SetArgs {
             && self.cpus.is_none()
             && self.cpu_model.is_none()
             && self.cpu_pinning.is_none()
+            && self.nested.is_none()
             && self.memory.is_none()
             && self.iso.is_none()
             && !self.no_iso
@@ -639,6 +646,11 @@ fn check_cpu_settings(cfg: &VmConfig) -> Result<()> {
                 cfg.hardware.cpu_model.id(),
                 missing.join(", ")
             );
+        }
+    }
+    if cfg.hardware.nested {
+        if let Err(e) = vc_backends::nested_support() {
+            eprintln!("warning: nested virtualization is not possible on this host: {e}");
         }
     }
     Ok(())
@@ -912,6 +924,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(p) = &a.cpu_pinning {
                 cfg.hardware.cpu_pinning = p.clone();
             }
+            cfg.hardware.nested = a.nested;
             check_cpu_settings(&cfg)?;
             if let Some(v) = a.video {
                 cfg.display.adapter = v;
@@ -999,6 +1012,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("CPU model:   {}", c.hardware.cpu_model.id());
             if !c.hardware.cpu_pinning.is_off() {
                 println!("CPU pinning: {}", c.hardware.cpu_pinning);
+            }
+            if c.hardware.nested {
+                println!("Nested virt: on");
             }
             println!("Firmware:    {}", c.hardware.firmware.label());
             let accel = if c.display.accel3d { ", 3D" } else { "" };
@@ -1176,7 +1192,10 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(p) = &a.cpu_pinning {
                 c.hardware.cpu_pinning = p.clone();
             }
-            if a.cpu_model.is_some() || a.cpu_pinning.is_some() || a.cpus.is_some() {
+            if let Some(on) = a.nested {
+                c.hardware.nested = on;
+            }
+            if a.cpu_model.is_some() || a.cpu_pinning.is_some() || a.cpus.is_some() || a.nested.is_some() {
                 check_cpu_settings(c)?;
             }
             if let Some(on) = a.secure_boot {

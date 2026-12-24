@@ -46,6 +46,9 @@ pub struct HvProbe {
     pub apic_frequency_hz: Option<u64>,
     /// Hyper-V enlightenments the host can give guests ([`VmOptions::enlightenments`]).
     pub enlightenments: hyperv::HvFeatures,
+    /// Nested virtualization ([`VmOptions::nested`]): what a guest
+    /// hypervisor gets, or why this host cannot offer it.
+    pub nested: Result<String, String>,
 }
 
 impl HvProbe {
@@ -60,6 +63,7 @@ impl HvProbe {
             tsc_frequency_hz: None,
             apic_frequency_hz: None,
             enlightenments: hyperv::HvFeatures::default(),
+            nested: Err("no hypervisor".into()),
         }
     }
 }
@@ -146,6 +150,9 @@ pub struct VmOptions {
     /// Feature set of the guest processor ([`cpumodel`]): the backend masks
     /// CPUID and keeps the guest from turning on what the model hides.
     pub cpu_model: cpumodel::CpuModel,
+    /// Show the guest VT-x/AMD-V and let it run its own hypervisor; fails
+    /// where [`HvProbe::nested`] is an error. Off, the guest sees neither.
+    pub nested: bool,
 }
 
 /// One CPUID leaf (subleaf 0 and every other) as the guest sees it.
@@ -303,6 +310,18 @@ pub trait HvVm: Send + Sync {
     /// What CPUID returns to vCPU 0 for a leaf and subleaf, with every
     /// change of the VMM and the backend applied.
     fn cpuid(&self, leaf: u32, subleaf: u32) -> Result<[u32; 4]>;
+
+    /// The VMX capability MSRs a nested hypervisor sees (`(index, value)`);
+    /// empty without nested virtualization and on AMD, where CPUID has it all.
+    fn vmx_capabilities(&self) -> Vec<(u32, u64)> {
+        Vec::new()
+    }
+
+    /// Whether the current processor state can be saved completely; the
+    /// error says why not. No vCPU is running.
+    fn check_save(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Sends an interrupt message to the local APICs.
     fn interrupt(&self, irq: &Interrupt) -> Result<()>;

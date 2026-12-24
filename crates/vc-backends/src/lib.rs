@@ -11,7 +11,7 @@ use vc_vmm::NativeBackend;
 pub use vc_hyperv::{hyperv_notes, DEPRECATED as HYPERV_DEPRECATED};
 #[cfg(windows)]
 pub use vc_hyperv::grant_hyperv_access;
-pub use vc_vmm::backend::{cpu_models, native_notes};
+pub use vc_vmm::backend::{cpu_models, native_notes, nested_support};
 pub use vc_vmm::pinning::host_cpu_count;
 pub use vc_vmm::bridge::{list_adapters as bridge_adapters, npcap_installed, BridgeAdapter, NPCAP_URL};
 

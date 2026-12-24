@@ -81,6 +81,14 @@ pub const SET_XCRS: u64 = iow(0xA7, XCRS_SIZE);
 /// Like GET_XSAVE, for areas larger than 4 KiB (`KVM_CAP_XSAVE2`).
 pub const GET_XSAVE2: u64 = ior(0xCF, XSAVE_SIZE);
 
+/// Nested VMX/SVM state (`struct kvm_nested_state`: 128 bytes of header,
+/// then the VMCS12 pages or the VMCB12).
+pub const GET_NESTED_STATE: u64 = iowr(0xBE, NESTED_STATE_HEADER);
+pub const SET_NESTED_STATE: u64 = iow(0xBF, NESTED_STATE_HEADER);
+pub const NESTED_STATE_HEADER: usize = 128;
+/// `flags`: the vCPU runs the nested guest.
+pub const NESTED_GUEST_MODE: u16 = 1 << 0;
+
 // ----------------------------------------------------------- capabilities
 
 pub const CAP_USER_MEMORY: i32 = 3;
@@ -105,6 +113,9 @@ pub const CAP_X2APIC_API: i32 = 129;
 pub const CAP_X86_USER_SPACE_MSR: i32 = 188;
 pub const CAP_XSAVE2: i32 = 208;
 pub const CAP_HYPERV: i32 = 44;
+pub const CAP_GET_MSR_FEATURES: i32 = 153;
+/// The size of the largest nested state.
+pub const CAP_NESTED_STATE: i32 = 157;
 pub const CAP_HYPERV_SYNIC2: i32 = 148;
 pub const CAP_HYPERV_CPUID: i32 = 167;
 pub const CAP_SYS_HYPERV_CPUID: i32 = 191;

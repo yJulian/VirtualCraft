@@ -71,6 +71,11 @@ impl Backend for NativeBackend {
                         _ => probe.detail,
                     },
                 },
+                AcceleratorStatus {
+                    name: "Nested virtualization".into(),
+                    available: probe.nested.is_ok(),
+                    detail: probe.nested.unwrap_or_else(|e| e),
+                },
                 match crate::firmware::locate() {
                     Some(fw) => AcceleratorStatus {
                         name: "UEFI-Firmware".into(),
@@ -185,6 +190,11 @@ fn cpu_problems(vm: &VmBundle) -> Vec<String> {
         }
         return problems;
     }
+    if cfg.hardware.nested {
+        if let Err(e) = nested_support() {
+            problems.push(format!("Nested virtualization is not possible on this host: {e}"));
+        }
+    }
     let model = cfg.hardware.cpu_model;
     if !model.is_host() {
         match host_cpuid() {
@@ -222,6 +232,13 @@ fn resume_check(path: &std::path::Path, cpus: u32, enlightenments: bool) -> Resu
     let result = crate::vmstate::check_resume_cpu(path, cpus, enlightenments).map_err(|e| format!("{e:#}"));
     *cache = Some((key, result.clone()));
     result
+}
+
+/// What a nested hypervisor gets on this host, or why it cannot nest (asked
+/// once per process, like [`host_cpuid`]).
+pub fn nested_support() -> Result<&'static str, &'static str> {
+    static SUPPORT: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    SUPPORT.get_or_init(|| crate::probe().nested).as_ref().map(String::as_str).map_err(String::as_str)
 }
 
 /// The CPU models this host can run, with the features each one lacks

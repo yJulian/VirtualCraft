@@ -335,6 +335,19 @@ impl SettingsEditor {
                         }
                     });
                     ui.end_row();
+                    ui.label("Nested virtualization").on_hover_text(
+                        "The guest sees VT-x/AMD-V and can run its own hypervisor: KVM in Linux, Hyper-V and WSL2 in \
+                         Windows. Off, the guest sees no virtualization extensions. The host has to support it.",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut c.hardware.nested, "VT-x/AMD-V for the guest (native backend)");
+                        if c.hardware.nested {
+                            if let Err(e) = vc_backends::nested_support() {
+                                ui.label(RichText::new(format!("not possible on this host: {e}")).color(egui::Color32::from_rgb(230, 180, 60)));
+                            }
+                        }
+                    });
+                    ui.end_row();
                     ui.label("Memory");
                     ui.add(egui::DragValue::new(&mut c.hardware.memory_mib).range(64..=1_048_576).speed(64).suffix(" MiB"));
                     ui.end_row();
