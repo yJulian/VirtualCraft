@@ -249,7 +249,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     })
 }
 
-fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Renames `from` over `to`, durably where the file system can.
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     // Virus scanners and indexers on Windows open fresh files for a moment.
     let mut tries = 0;
     loop {

@@ -67,6 +67,17 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# Live snapshots of encrypted VMs pause the guest while its memory goes
+# through the cipher (generic code, which is compiled as part of vc-tpm).
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.vc-tpm]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

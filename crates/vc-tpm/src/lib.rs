@@ -39,6 +39,7 @@ mod object;
 mod policy;
 mod rc;
 pub mod seal;
+pub mod statefile;
 mod wire;
 
 use std::collections::BTreeMap;
