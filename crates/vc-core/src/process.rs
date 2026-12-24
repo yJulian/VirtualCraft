@@ -226,32 +226,3 @@ pub fn no_window(cmd: &mut Command) {
     }
     let _ = cmd;
 }
-
-/// Makes this process's standard handles non-inheritable (Windows). A
-/// process started with piped output passes those pipes on to every child
-/// that inherits "all inheritable handles" (Rust's `Command` does), so a VM
-/// process would keep the caller's pipe open for as long as it runs. Children
-/// that get explicit stdio, as VM processes do, are not affected; later
-/// `Stdio::inherit()` children get duplicates and still work.
-pub fn protect_std_handles() {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetStdHandle(which: u32) -> *mut c_void;
-            fn SetHandleInformation(h: *mut c_void, mask: u32, flags: u32) -> i32;
-        }
-        const HANDLE_FLAG_INHERIT: u32 = 1;
-        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
-        for which in [-10i32 as u32, -11i32 as u32, -12i32 as u32] {
-            // SAFETY: plain calls; invalid or missing handles just fail.
-            unsafe {
-                let h = GetStdHandle(which);
-                if !h.is_null() && h as isize != -1 {
-                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-                }
-            }
-        }
-    }
-}

@@ -34,8 +34,3 @@ pub fn install() {
         libc::signal(libc::SIGTERM, handler as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
 }
-
-/// See [`vc_core::process::protect_std_handles`].
-pub fn protect_std_handles() {
-    vc_core::process::protect_std_handles();
-}

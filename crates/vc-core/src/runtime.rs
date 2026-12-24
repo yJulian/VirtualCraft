@@ -174,7 +174,6 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
     if state(vm).is_active() {
         bail!("“{}” is already running", vm.config.name);
     }
-    process::protect_std_handles();
     fs::create_dir_all(vm.runtime_dir())?;
     let log_path = process_log_path(vm);
     let log = File::create(&log_path)?;

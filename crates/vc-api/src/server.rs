@@ -98,7 +98,8 @@ pub struct Server {
 impl Server {
     /// Binds the endpoint (failing if it is taken) and starts serving in the background.
     pub fn start(cfg: Config) -> Result<Server> {
-        crate::signals::protect_std_handles();
+        // A VMM started by us must not inherit the pipes of a piped caller.
+        vc_core::process::keep_stdio_private();
         let endpoint = cfg.endpoint.clone().unwrap_or_else(transport::default_endpoint);
         let listener = transport::listen(&endpoint).with_context(|| format!("listen on {endpoint}"))?;
         let shared = Arc::new(Shared {
