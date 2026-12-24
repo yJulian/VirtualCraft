@@ -1,10 +1,13 @@
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[path = "clipboard.rs"]
 mod clipboard;
+#[path = "clock.rs"]
+pub mod clock;
 #[path = "files.rs"]
 mod files;
 #[path = "image.rs"]
@@ -41,9 +44,17 @@ struct Regs {
     edi: u32,
 }
 
-/// `IN EAX, DX` on the backdoor port; the VMM answers through the registers.
+/// A message channel call (its result is not in EAX).
 fn backdoor(r: Regs) -> Regs {
+    backdoor_call(r).1
+}
+
+/// `IN EAX, DX` on the backdoor port; the VMM answers through the registers.
+/// Returns EAX and the others.
+fn backdoor_call(r: Regs) -> (u32, Regs) {
     let mut out = r;
+    // The port number is the lower half of EDX (above it: the channel).
+    out.edx = r.edx & 0xFFFF_0000 | PORT;
     let mut eax = MAGIC;
     let mut rbx = r.ebx as u64;
     // SAFETY: only called after the CPUID check confirmed a VMware-compatible
@@ -61,9 +72,8 @@ fn backdoor(r: Regs) -> Regs {
             inout("edi") out.edi,
         );
     }
-    let _ = eax;
     out.ebx = rbx as u32;
-    out
+    (eax, out)
 }
 
 fn vmware_platform() -> bool {
@@ -373,6 +383,7 @@ fn handle(command: &str) -> String {
             }
         }
         "vc.clipboard.imgpush" => clipboard::image_piece(command),
+        "Time_Synchronize" => clock::user_command(command),
         "Resolution_Set" | "DisplayTopology_Set" => match parse_size(command) {
             Some((w, h)) => match set_resolution(w, h) {
                 Ok(()) => {
@@ -416,14 +427,20 @@ pub fn run() {
     }
     clipboard::start();
     std::thread::spawn(report_setup_done);
-    loop {
+    tools_loop(handle, Duration::from_millis(250), &AtomicBool::new(false));
+}
+
+/// Polls the host for commands and answers with `handle`'s results until
+/// `stop` is set; an idle channel is asked every `max_idle`.
+fn tools_loop(handle: fn(&str) -> String, max_idle: Duration, stop: &AtomicBool) {
+    while !stop.load(Ordering::SeqCst) {
         let Some(tclo) = Channel::open(TCLO) else {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(1));
             continue;
         };
         let mut result = Vec::new();
         let mut idle = Duration::from_millis(10);
-        loop {
+        while !stop.load(Ordering::SeqCst) {
             // Sending the previous result also tells the host we are polling.
             if !tclo.send(&result) {
                 break;
@@ -432,7 +449,7 @@ pub fn run() {
             if msg.is_empty() {
                 result.clear();
                 std::thread::sleep(idle);
-                idle = (idle * 2).min(Duration::from_millis(250));
+                idle = (idle * 2).min(max_idle);
                 continue;
             }
             let command = String::from_utf8_lossy(&msg).trim_end_matches('\0').to_string();

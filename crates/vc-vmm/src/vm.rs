@@ -127,8 +127,8 @@ pub struct VmSpec {
     /// Disks and CD/DVD drives in boot order.
     pub disks: Vec<DiskSpec>,
     pub network: Option<NetSpec>,
-    /// Seconds the guest's RTC runs ahead of UTC (Windows expects local time).
-    pub rtc_utc_offset: i64,
+    /// The guest's RTC shows the host's local time (Windows) instead of UTC.
+    pub rtc_local_time: bool,
     /// Also send Ctrl+Alt+Del on a graceful shutdown request (for Linux
     /// guests without ACPI button handling; Windows would show its
     /// security screen).
@@ -439,7 +439,7 @@ impl Vm {
         bus.add_pio(SPEAKER_PORT, 1, Arc::new(Mutex::new(SpeakerPort::new(pit.clone()))));
         bus.add_pio(i8042::DATA_PORT, 5, i8042.clone());
         bus.add_pio(PIT_PORT, 4, pit);
-        let mut rtc = Rtc::with_memory(layout.low_end, layout.high_size, spec.rtc_utc_offset, isa_irq(RTC_IRQ));
+        let mut rtc = Rtc::with_memory(layout.low_end, layout.high_size, spec.rtc_local_time, isa_irq(RTC_IRQ));
         // SeaBIOS waits for this many application processors to check in.
         rtc.set_nvram(0x5F, (spec.cpus - 1) as u8);
         bus.add_pio(RTC_PORT, 2, Arc::new(Mutex::new(rtc)));
@@ -1033,7 +1033,18 @@ impl Vm {
         if st.run == RunState::Paused {
             st.run = RunState::Running;
             self.shared.control.cv.notify_all();
+            drop(st);
+            // The guest's TSC ran on, so a clock based on it is right; one
+            // that counts timer interrupts fell behind.
+            self.sync_guest_clock(false);
         }
+    }
+
+    /// Asks the guest's tools (open-vm-tools, vc-agent) to set the guest's
+    /// clock to the host's time, as soon as they listen. `backward`: also if
+    /// it is ahead.
+    pub fn sync_guest_clock(&self, backward: bool) {
+        self.shared.guest_rpc.lock().unwrap().sync_clock(backward);
     }
 
     pub fn stop(&self, reason: StopReason) {
@@ -1477,6 +1488,14 @@ impl ExitHandler for VcpuExits<'_> {
             r.rdx = out.edx as u64;
             r.rsi = out.esi as u64;
             r.rdi = out.edi as u64;
+            return true;
+        }
+        if let cmd @ (guest_rpc::CMD_GETTIME | guest_rpc::CMD_GETTIMEFULL | guest_rpc::CMD_GETTIMEFULL_WITH_LAG) =
+            r.rcx as u32 & 0xFFFF
+        {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            [r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi] =
+                guest_rpc::host_time(cmd, now, VMWARE_MAGIC as u32).map(u64::from);
             return true;
         }
         const UNSUPPORTED: u64 = 0xFFFF_FFFF;

@@ -28,6 +28,8 @@ const C_PF: u8 = 0x40;
 pub struct Rtc {
     index: u8,
     nvram: [u8; 128],
+    /// The guest expects local time instead of UTC (Windows).
+    local_time: bool,
     /// Guest clock minus host UTC, in seconds (time zone + guest adjustments).
     offset: i64,
     /// Register C flags, shared with the periodic timer thread.
@@ -43,6 +45,7 @@ impl Rtc {
         Rtc {
             index: 0,
             nvram,
+            local_time: false,
             offset: 0,
             flags: Arc::new(AtomicU8::new(0)),
             timer: None,
@@ -50,8 +53,9 @@ impl Rtc {
     }
 
     /// RTC whose CMOS also reports the memory size (read by firmware).
-    /// `utc_offset`: seconds added to UTC (Windows keeps the RTC in local time).
-    pub fn with_memory(low_end: u64, high_size: u64, utc_offset: i64, irq: IrqLine) -> Self {
+    /// `local_time`: the clock shows the host's local time (Windows keeps the
+    /// RTC that way), otherwise UTC.
+    pub fn with_memory(low_end: u64, high_size: u64, local_time: bool, irq: IrqLine) -> Self {
         let mut rtc = Rtc::new();
         let set16 = |n: &mut [u8; 128], i: usize, v: u64| {
             let v = v.min(0xFFFF) as u16;
@@ -66,7 +70,8 @@ impl Rtc {
         rtc.nvram[0x5B] = high as u8;
         rtc.nvram[0x5C] = (high >> 8) as u8;
         rtc.nvram[0x5D] = (high >> 16) as u8;
-        rtc.offset = utc_offset;
+        rtc.local_time = local_time;
+        rtc.offset = rtc.zone();
         let flags = rtc.flags.clone();
         rtc.timer = Some(Timer::new("rtc", move || {
             let old = flags.fetch_or(C_PF | C_IRQF, Ordering::SeqCst);
@@ -81,6 +86,15 @@ impl Rtc {
     /// Presets a CMOS byte (firmware configuration).
     pub fn set_nvram(&mut self, index: u8, value: u8) {
         self.nvram[(index & 0x7F) as usize] = value;
+    }
+
+    /// Offset from UTC of the zone this clock is meant to show, right now.
+    fn zone(&self) -> i64 {
+        if self.local_time {
+            chrono::Local::now().offset().local_minus_utc() as i64
+        } else {
+            0
+        }
     }
 
     fn now(&self) -> i64 {
@@ -153,6 +167,18 @@ impl Default for Rtc {
     }
 }
 
+/// What stays of a guest's deviation from the expected clock across a
+/// restore: another time zone (a Windows that keeps the RTC in UTC, a Linux
+/// that keeps it in local time). The rest is drift of a guest that wrote its
+/// own, by then outdated, time into the clock.
+fn kept_deviation(deviation: i64) -> i64 {
+    const QUARTER: i64 = 900;
+    if deviation.abs() > 26 * 3600 {
+        return 0;
+    }
+    (deviation + QUARTER / 2).div_euclid(QUARTER) * QUARTER
+}
+
 /// Converts days since 1970-01-01 to (year, month, day). (H. Hinnant's algorithm)
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -180,6 +206,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 impl PioDevice for Rtc {
     fn save_state(&self) -> Option<Value> {
         let mut s = save_fields!(self; index, offset);
+        s["zone"] = json!(self.zone());
         s["nvram"] = json!(self.nvram.to_vec());
         s["flags"] = json!(self.flags.load(Ordering::SeqCst));
         Some(s)
@@ -187,6 +214,15 @@ impl PioDevice for Rtc {
 
     fn restore_state(&mut self, s: &Value) -> Result<()> {
         load_fields!(self, s; index, offset);
+        // The clock shows the host's time of today. Only the zone may have
+        // changed: with daylight saving time, or on another host.
+        let zone = self.zone();
+        let deviation = match s.get("zone").and_then(Value::as_i64) {
+            Some(saved) => self.offset - saved,
+            // Older states: up to an hour is daylight saving time.
+            None => Some(self.offset - zone).filter(|d| d.abs() > 3600).unwrap_or(0),
+        };
+        self.offset = zone + kept_deviation(deviation);
         let nvram: Vec<u8> = state::field(s, "nvram")?;
         if nvram.len() != self.nvram.len() {
             bail!("invalid CMOS contents in VM state");
@@ -260,6 +296,28 @@ mod tests {
 
     fn civil_days(y: i64, m: u32, d: u32) -> i64 {
         (0..40_000).find(|&n| civil_from_days(n) == (y, m, d)).unwrap()
+    }
+
+    #[test]
+    fn restored_clock_shows_the_host_time() {
+        let restored = |zone: Option<i64>, offset: i64| {
+            let mut state = Rtc::new().save_state().unwrap();
+            state["offset"] = json!(offset);
+            match zone {
+                Some(z) => state["zone"] = json!(z),
+                None => drop(state.as_object_mut().unwrap().remove("zone")),
+            }
+            let mut rtc = Rtc::new(); // UTC: zone 0 now
+            rtc.restore_state(&state).unwrap();
+            rtc.offset
+        };
+        assert_eq!(restored(Some(0), 0), 0);
+        assert_eq!(restored(Some(7200), 7200), 0, "saved in another zone (or in summer)");
+        assert_eq!(restored(Some(0), -3 * 3600 - 7), -3 * 3600, "the guest keeps another zone, not its drift");
+        assert_eq!(restored(Some(7200), 0), -7200, "a guest with its RTC in UTC although local time is set");
+        assert_eq!(restored(Some(0), -400 * 86_400), 0, "an outdated clock written back by the guest");
+        assert_eq!(restored(None, 3600), 0, "older state across a daylight saving change");
+        assert_eq!(restored(None, 5 * 3600), 5 * 3600);
     }
 
     #[test]

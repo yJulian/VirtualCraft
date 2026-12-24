@@ -306,6 +306,9 @@ impl Vm {
         for vp in 0..s.cpus {
             s.hv.restore_cpu(vp, &mut r).with_context(|| format!("vCPU {vp}"))?;
         }
+        // The TSC continues where it was saved (the guest's monotonic clock
+        // must not jump), so the wall clock is as old as the snapshot.
+        self.sync_guest_clock(true);
         Ok(())
     }
 

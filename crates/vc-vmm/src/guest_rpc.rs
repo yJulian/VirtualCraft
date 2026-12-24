@@ -23,6 +23,31 @@ use crate::filedrop::{AgentSend, Plan};
 /// The TCLO application of `vmware-user`, which runs `dndcp`.
 const DND_APP: &str = "toolbox-dnd";
 
+/// The TCLO applications that can set the guest's clock: `vmtoolsd`'s system
+/// service (plugin timeSync) and vc-agent's user part, and vc-agent's service.
+const CLOCK_APPS: [&str; 2] = ["toolbox", "vc-clock"];
+
+/// `BDOOR_CMD_GETTIME`, `BDOOR_CMD_GETTIMEFULL` and
+/// `BDOOR_CMD_GETTIMEFULL_WITH_LAG`: the host's time.
+pub const CMD_GETTIME: u32 = 23;
+pub const CMD_GETTIMEFULL: u32 = 46;
+pub const CMD_GETTIMEFULL_WITH_LAG: u32 = 55;
+/// The error (µs) up to which open-vm-tools leaves a slow clock alone.
+const MAX_CLOCK_LAG_US: u32 = 100_000;
+
+/// Answers the `BDOOR_CMD_GETTIME*` calls for the host time `now` (since
+/// 1970, UTC): `(eax, ebx, ecx, edx, esi, edi)`. The newer two keep EAX (the
+/// magic number) to show that they worked and return 64-bit seconds in ESI:EDX.
+pub fn host_time(cmd: u32, now: std::time::Duration, magic: u32) -> [u32; 6] {
+    let (secs, us) = (now.as_secs(), now.subsec_micros());
+    if cmd == CMD_GETTIME {
+        [secs as u32, us, MAX_CLOCK_LAG_US, 0, 0, 0]
+    } else {
+        // EDI: interrupt lag, none here.
+        [magic, us, MAX_CLOCK_LAG_US, secs as u32, (secs >> 32) as u32, 0]
+    }
+}
+
 /// `BDOOR_CMD_MESSAGE`
 pub const CMD_MESSAGE: u32 = 30;
 
@@ -131,8 +156,17 @@ pub struct GuestRpc {
     /// Copy and paste with open-vm-tools (`vmware-user`, application `toolbox-dnd`).
     dndcp: DndCp,
     files: Files,
+    clock: Option<ClockSync>,
     /// The guest reported the end of the unattended installation.
     setup_done: bool,
+}
+
+/// A request to set the guest's clock to the host's time.
+struct ClockSync {
+    command: &'static str,
+    /// The applications that got it already. The others get it when they
+    /// attach: after a restore the tools have to open their channel again.
+    sent: Vec<String>,
 }
 
 /// Text clipboard shared with the guest (see the `vc.clipboard.*` messages).
@@ -158,7 +192,30 @@ impl GuestRpc {
     /// Windows. `monitors`: displays of the adapter (the topology sent to
     /// the guest has that many).
     pub fn new(avoid_standard_modes: bool, monitors: usize) -> Self {
-        GuestRpc { avoid_standard_modes, wanted: vec![None; monitors.max(1)], ..Default::default() }
+        // Cookies differ between machines: after a restore the tools still
+        // use the channels of the old one, which must not be taken for new ones.
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        GuestRpc { avoid_standard_modes, wanted: vec![None; monitors.max(1)], next_cookie: seed, ..Default::default() }
+    }
+
+    /// Asks the guest's tools to set the clock to the host's time (they read
+    /// it with `BDOOR_CMD_GETTIMEFULL`), now or as soon as they attach.
+    /// `backward`: also if the guest's clock is ahead.
+    pub fn sync_clock(&mut self, backward: bool) {
+        let command = if backward { "Time_Synchronize 1" } else { "Time_Synchronize 0" };
+        self.clock = Some(ClockSync { command, sent: Vec::new() });
+        for ch in self.channels.values_mut() {
+            Self::queue_clock_sync(&mut self.clock, ch);
+        }
+    }
+
+    fn queue_clock_sync(clock: &mut Option<ClockSync>, ch: &mut Channel) {
+        let (Some(sync), Some(app), true) = (clock, &ch.app, ch.tclo) else { return };
+        if CLOCK_APPS.contains(&app.as_str()) && !sync.sent.contains(app) {
+            ch.queue.retain(|c| !c.starts_with(b"Time_Synchronize"));
+            ch.queue.push(sync.command.into());
+            sync.sent.push(app.clone());
+        }
     }
 
     /// Handles `BDOOR_CMD_MESSAGE`; returns the output registers.
@@ -215,7 +272,7 @@ impl GuestRpc {
                     }
                     if let Some(next) = (!ch.queue.is_empty()).then(|| ch.queue.remove(0)) {
                         ch.last_file = next.starts_with(b"vc.file.");
-                        if next.starts_with(b"DisplayTopology_Set") || next.starts_with(b"Resolution_Set") {
+                        if next.starts_with(b"DisplayTopology_Set") || next.starts_with(b"Resolution_Set") || next.starts_with(b"Time_Synchronize") {
                             eprintln!("guest-rpc: delivering “{}”", String::from_utf8_lossy(&next));
                         }
                         ch.outgoing = Some(next);
@@ -319,6 +376,7 @@ impl GuestRpc {
                     ch.queue.push(b"Set_Option copypaste 1".to_vec());
                     self.dndcp.reset();
                 }
+                Self::queue_clock_sync(&mut self.clock, ch);
                 // A tools loop that restarts opens a new channel without
                 // closing the old one.
                 self.channels.retain(|&other, c| other == id || !c.tclo || c.app.as_deref() != Some(app.as_str()));
@@ -832,6 +890,45 @@ mod tests {
         assert_eq!(tclo.receive(), "vc.clipboard.push newer");
         tclo.send("OK ");
         assert_eq!(tclo.receive(), "");
+    }
+
+    #[test]
+    fn host_time_for_the_tools() {
+        let now = std::time::Duration::new(0x1_2345_6789, 654_321_000);
+        assert_eq!(host_time(CMD_GETTIMEFULL, now, 7), [7, 654_321, MAX_CLOCK_LAG_US, 0x2345_6789, 1, 0]);
+        assert_eq!(host_time(CMD_GETTIMEFULL_WITH_LAG, now, 7), [7, 654_321, MAX_CLOCK_LAG_US, 0x2345_6789, 1, 0]);
+        assert_eq!(host_time(CMD_GETTIME, now, 7)[..2], [0x2345_6789, 654_321]);
+    }
+
+    #[test]
+    fn clock_sync_reaches_the_tools_once() {
+        let mut rpc = GuestRpc::new(false, 1);
+        // Asked for right after a restore: the tools only attach later.
+        rpc.sync_clock(true);
+        let attach = |rpc: &mut GuestRpc, app: &str| {
+            let mut tclo = Guest::open(rpc, TCLO_PROTOCOL);
+            tclo.send("");
+            assert_eq!(tclo.receive(), "reset");
+            tclo.send(&format!("OK ATR {app}"));
+            assert_eq!(tclo.receive(), "Capabilities_Register");
+            tclo.send("OK ");
+            let first = tclo.receive();
+            (tclo.id, tclo.cookie, first)
+        };
+        let (id, cookie, first) = attach(&mut rpc, "toolbox");
+        assert_eq!(first, "Time_Synchronize 1");
+        assert_eq!(attach(&mut rpc, "vc-clock").2, "Time_Synchronize 1");
+        assert_eq!(attach(&mut rpc, DND_APP).2, "Set_Option copypaste 1");
+        // While they are attached: at the next poll, only the latest request.
+        rpc.sync_clock(true);
+        rpc.sync_clock(false);
+        let mut tclo = Guest { rpc: &mut rpc, id, cookie };
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "Time_Synchronize 0");
+        tclo.send("OK ");
+        assert_eq!(tclo.receive(), "");
+        // Restarted tools are not asked again.
+        assert_eq!(attach(&mut rpc, "toolbox").2, "");
     }
 
     #[test]

@@ -294,15 +294,9 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         },
     });
 
-    // Windows keeps the hardware clock in local time, everything else in UTC.
-    let rtc_utc_offset = if cfg.os == OsType::Windows {
-        chrono::Local::now().offset().local_minus_utc() as i64
-    } else {
-        0
-    };
-
     Ok(VmSpec {
-        rtc_utc_offset,
+        // Windows keeps the hardware clock in local time, everything else in UTC.
+        rtc_local_time: cfg.os == OsType::Windows,
         shutdown_ctrl_alt_del: cfg.os != OsType::Windows,
         usb_tablet: cfg.display.mode == DisplayMode::Graphical,
         audio: cfg.hardware.audio,

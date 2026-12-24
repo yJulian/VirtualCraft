@@ -66,7 +66,7 @@ fn main() -> anyhow::Result<()> {
             },
             model: if env("VC_NIC").as_deref() == Some("e1000") { NicModel::E1000 } else { NicModel::VirtioNet },
         }),
-        rtc_utc_offset: 0,
+        rtc_local_time: false,
             shutdown_ctrl_alt_del: true,
             usb_tablet: env("VC_NO_USB").is_none(),
             audio: env("VC_AUDIO").is_some(),

@@ -13,6 +13,7 @@ the development tools. For an overview see the [README](../README.md).
 - [Architecture](#architecture)
   - [Native VMM (vc-vmm)](#native-vmm-vc-vmm)
     - [Internal and host-only networks](#internal-and-host-only-networks)
+    - [Guest clock after a restore or a pause](#guest-clock-after-a-restore-or-a-pause)
   - [Hypervisor layer (`vc_vmm::hv`)](#hypervisor-layer-vc_vmmhv)
     - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
@@ -203,6 +204,33 @@ the switch a VMM uses and every frame.
 Older `vm.toml` files with options of the removed QEMU backend still load:
 the backend `qemu` becomes `auto`, the e1000e/RTL8139 cards an e1000, the Cirrus/VirtIO GPU adapters the standard VGA.
 QCOW2, VMDK and VDI images are no longer supported (convert them to VHDX or RAW first).
+
+#### Guest clock after a restore or a pause
+
+**Restored live snapshot.** The TSC, the ACPI PM timer and the Hyper-V reference time continue where they were
+saved, so the guest's monotonic clock does not jump and no timeout fires. Its wall clock is therefore as old as
+the snapshot, on WHPX and KVM alike, until something in the guest sets it:
+
+* The CMOS RTC (`devices/rtc.rs`) always shows the host's time of today: UTC, or for Windows guests the host's
+  local time with the offset valid now (the state holds the zone it was saved in, so a daylight saving change or
+  another host does not shift it). A guest that keeps its RTC in another zone keeps that zone.
+* The VMM queues the GuestRPC command `Time_Synchronize 1` for the tools, which deliver it once they have
+  reopened their channel (about 1-3 s). They read the host's time over the backdoor (`BDOOR_CMD_GETTIME` 23,
+  `GETTIMEFULL` 46, `GETTIMEFULL_WITH_LAG` 55) and step the clock.
+
+| Guest | Wall clock after a restore |
+|---|---|
+| Linux/BSD with open-vm-tools (plugin `timeSync`, a separate package `open-vm-tools-timesync` on Alpine) | corrected by `vmtoolsd` |
+| Windows with the guest agent | corrected by the service `VirtualCraftClock` (`vc-agent.exe --clock-service`, LocalSystem; the agent in the user's session has no right to set the clock). **Not tested in a Windows guest.** Guest additions from before this version have to be installed again |
+| Linux without open-vm-tools, or with Hyper-V enlightenments on (the tools do not see VMware then) | **not corrected**; an NTP client in the guest does it with the next poll if it may step (chrony: `makestep`), or run `hwclock -s` |
+| Any guest tools on a KVM host without `kvm.enable_vmware_backdoor=1` | **not corrected** (see [Linux hosts](#linux-hosts-kvm--experimental)) |
+| Windows without the agent | not corrected by VirtualCraft; Windows compares itself with the RTC or NTP on its own schedule |
+
+**Pause** (also the short one while a live snapshot is taken). The guest's TSC runs on, so the wall clock of a
+TSC-based guest is right after resuming, with or without tools; the price is that the monotonic clock includes
+the pause, as after a stall of a real machine. (Stopping it as well would leave every guest without tools behind
+by the length of each pause and each automatic snapshot.) After resuming the tools get `Time_Synchronize 0`
+for guests that count timer interrupts: it only sets a clock forward that is more than 0.1 s behind.
 
 ### Hypervisor layer (`vc_vmm::hv`)
 
@@ -433,7 +461,8 @@ disks inside the bundle.
 Snapshots of a **running** VM (native backend) are live: the VM pauses for about a second per GiB of used
 memory, its complete machine state goes into `snapshots/<id>.vmstate`, the disks are frozen as above and
 the VM continues. Restoring such a snapshot (VM powered off) makes the next start resume exactly there
-instead of booting – applications, open files and the guest clock continue from that moment; network
+instead of booting – applications, open files and the guest's monotonic clock continue from that moment (the wall
+clock is set by the guest tools, see [Guest clock](#guest-clock-after-a-restore-or-a-pause)); network
 connections to the outside are gone. The state only fits the hardware it was taken with: after changing
 CPUs, memory or devices the VM boots normally. Restore and delete need the VM powered off.
 

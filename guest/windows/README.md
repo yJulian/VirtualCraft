@@ -12,6 +12,8 @@ For Windows 10/11 and Server 2016+ (x64) guests on the native backend with the V
   window ("Resize guest with window"). It also shares the text clipboard and takes files that are dropped
   on the VM window in VirtualCraft: they arrive in the folder "VirtualCraft Drops" on the Desktop and
   Explorer shows them.
+  After a live snapshot was restored it sets the clock to the host's time: setting the clock needs rights the
+  user's session does not have, so the same program also runs as the service `VirtualCraftClock`.
 * `install.cmd` – installs both (run as administrator in the guest, then restart).
 
 ## Building
