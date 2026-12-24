@@ -186,7 +186,8 @@ not listed keep theirs). Only labels and policies (group, tags, autostart, auto 
 VM runs; everything else needs it powered off (`invalid_state`), exactly like
 `virtualcraft-cli set`. A rejected change leaves the VM untouched. If VNC is enabled
 without a password, one is generated and **not** returned: set your own with
-`vnc_password`.
+`vnc_password`. An empty `vnc_password` on a loopback address is accepted with a warning in `notes` (every program and
+user of the computer can control the VM); on any other address it is refused.
 
 ### `vm.delete` (job)
 `{vm, confirm, delete_files?, wait?}` – `confirm` must be the VM's full ID,
