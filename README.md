@@ -174,6 +174,7 @@ More examples – BIOS guests, direct kernel boot, networks, groups, autostart �
 
 ## Documentation
 
+- [Local API](docs/api.md) – JSON-RPC over a named pipe / Unix socket for scripts and tools
 - [Technical reference](docs/technical.md) – device model, hypervisor layer, KVM and Hyper-V backends,
   networking internals, bundle/snapshot/package formats, development tools
 - [Shared folders](docs/shared-folders.md) – setting up virtio-fs in Linux and Windows guests

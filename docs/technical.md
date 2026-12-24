@@ -26,7 +26,7 @@ the development tools. For an overview see the [README](../README.md).
 - [Development](#development)
 - [Roadmap](#roadmap)
 
-Related documents: [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
+Related documents: [local API](api.md), [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
 [feature plan](feature-plan.md), [virtualization plan](virtualization-plan.md).
 
 ## Overview
