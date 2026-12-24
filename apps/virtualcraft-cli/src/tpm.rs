@@ -173,6 +173,57 @@ pub fn with_passphrase<T>(vm: &VmBundle, stdin: bool, mut f: impl FnMut(Option<&
     result
 }
 
+/// What `create` was told about encrypting the TPM state.
+pub struct CreateOptions {
+    pub encrypt: bool,
+    pub decline: bool,
+    pub passphrase_stdin: bool,
+    pub no_account: bool,
+}
+
+/// Whether `create` asks about encryption by itself.
+pub fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// The passphrase for a new VM's TPM state, or `None` (plain). Asked before
+/// anything is created. Without `--tpm-encrypt` only a Windows VM on a
+/// terminal asks (the question can be declined); anything else, scripts
+/// included, creates the VM as before.
+pub fn for_create(lib: &Library, spec: &vc_backends::ops::CreateSpec, o: &CreateOptions) -> Result<Option<vc_backends::ops::TpmEncryption>> {
+    use vc_backends::ops::{tpm_encryption_default, TpmEncryptionDefault as Default};
+    let tpm = spec.tpm.unwrap_or_else(|| vc_core::VmConfig::new(&spec.name, spec.os).hardware.tpm);
+    // The CLI only knows "Windows": that is the Windows 11 case.
+    let offer = tpm_encryption_default(tpm, spec.backend, spec.gpu.unwrap_or_default(), spec.os == vc_core::OsType::Windows);
+    if o.encrypt && offer == Default::Unavailable {
+        bail!("--tpm-encrypt needs a VM with a TPM on the native backend");
+    }
+    let terminal = can_ask();
+    if o.encrypt && !o.passphrase_stdin && !terminal {
+        bail!("--tpm-encrypt needs a terminal to ask for the passphrase (or --tpm-passphrase-stdin)");
+    }
+    if !o.encrypt {
+        if offer != Default::Preselected || o.decline || !terminal {
+            return Ok(None);
+        }
+        eprint!("The TPM state of this Windows VM can be encrypted from the start (it will hold BitLocker keys). Encrypt it? [Y/n] ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer).context("read the answer")?;
+        if answer.trim().to_lowercase().starts_with('n') {
+            return Ok(None);
+        }
+    }
+    if !o.passphrase_stdin {
+        eprintln!(
+            "The passphrase is needed to use the VM on another computer or after reinstalling the system. Nobody can \
+             recover it, and without it and without this user account the TPM's keys (BitLocker, ...) are lost: keep it safe."
+        );
+    }
+    let passphrase = ask_new(o.passphrase_stdin)?;
+    Ok(Some(vc_backends::ops::TpmEncryption { passphrase, account_store: !o.no_account && !lib.is_portable() }))
+}
+
 pub fn run(lib: &Library, cmd: TpmCommand) -> Result<()> {
     match cmd {
         TpmCommand::Status { vm } => {

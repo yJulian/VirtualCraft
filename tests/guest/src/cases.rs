@@ -66,6 +66,7 @@ pub const CASES: &[Case] = &[
     enlightened("uefi-iso+hv", |e| iso(e, "uefi", true)),
     case("bios-iso", "the same through SeaBIOS", |e| iso(e, "bios", false)),
     case("sandbox", "what needs the host: shares, CD change, TPM, vsock, VNC, screenshot, saving, VM network", sandbox),
+    case("tpm-encrypted", "TPM state encrypted from the creation: never plain, found by the firmware, starts again", tpm_encrypted),
 ];
 
 fn on_off(on: bool) -> &'static str {
@@ -595,6 +596,53 @@ fn iso(e: &Env, firmware: &str, hv: bool) -> Result<Outcome> {
     // The live system runs acpid, which reacts to the power button.
     e.host.cli(["stop", "iso"])?;
     vm.wait_power_off().context("after an ACPI shutdown")?;
+    Ok(Passed)
+}
+
+/// A VM whose TPM state is encrypted from its creation on: the state on disk
+/// is never plain, the guest finds the TPM, and the VM starts again. Only the
+/// passphrase opens it (the account's store of the user is not touched).
+fn tpm_encrypted(e: &Env) -> Result<Outcome> {
+    const PASS: &str = "guest-test-passphrase";
+    let line = format!("{PASS}\n");
+    let args = ["--cpus", "2", "--memory", "1G", "--tpm", "--tpm-encrypt", "--tpm-passphrase-stdin", "--tpm-no-account"];
+    let mut vm = e.host.iso_vm_input(e.images, "tpmenc", &args, &line)?;
+    let bundle = vm.bundle.clone();
+    let state = bundle.tpm_state_path();
+    // The state on disk is encrypted, and the passphrase opens it.
+    let sealed = |what: &str| -> Result<usize> {
+        let data = std::fs::read(&state).with_context(|| format!("{what}: the TPM state is missing"))?;
+        ensure!(!data.windows(5).any(|w| w == b"\"sps\""), "{what}: the TPM state is not encrypted");
+        let key = vc_core::tpmkey::unlock(&bundle, Some(PASS)).with_context(|| format!("{what}: unlock"))?;
+        Ok(key.open(vc_core::tpmkey::Purpose::State, &data).with_context(|| format!("{what}: open the state"))?.len())
+    };
+    let created = sealed("after the creation")?;
+    let status = e.host.cli(["tpm", "status", "tpmenc"])?;
+    ensure!(status.contains("encrypted (passphrase)"), "tpm status: {status}");
+    // Without the passphrase the VM does not start, and the state stays as it is.
+    let refused = e.host.cli(["start", "tpmenc"]).err().context("the VM started without the TPM passphrase")?;
+    ensure!(format!("{refused:#}").contains("passphrase"), "unexpected: {refused:#}");
+    sealed("after a refused start")?;
+
+    vm.boot_with(&line)?;
+    // Alpine's kernel has no TPM driver, but the firmware uses the TPM.
+    vm.sh("test -e /sys/firmware/acpi/tables/TPM2").context("no TPM")?;
+    sealed("while the VM runs")?;
+    power_off(&mut vm)?;
+    let first = sealed("after the first start")?;
+    ensure!(first > 1000 && first > created, "the firmware's TPM use was not saved: {created} bytes before, {first} after\n{}", vm.process_log());
+
+    // Again, and through a reboot of the guest.
+    vm.boot_with(&line)?;
+    vm.sh("test -e /sys/firmware/acpi/tables/TPM2").context("no TPM at the second start")?;
+    vm.sh_last("reboot")?;
+    vm.wait_boot().context("after a reboot")?;
+    vm.sh("test -e /sys/firmware/acpi/tables/TPM2").context("no TPM after the reboot")?;
+    sealed("after the reboot")?;
+    power_off(&mut vm)?;
+    ensure!(sealed("at the end")? >= first, "the TPM state shrank");
+    let files = std::fs::read_dir(bundle.nvram_dir())?.map(|f| f.map(|f| f.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+    ensure!(files.iter().all(|f| !f.to_string_lossy().starts_with("tpm") || f.to_string_lossy().ends_with(".json")), "left over in nvram: {files:?}");
     Ok(Passed)
 }
 

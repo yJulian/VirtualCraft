@@ -109,13 +109,21 @@ impl Host {
     /// pipe: a started VMM may hold on to its launcher's handles, and a pipe
     /// would then not end before the VM does.
     pub fn cli_within<S: AsRef<OsStr>>(&self, limit: Duration, args: impl IntoIterator<Item = S>) -> Result<String> {
+        self.cli_input(limit, args, None)
+    }
+
+    /// [`Self::cli_within`] with `input` on standard input (a passphrase, one line).
+    pub fn cli_input<S: AsRef<OsStr>>(&self, limit: Duration, args: impl IntoIterator<Item = S>, input: Option<&str>) -> Result<String> {
         let mut cmd = Command::new(&self.cli);
-        cmd.args(args).env("VIRTUALCRAFT_HOME", &self.home).stdin(Stdio::null());
+        cmd.args(args).env("VIRTUALCRAFT_HOME", &self.home).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
         let shown = format!("{:?}", cmd.get_args().collect::<Vec<_>>());
         let log = self.home.join(format!("cli-{}.log", self.calls.fetch_add(1, Ordering::Relaxed)));
         let out = File::create(&log)?;
         cmd.stdout(out.try_clone()?).stderr(out);
         let mut child = cmd.spawn().with_context(|| format!("start {}", self.cli.display()))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin.write_all(input.as_bytes()).context("write to standard input")?;
+        }
         let status = match poll(self.limit(limit), || Ok(child.try_wait()?)) {
             Ok(Some(status)) => status,
             other => {
@@ -139,15 +147,20 @@ impl Host {
     pub fn direct_vm(&self, images: &Images, name: &str, extra: &[&str]) -> Result<Vm<'_>> {
         let (kernel, initrd) = (images.kernel.to_string_lossy(), images.initrd.to_string_lossy());
         let boot = ["--kernel", &kernel, "--initrd", &initrd, "--cmdline", "console=ttyS0 rdinit=/vcinit", "--headless"];
-        self.create(name, &[&boot, extra].concat(), Boot::Direct)
+        self.create(name, &[&boot, extra].concat(), Boot::Direct, None)
     }
 
     /// Creates a VM that boots the Alpine ISO through the firmware.
     pub fn iso_vm(&self, images: &Images, name: &str, extra: &[&str]) -> Result<Vm<'_>> {
-        self.create(name, &[&["--iso", &images.iso.to_string_lossy()], extra].concat(), Boot::Firmware)
+        self.create(name, &[&["--iso", &images.iso.to_string_lossy()], extra].concat(), Boot::Firmware, None)
     }
 
-    fn create(&self, name: &str, args: &[&str], boot: Boot) -> Result<Vm<'_>> {
+    /// [`Self::iso_vm`] with `input` on the standard input of `create` (a passphrase).
+    pub fn iso_vm_input(&self, images: &Images, name: &str, extra: &[&str], input: &str) -> Result<Vm<'_>> {
+        self.create(name, &[&["--iso", &images.iso.to_string_lossy()], extra].concat(), Boot::Firmware, Some(input))
+    }
+
+    fn create(&self, name: &str, args: &[&str], boot: Boot, input: Option<&str>) -> Result<Vm<'_>> {
         // Without network and disks unless a test asks for them (the last
         // value of a repeated option would be an error, so look first).
         let mut all = vec!["create", name];
@@ -157,7 +170,7 @@ impl Host {
             }
         }
         all.extend(args);
-        self.cli(&all)?;
+        self.cli_input(CLI, &all, input)?;
         let bundle = self.bundles().into_iter().find(|b| b.config.name == name).context("the new VM is not in the library")?;
         Ok(Vm { host: self, name: name.into(), bundle, boot, pid: 0, tty: None, pos: 0, commands: 0 })
     }
@@ -277,8 +290,14 @@ impl Vm<'_> {
     }
 
     pub fn start(&mut self) -> Result<()> {
+        self.start_with(None)
+    }
+
+    /// Starts the VM; `input` is the TPM passphrase on standard input.
+    pub fn start_with(&mut self, input: Option<&str>) -> Result<()> {
         self.pos = fs::metadata(runtime::serial_log_path(&self.bundle)).map_or(0, |m| m.len());
-        self.host.cli(["start", &self.name])?;
+        let args: &[&str] = if input.is_some() { &["start", "--passphrase-stdin", &self.name] } else { &["start", &self.name] };
+        self.host.cli_input(CLI, args.iter().map(|a| *a), input)?;
         let info = runtime::load(&self.bundle).context("a started VM has no runtime file")?;
         self.pid = info.pid;
         // The monitor answers before the machine is built or restored; console
@@ -305,6 +324,12 @@ impl Vm<'_> {
     /// Starts the VM and waits for its shell.
     pub fn boot(&mut self) -> Result<()> {
         self.start()?;
+        self.wait_boot()
+    }
+
+    /// [`Self::boot`] with the TPM passphrase on standard input.
+    pub fn boot_with(&mut self, input: &str) -> Result<()> {
+        self.start_with(Some(input))?;
         self.wait_boot()
     }
 

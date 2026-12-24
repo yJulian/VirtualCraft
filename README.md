@@ -25,7 +25,8 @@ machine with one command.
   Linux distribution, or a Linux kernel booted directly without firmware.
 - **UEFI or BIOS** – OVMF and SeaBIOS are built in; boot straight from an installation ISO.
 - **Windows 11 ready** – UEFI **Secure Boot** and an emulated **TPM 2.0**, on by default for Windows guests.
-  The TPM's keys can be encrypted, so that a copied VM does not give them away.
+  The TPM's keys can be encrypted, so that a copied VM does not give them away. The wizard preselects it
+  for Windows 11.
 - **Live snapshots** – snapshot a running VM, including its memory, and resume exactly there later.
   Snapshots form a tree; automatic snapshots on a schedule are optional. With a baseline CPU model
   (x86-64-v2/v3/v4) they also continue on other machines with

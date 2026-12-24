@@ -142,8 +142,93 @@ pub struct CreateSpec {
     pub dir: Option<PathBuf>,
 }
 
+/// Encryption of a new VM's TPM state, in place before the guest first
+/// starts. Never part of [`CreateSpec`] (which the API deserializes): the
+/// API takes no passphrases.
+#[derive(Clone)]
+pub struct TpmEncryption {
+    pub passphrase: vc_core::tpmkey::Passphrase,
+    /// Also let this user account start the VM without the passphrase.
+    pub account_store: bool,
+}
+
+impl std::fmt::Debug for TpmEncryption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TpmEncryption").field("passphrase", &"…").field("account_store", &self.account_store).finish()
+    }
+}
+
+/// Whether "encrypt the TPM" is offered for a new VM, and on by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TpmEncryptionDefault {
+    /// No TPM, or a backend that does not keep the TPM state itself.
+    Unavailable,
+    /// Possible, but off.
+    Offered,
+    /// Possible and on: a Windows 11 VM, whose guest puts BitLocker keys there.
+    Preselected,
+}
+
+/// Only the native VMM keeps (and encrypts) the TPM state; the deprecated
+/// Hyper-V backend has its own virtual TPM.
+pub fn native_tpm(backend: BackendKind, gpu: GpuMode) -> bool {
+    backend != BackendKind::HyperV && gpu != GpuMode::Partition
+}
+
+/// `windows11`: the guest is known as Windows 11 (the wizard's template) or,
+/// where only "Windows" is known (CLI, API: [`OsType::Windows`] has no
+/// versions), is a Windows guest.
+pub fn tpm_encryption_default(tpm: bool, backend: BackendKind, gpu: GpuMode, windows11: bool) -> TpmEncryptionDefault {
+    match (tpm && native_tpm(backend, gpu), windows11) {
+        (false, _) => TpmEncryptionDefault::Unavailable,
+        (true, false) => TpmEncryptionDefault::Offered,
+        (true, true) => TpmEncryptionDefault::Preselected,
+    }
+}
+
+/// The note for a new Windows VM whose TPM state stays plain (no passphrase
+/// was given: the API takes none, the CLI was not asked or declined).
+pub fn tpm_plain_note(cfg: &VmConfig) -> Option<String> {
+    let h = &cfg.hardware;
+    (cfg.os == OsType::Windows && tpm_encryption_default(h.tpm, cfg.backend.kind, h.gpu, true) != TpmEncryptionDefault::Unavailable)
+        .then(|| {
+            format!(
+                "Note: the TPM state of “{0}” is not encrypted. It will hold the guest's keys (BitLocker, ...): encrypt it \
+                 before the first start with virtualcraft-cli tpm encrypt “{0}” (or Settings > TPM in the app)",
+                cfg.name
+            )
+        })
+}
+
+/// Encrypts the TPM state of a VM that was just made and never started
+/// (a state is created for it), so that no plain state is ever written. Where
+/// this fails, what it stored in the user account is removed again; the
+/// caller deletes the VM. Returns why the account's store was not used, if
+/// it was asked for.
+pub fn encrypt_new_vm(bundle: &VmBundle, enc: &TpmEncryption) -> Result<Option<String>> {
+    match vc_core::tpmkey::encrypt(bundle, &enc.passphrase, enc.account_store) {
+        Ok(why) => Ok(why.map(|why| format!("Note: every start asks for the TPM passphrase, because {} cannot hold the key: {why}", vc_core::tpmkey::OS_STORE))),
+        Err(e) => {
+            vc_core::tpmkey::discard_os_entries(bundle);
+            Err(e.context("encrypt the TPM state"))
+        }
+    }
+}
+
 /// Creates a VM in the library. Returns the bundle and notes to show.
 pub fn create_vm(lib: &mut Library, backends: &Backends, a: &CreateSpec) -> Result<(VmBundle, Vec<String>)> {
+    create_vm_encrypted(lib, backends, a, None)
+}
+
+/// [`create_vm`], with the TPM state encrypted from the start when `tpm` is
+/// given. Everything is checked before anything is made; a failure removes
+/// the VM again (and what it put into the user account's store).
+pub fn create_vm_encrypted(
+    lib: &mut Library,
+    backends: &Backends,
+    a: &CreateSpec,
+    tpm: Option<&TpmEncryption>,
+) -> Result<(VmBundle, Vec<String>)> {
     let mut notes = Vec::new();
     let mut cfg = VmConfig::new(&a.name, a.os);
     if let Some(c) = a.cpus {
@@ -200,6 +285,12 @@ pub fn create_vm(lib: &mut Library, backends: &Backends, a: &CreateSpec) -> Resu
     if let Some(t) = a.tpm {
         cfg.hardware.tpm = t;
     }
+    if let Some(enc) = tpm {
+        if tpm_encryption_default(cfg.hardware.tpm, cfg.backend.kind, cfg.hardware.gpu, false) == TpmEncryptionDefault::Unavailable {
+            bail!("The TPM state can only be encrypted for a VM with a TPM on the native backend");
+        }
+        vc_core::tpmkey::check_new_passphrase(&enc.passphrase)?;
+    }
     if let Some(n) = a.network {
         cfg.network.mode = n;
     }
@@ -244,9 +335,17 @@ pub fn create_vm(lib: &mut Library, backends: &Backends, a: &CreateSpec) -> Resu
             }
         }
         bundle.save()?;
+        // Before the library knows the VM and long before it can start: the
+        // TPM state is never written in plain.
+        if let Some(enc) = tpm {
+            notes.extend(encrypt_new_vm(&bundle, enc)?);
+        }
         lib.add(&bundle.root)
     })();
     if let Err(e) = setup {
+        if tpm.is_some() {
+            vc_core::tpmkey::discard_os_entries(&bundle);
+        }
         let _ = std::fs::remove_dir_all(&bundle.root);
         return Err(e);
     }

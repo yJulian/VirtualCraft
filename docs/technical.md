@@ -973,7 +973,30 @@ virtualcraft-cli tpm passphrase Win11     # new passphrase
 virtualcraft-cli tpm decrypt Win11        # back to a plain file
 ```
 
-Nothing is encrypted without being asked for: old and new VMs keep plain states until then.
+Nothing is encrypted without being asked for, except in the wizard for Windows 11 (see below): old VMs keep plain states until then.
+
+**New VMs.** Encryption is preselected where the guest is known to put keys there: the wizard's Windows 11
+template (with a TPM on the native backend) has *Encrypt the TPM* on, with a passphrase, a repeat and the choice
+to let this user account open it too (as in *Settings > TPM*); it can be switched off. For other systems with a
+TPM the option is there but off. The state is encrypted while the VM is made, before the library knows it and
+long before the guest first starts: `encrypt` writes a new state for a VM that has none, so no plain state is ever on
+disk, and the first start finds an encrypted one. If anything fails, the VM is removed again with what it
+stored in the user account (`tpmkey::discard_os_entries`); where that store is missing, the passphrase alone
+does. Clones, templates and cloud images are unchanged (a clone gets a new, plain TPM).
+
+The system only knows "Windows" (`OsType`, no versions), so outside the wizard "Windows with a TPM" is the Windows 11 case:
+
+```sh
+virtualcraft-cli create Win11 --os windows --iso Win11.iso --tpm-encrypt     # passphrase asked for on the terminal
+virtualcraft-cli create Win11 --os windows --tpm-encrypt --tpm-passphrase-stdin < passphrase.txt
+```
+
+`--tpm-no-account` leaves out the user account (every start asks), `--no-tpm-encrypt` skips the question below.
+Without `--tpm-encrypt`, a Windows VM on a terminal asks "Encrypt it? [Y/n]" (and then for the passphrase);
+without a terminal, as in scripts, nothing is asked, the VM is made as before and a note says how to encrypt it.
+Passphrases are never taken from arguments. The local API takes no passphrases: `vm.create` makes a Windows VM
+with a plain state and returns that note. The start right after creating needs no passphrase while this user
+account opens the state; otherwise the app asks as usual (`start --passphrase-stdin` for scripts).
 
 **Where TPM secrets are**
 
@@ -1208,6 +1231,7 @@ the serial console:
 | `disk-limit` | throughput and data on virtio, NVMe, SATA and IDE; a snapshot and a power-off with a throttled queue |
 | `large-pages` | the state shown, balloon, freed memory and a snapshot with checksums, `require` |
 | `sandbox` | shares, CD change, TPM, vsock, VNC, screenshot, a second VM on an internal network, saving at host shutdown and resuming |
+| `tpm-encrypted` | `create --tpm-encrypt`: the state is encrypted from the creation on and never plain on disk, no start without the passphrase, the firmware's use of the TPM is saved encrypted, a second start and a guest reboot |
 | `uefi-iso`, `bios-iso` | the Alpine ISO through OVMF or SeaBIOS, DVD data, `nat` on the e1000, reboot, ACPI shutdown |
 
 A name with `+hv` is the same case with Hyper-V enlightenments. New cases go into `src/cases.rs`; the harness

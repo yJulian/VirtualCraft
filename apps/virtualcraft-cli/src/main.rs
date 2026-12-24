@@ -308,6 +308,19 @@ struct CreateArgs {
     /// No TPM
     #[arg(long)]
     no_tpm: bool,
+    /// Encrypt the TPM state from the start (native backend): asks for the passphrase on the terminal
+    /// (without echo), or reads it with --tpm-passphrase-stdin. On a terminal a Windows VM asks by itself
+    #[arg(long, conflicts_with = "no_tpm")]
+    tpm_encrypt: bool,
+    /// Do not ask whether to encrypt the TPM state, and leave it plain
+    #[arg(long, conflicts_with = "tpm_encrypt")]
+    no_tpm_encrypt: bool,
+    /// Read the TPM passphrase from standard input (one line)
+    #[arg(long, requires = "tpm_encrypt")]
+    tpm_passphrase_stdin: bool,
+    /// Always ask for the TPM passphrase: do not let this user account open the state
+    #[arg(long, requires = "tpm_encrypt")]
+    tpm_no_account: bool,
     /// No network (default: NAT with DHCP, guest 10.0.2.15)
     #[arg(long, conflicts_with = "network")]
     no_network: bool,
@@ -1000,9 +1013,23 @@ fn run(cli: Cli) -> Result<()> {
                 copy_boot: a.copy_boot,
                 dir: a.dir,
             };
-            let (bundle, notes) = ops::create_vm(&mut lib, &backends, &spec)?;
+            let tpm_options = tpm::CreateOptions {
+                encrypt: a.tpm_encrypt,
+                decline: a.no_tpm_encrypt,
+                passphrase_stdin: a.tpm_passphrase_stdin,
+                no_account: a.tpm_no_account,
+            };
+            let encryption = tpm::for_create(&lib, &spec, &tpm_options)?;
+            let (bundle, mut notes) = ops::create_vm_encrypted(&mut lib, &backends, &spec, encryption.as_ref())?;
+            // Whoever was asked knows.
+            if encryption.is_none() && !a.no_tpm_encrypt && !tpm::can_ask() {
+                notes.extend(ops::tpm_plain_note(&bundle.config));
+            }
             print_notes(&notes);
             println!("VM “{}” created: {}", bundle.config.name, bundle.root.display());
+            if encryption.is_some() {
+                println!("TPM state: {}.", vc_core::tpmkey::status(&bundle).map_or_else(|e| format!("{e:#}"), |s| s.label()));
+            }
         }
 
         Command::Info { vm } => {
