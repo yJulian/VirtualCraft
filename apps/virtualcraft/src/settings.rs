@@ -15,6 +15,8 @@ pub enum SettingsAction {
     AddDisk { size_gib: u64, format: DiskFormat },
     /// Resize, compact or convert the saved disk `index` (runs as a job).
     DiskTool { index: usize, op: DiskOp },
+    /// Encrypt, decrypt, ... the TPM state (opens a dialog).
+    Tpm(crate::tpm_dialog::Action),
 }
 
 pub struct SettingsEditor {
@@ -350,7 +352,16 @@ impl SettingsEditor {
                     });
                     ui.end_row();
                     ui.label("TPM");
-                    ui.checkbox(&mut c.hardware.tpm, "TPM 2.0 (state kept in the VM bundle)");
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut c.hardware.tpm, "TPM 2.0 (state kept in the VM bundle)");
+                        // Hyper-V keeps the TPM of its VMs itself.
+                        let hyperv = self.original.hardware.gpu == GpuMode::Partition || self.original.backend.kind == BackendKind::HyperV;
+                        if self.original.hardware.tpm && !hyperv {
+                            if let Some(a) = crate::tpm_dialog::settings_row(ui, &self.bundle, editable) {
+                                action = Some(SettingsAction::Tpm(a));
+                            }
+                        }
+                    });
                     ui.end_row();
                     ui.label("Secure Boot");
                     ui.add_enabled(

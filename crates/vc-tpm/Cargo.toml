@@ -9,6 +9,7 @@ license.workspace = true
 aes = "0.8"
 anyhow.workspace = true
 cfb-mode = "0.8"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom.workspace = true
 hmac = "0.12"
 p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
@@ -19,3 +20,4 @@ serde.workspace = true
 serde_json.workspace = true
 sha1 = { workspace = true, features = ["oid"] }
 sha2 = { workspace = true, features = ["oid"] }
+zeroize.workspace = true

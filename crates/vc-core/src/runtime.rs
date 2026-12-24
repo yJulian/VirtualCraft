@@ -135,6 +135,9 @@ pub struct Launch {
     pub elevated: bool,
     /// How long the process may take until its monitor answers.
     pub start_timeout: Option<Duration>,
+    /// Secrets for the process, passed through a pipe to its standard input
+    /// (never on the command line or in the environment).
+    pub stdin: Option<zeroize::Zeroizing<String>>,
 }
 
 enum Spawned {
@@ -174,6 +177,9 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
     fs::create_dir_all(vm.runtime_dir())?;
     let log_path = process_log_path(vm);
     let log = File::create(&log_path)?;
+    if launch.elevated && launch.stdin.is_some() {
+        bail!("secrets cannot be passed to an elevated VM process");
+    }
     let mut child = if launch.elevated {
         drop(log);
         let mut args = launch.args.clone();
@@ -191,14 +197,17 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         let mut cmd = Command::new(&launch.program);
         cmd.args(&launch.args)
             .current_dir(&vm.root)
-            .stdin(Stdio::null())
+            .stdin(if launch.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(log.try_clone()?)
             .stderr(log);
         process::detach(&mut cmd);
-        Spawned::Child(
-            cmd.spawn()
-                .with_context(|| format!("start {}", launch.program.display()))?,
-        )
+        let mut child = cmd.spawn().with_context(|| format!("start {}", launch.program.display()))?;
+        if let (Some(secret), Some(mut pipe)) = (&launch.stdin, child.stdin.take()) {
+            use std::io::Write;
+            // A process that ended already is reported below, with its log.
+            let _ = pipe.write_all(secret.as_bytes());
+        }
+        Spawned::Child(child)
     };
 
     let info = RuntimeInfo {
