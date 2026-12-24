@@ -558,7 +558,7 @@ pub fn sha512_crypt(password: &str) -> String {
     sha512_crypt_with_salt(password, &salt)
 }
 
-fn yaml(s: &str) -> String {
+pub(crate) fn yaml(s: &str) -> String {
     // A JSON string is a valid double-quoted YAML scalar.
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }

@@ -13,6 +13,7 @@ pub mod base64;
 pub mod backend;
 pub mod bundle;
 pub mod catalog;
+pub mod cloudimg;
 pub mod clone;
 pub mod config;
 pub mod disktools;
