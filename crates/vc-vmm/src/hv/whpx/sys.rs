@@ -35,8 +35,10 @@ pub mod capability {
     pub const EXTENDED_VM_EXITS: u32 = 0x0000_0002;
     pub const PROCESSOR_VENDOR: u32 = 0x0000_1000;
     pub const PROCESSOR_FEATURES: u32 = 0x0000_1001;
+    pub const PROCESSOR_XSAVE_FEATURES: u32 = 0x0000_1003;
     pub const PROCESSOR_CLOCK_FREQUENCY: u32 = 0x0000_1004;
     pub const INTERRUPT_CLOCK_FREQUENCY: u32 = 0x0000_1005;
+    pub const PROCESSOR_FEATURES_BANKS: u32 = 0x0000_1006;
     pub const SYNTHETIC_PROCESSOR_FEATURES_BANKS: u32 = 0x0000_1008;
 }
 
@@ -48,6 +50,8 @@ pub mod property {
     pub const CPUID_EXIT_LIST: u32 = 0x0000_1003;
     pub const CPUID_RESULT_LIST: u32 = 0x0000_1004;
     pub const LOCAL_APIC_EMULATION_MODE: u32 = 0x0000_1005;
+    pub const PROCESSOR_XSAVE_FEATURES: u32 = 0x0000_1006;
+    pub const PROCESSOR_FEATURES_BANKS: u32 = 0x0000_100A;
     pub const REFERENCE_TIME: u32 = 0x0000_100B;
     pub const SYNTHETIC_PROCESSOR_FEATURES_BANKS: u32 = 0x0000_100C;
     pub const PROCESSOR_COUNT: u32 = 0x0000_1FFF;
@@ -93,6 +97,17 @@ pub struct SyntheticFeaturesBanks {
     pub banks_count: u32,
     pub reserved: u32,
     pub bank0: u64,
+}
+
+/// `WHV_PROCESSOR_FEATURES_BANKS` with both banks (`WHV_X64_PROCESSOR_FEATURES`
+/// and `..._FEATURES1`): the processor features of a partition.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessorFeaturesBanks {
+    pub banks_count: u32,
+    pub reserved: u32,
+    pub bank0: u64,
+    pub bank1: u64,
 }
 
 /// `WHV_X64_LOCAL_APIC_EMULATION_MODE`: xAPIC only (MMIO page).
@@ -158,6 +173,7 @@ pub mod reg {
     pub const CR3: u32 = 0x1E;
     pub const CR4: u32 = 0x1F;
     pub const CR8: u32 = 0x20;
+    pub const XCR0: u32 = 0x27;
     pub const EFER: u32 = 0x2001;
     pub const APIC_BASE: u32 = 0x2003;
     pub const PENDING_INTERRUPTION: u32 = 0x8000_0000;
@@ -514,6 +530,8 @@ pub struct Api {
     pub set_virtual_processor_state: Option<unsafe extern "system" fn(Handle, u32, u32, *const c_void, u32) -> Hresult>,
     /// Windows 10 1809 and later.
     pub query_gpa_range_dirty_bitmap: Option<unsafe extern "system" fn(Handle, u64, u64, *mut u64, u32) -> Hresult>,
+    /// Windows 10 2004 and later: what CPUID returns to a vCPU.
+    pub get_virtual_processor_cpuid_output: Option<unsafe extern "system" fn(Handle, u32, u32, u32, *mut [u32; 4]) -> Hresult>,
 
     pub emulator_create: unsafe extern "system" fn(*const EmulatorCallbacks, *mut Handle) -> Hresult,
     pub emulator_destroy: unsafe extern "system" fn(Handle) -> Hresult,
@@ -587,6 +605,7 @@ fn load() -> Result<Api, String> {
             get_virtual_processor_state: symbol(hv, "WHvGetVirtualProcessorState").ok(),
             set_virtual_processor_state: symbol(hv, "WHvSetVirtualProcessorState").ok(),
             query_gpa_range_dirty_bitmap: symbol(hv, "WHvQueryGpaRangeDirtyBitmap").ok(),
+            get_virtual_processor_cpuid_output: symbol(hv, "WHvGetVirtualProcessorCpuidOutput").ok(),
             emulator_create: symbol(emu, "WHvEmulatorCreateEmulator")?,
             emulator_destroy: symbol(emu, "WHvEmulatorDestroyEmulator")?,
             emulator_try_io: symbol(emu, "WHvEmulatorTryIoEmulation")?,

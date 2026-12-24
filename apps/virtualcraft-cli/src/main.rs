@@ -14,7 +14,7 @@ use vc_core::snapshot;
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
     runtime, BackendKind, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, HostShutdown, Library, VideoAdapter,
-    NetworkMode, OsType, VmBundle, VmConfig, VmState,
+    NetworkMode, OsType, VmBundle, VmConfig, VmState, CpuModel, CpuPinning,
 };
 
 #[derive(Parser)]
@@ -211,6 +211,12 @@ struct CreateArgs {
     /// vCPUs (1 to 256; more than 255 need x2APIC)
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=vc_core::config::MAX_CPUS as i64))]
     cpus: Option<u32>,
+    /// CPU model (native backend): host, x86-64-v2, x86-64-v3 or x86-64-v4
+    #[arg(long)]
+    cpu_model: Option<CpuModel>,
+    /// Pin the vCPUs to host logical CPUs (native backend): off, auto or a list such as 0,2,4,6
+    #[arg(long)]
+    cpu_pinning: Option<CpuPinning>,
     /// Memory, e.g. 2G or 512M
     #[arg(long)]
     memory: Option<String>,
@@ -303,6 +309,12 @@ struct SetArgs {
     /// vCPUs (1 to 256; more than 255 need x2APIC)
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=vc_core::config::MAX_CPUS as i64))]
     cpus: Option<u32>,
+    /// CPU model (native backend): host, x86-64-v2, x86-64-v3 or x86-64-v4
+    #[arg(long)]
+    cpu_model: Option<CpuModel>,
+    /// Pin the vCPUs to host logical CPUs (native backend): off, auto or a list such as 0,2,4,6
+    #[arg(long)]
+    cpu_pinning: Option<CpuPinning>,
     #[arg(long)]
     memory: Option<String>,
     #[arg(long)]
@@ -406,6 +418,8 @@ impl SetArgs {
     fn only_management(&self) -> bool {
         self.name.is_none()
             && self.cpus.is_none()
+            && self.cpu_model.is_none()
+            && self.cpu_pinning.is_none()
             && self.memory.is_none()
             && self.iso.is_none()
             && !self.no_iso
@@ -612,6 +626,24 @@ enum SnapshotCommand {
 }
 
 /// "on"/"off" (also true/false, yes/no, 1/0) for switches.
+/// CPU pinning must fit the vCPUs and this host; a CPU model this host
+/// lacks is only a warning (the VM may move to another host).
+fn check_cpu_settings(cfg: &VmConfig) -> Result<()> {
+    if let Err(e) = cfg.hardware.cpu_pinning.validate(cfg.hardware.cpus, vc_backends::host_cpu_count()) {
+        bail!("CPU pinning: {e}");
+    }
+    if let Ok(models) = vc_backends::cpu_models() {
+        if let Some((_, missing)) = models.iter().find(|(m, missing)| *m == cfg.hardware.cpu_model && !missing.is_empty()) {
+            eprintln!(
+                "warning: this host cannot run CPU model {} (lacks {})",
+                cfg.hardware.cpu_model.id(),
+                missing.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
 fn parse_on_off(s: &str) -> Result<bool, String> {
     match s.to_ascii_lowercase().as_str() {
         "on" | "true" | "yes" | "1" => Ok(true),
@@ -720,6 +752,20 @@ fn run(cli: Cli) -> Result<()> {
                 for a in info.accelerators {
                     println!("    {} {}: {}", if a.available { "✔" } else { "✘" }, a.name, a.detail);
                 }
+            }
+            println!("\nHost logical CPUs: {}", vc_backends::host_cpu_count());
+            match vc_backends::cpu_models() {
+                Ok(models) => {
+                    println!("CPU models (native backend):");
+                    for (m, missing) in models {
+                        if missing.is_empty() {
+                            println!("    ✔ {:10} {}", m.id(), m.label());
+                        } else {
+                            println!("    ✘ {:10} lacks {}", m.id(), missing.join(", "));
+                        }
+                    }
+                }
+                Err(e) => println!("CPU models: unknown ({e})"),
             }
         }
 
@@ -860,6 +906,13 @@ fn run(cli: Cli) -> Result<()> {
                 cfg.hardware.gpu = g;
             }
             warn_hyperv_deprecated(&cfg);
+            if let Some(m) = a.cpu_model {
+                cfg.hardware.cpu_model = m;
+            }
+            if let Some(p) = &a.cpu_pinning {
+                cfg.hardware.cpu_pinning = p.clone();
+            }
+            check_cpu_settings(&cfg)?;
             if let Some(v) = a.video {
                 cfg.display.adapter = v;
             }
@@ -943,6 +996,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             println!("OS:          {}", c.os.label());
             println!("CPUs/RAM:    {} / {}", c.hardware.cpus, format_size(c.hardware.memory_mib << 20));
+            println!("CPU model:   {}", c.hardware.cpu_model.id());
+            if !c.hardware.cpu_pinning.is_off() {
+                println!("CPU pinning: {}", c.hardware.cpu_pinning);
+            }
             println!("Firmware:    {}", c.hardware.firmware.label());
             let accel = if c.display.accel3d { ", 3D" } else { "" };
             let n = c.display.effective_monitors();
@@ -1112,6 +1169,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(on) = a.enlightenments {
                 c.hardware.enlightenments = on;
+            }
+            if let Some(m) = a.cpu_model {
+                c.hardware.cpu_model = m;
+            }
+            if let Some(p) = &a.cpu_pinning {
+                c.hardware.cpu_pinning = p.clone();
+            }
+            if a.cpu_model.is_some() || a.cpu_pinning.is_some() || a.cpus.is_some() {
+                check_cpu_settings(c)?;
             }
             if let Some(on) = a.secure_boot {
                 c.hardware.secure_boot = on;

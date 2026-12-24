@@ -152,6 +152,10 @@ pub struct VmSpec {
     /// Hyper-V enlightenments (paravirtual clock, timers, APIC assist) where
     /// the hypervisor offers them; see [`hv::hyperv`].
     pub enlightenments: bool,
+    /// Processor model of the guest ([`hv::cpumodel`]).
+    pub cpu_model: hv::cpumodel::CpuModel,
+    /// Host logical processor of every vCPU thread ([`crate::pinning`]).
+    pub cpu_pinning: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +286,11 @@ pub(crate) struct Shared {
     pub(crate) cpus: u32,
     /// The guest has Hyper-V enlightenments (part of the saved machine).
     pub(crate) enlightened: bool,
+    /// Processor model and the CPUID feature set the guest sees (part of
+    /// saved states).
+    pub(crate) cpu_model: hv::cpumodel::CpuModel,
+    pub(crate) cpu_fingerprint: hv::cpumodel::CpuFingerprint,
+    cpu_pinning: Option<Vec<u32>>,
     tsc_hz: u64,
     apic_hz: u64,
     /// Set once the host asked for a graceful shutdown: the guest's
@@ -354,11 +363,17 @@ impl Vm {
         } else if enlightened {
             eprintln!("Hyper-V enlightenments: {}", probe.enlightenments.summary());
         }
-        let hv = hv::host().create_vm(&VmOptions {
-            cpus: spec.cpus,
-            cpuid: cpuid_patches(tsc_hz, apic_hz, enlightened),
-            enlightenments: enlightened,
-        })?;
+        let hv = hv::host().create_vm(&vm_options(spec.cpus, enlightened, spec.cpu_model))?;
+        let cpu_fingerprint = check_cpu_model(&*hv, spec.cpu_model)?;
+        if !spec.cpu_model.is_host() {
+            let xsave = hv.cpuid(0xD, 0).unwrap_or([0; 4]);
+            eprintln!(
+                "CPU model {} ({}), XSAVE components {:#x}",
+                spec.cpu_model.id(),
+                cpu_fingerprint.vendor,
+                xsave[0] as u64 | (xsave[3] as u64) << 32
+            );
+        }
         if spec.cpus > hv::MAX_XAPIC_VCPUS && !hv.x2apic() {
             anyhow::bail!("{} vCPUs need x2APIC, which {} does not offer here", spec.cpus, hv.hypervisor());
         }
@@ -810,6 +825,9 @@ impl Vm {
             },
             cpus: spec.cpus,
             enlightened,
+            cpu_model: spec.cpu_model,
+            cpu_fingerprint,
+            cpu_pinning: spec.cpu_pinning.clone(),
             tsc_hz,
             apic_hz,
             shutdown_requested: AtomicBool::new(false),
@@ -926,6 +944,12 @@ impl Vm {
             let handle = std::thread::Builder::new()
                 .name(format!("vcpu{vp}"))
                 .spawn(move || {
+                    if let Some(&cpu) = shared.cpu_pinning.as_ref().and_then(|p| p.get(vp as usize)) {
+                        match crate::pinning::pin_current_thread(cpu) {
+                            Ok(now) => eprintln!("vCPU {vp}: pinned to host CPU {cpu} ({now})"),
+                            Err(e) => eprintln!("vCPU {vp}: pinning to host CPU {cpu} failed: {e:#}"),
+                        }
+                    }
                     if let Err(e) = run_vcpu(&shared, vp) {
                         shared.request_stop(StopReason::Crash(format!("vCPU {vp}: {e:#}")));
                     }
@@ -1488,6 +1512,45 @@ impl ExitHandler for VcpuExits<'_> {
     fn guest_time(&self, nanos: u64) {
         self.shared.stats.add_vcpu_run(self.vp, nanos);
     }
+}
+
+/// The hypervisor VM options of a VM; also for checking a saved state's
+/// CPU feature set against this host ([`cpu_fingerprint`]).
+fn vm_options(cpus: u32, enlightened: bool, cpu_model: hv::cpumodel::CpuModel) -> VmOptions {
+    let probe = crate::probe();
+    let tsc_hz = probe.tsc_frequency_hz.unwrap_or(2_000_000_000);
+    let apic_hz = probe.apic_frequency_hz.unwrap_or(100_000_000);
+    VmOptions { cpus, cpuid: cpuid_patches(tsc_hz, apic_hz, enlightened), enlightenments: enlightened, cpu_model }
+}
+
+/// Refuses a CPU model the host cannot give the guest and returns the
+/// feature set the guest sees.
+fn check_cpu_model(hv: &dyn HvVm, model: hv::cpumodel::CpuModel) -> Result<hv::cpumodel::CpuFingerprint> {
+    use hv::cpumodel;
+    let cpuid = |leaf, subleaf| hv.cpuid(leaf, subleaf).unwrap_or([0; 4]);
+    cpumodel::check(model, cpuid).map_err(anyhow::Error::msg)?;
+    let fingerprint = cpumodel::fingerprint(cpuid);
+    if !model.is_host() {
+        let xsave = cpuid(0xD, 0);
+        let components = xsave[0] as u64 | (xsave[3] as u64) << 32;
+        let size = cpumodel::xsave_max_size(components, |i| cpuid(0xD, i));
+        if components & !cpumodel::xcr0_mask(model) != 0 || (components != 0 && xsave[2] != size) {
+            eprintln!(
+                "CPU model {}: inconsistent XSAVE leaf (components {components:#x}, size {} instead of {size})",
+                model.id(),
+                xsave[2]
+            );
+        }
+    }
+    Ok(fingerprint)
+}
+
+/// The CPUID feature set a VM with these settings would see on this host
+/// (a scratch hypervisor VM without memory), for checks before a start.
+pub fn cpu_fingerprint(cpus: u32, enlightenments: bool, model: hv::cpumodel::CpuModel) -> Result<hv::cpumodel::CpuFingerprint> {
+    let enlightened = enlightenments && crate::probe().enlightenments.available();
+    let hv = hv::host().create_vm(&vm_options(cpus, enlightened, model))?;
+    check_cpu_model(&*hv, model)
 }
 
 /// How the guest's CPUID differs from the host's.

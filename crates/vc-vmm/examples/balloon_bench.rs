@@ -45,7 +45,7 @@ fn main() -> anyhow::Result<()> {
     let pattern_filter = std::env::var("VC_BENCH_PATTERN").ok();
 
     let mem = GuestMemory::new(&[(0, size)])?;
-    let part = Partition::new(&PartitionOptions { cpus: 1, local_apic: None, extended_exits: 0, cpuid_exit_leaves: vec![], exception_bitmap: 0, synthetic_features: 0 })?;
+    let part = Partition::new(&PartitionOptions { cpus: 1, local_apic: None, extended_exits: 0, cpuid_exit_leaves: vec![], exception_bitmap: 0, synthetic_features: 0, processor_features: None })?;
     part.map_memory(&mem)?;
     let (_, _, host) = mem.regions().next().unwrap();
 

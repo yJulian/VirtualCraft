@@ -18,6 +18,7 @@ mod vnc_host;
 mod autosnap;
 mod hostshutdown;
 pub mod keymap;
+pub mod pinning;
 pub mod png;
 pub mod vmm;
 
@@ -69,7 +70,7 @@ pub mod devices;
 pub mod memory;
 mod mptable;
 pub mod vm;
-mod vmstate;
+pub mod vmstate;
 mod flash;
 mod fw_cfg;
 pub mod nat;
