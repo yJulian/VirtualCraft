@@ -619,6 +619,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
     STATUS_HANDLE.store(h, Ordering::SeqCst);
     set_status(SERVICE_START_PENDING, 0, 30_000, 0, 0);
+    // Only now: a console run (without --console) must still print its error.
+    if let Ok(lib) = vc_core::Library::open_default() {
+        redirect_output(lib.base_dir());
+    }
     let r = std::panic::catch_unwind(|| super::serve(&ScmHost, stop, params));
     let r = match r {
         Ok(r) => r.map_err(|e| format!("{e:#}")),
@@ -654,9 +658,6 @@ fn redirect_output(lib_dir: &Path) {
 
 /// Connects to the SCM and runs [`super::serve`] as the service until it stops.
 pub fn run_under_scm(name: &str, params: &Params) -> Result<()> {
-    if let Ok(lib) = vc_core::Library::open_default() {
-        redirect_output(lib.base_dir());
-    }
     PARAMS.set((name.to_string(), Params { endpoint: params.endpoint.clone(), budget: params.budget })).map_err(|_| anyhow!("already running"))?;
     let n = wide(name);
     let table = [ServiceTableEntry { name: n.as_ptr(), proc: Some(service_main) }, ServiceTableEntry { name: null(), proc: None }];
