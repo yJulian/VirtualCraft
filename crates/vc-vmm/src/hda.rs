@@ -389,7 +389,7 @@ struct BdlEntry {
 }
 
 fn read_bdl(mem: &GuestMemory, base: u64, index: u32) -> Option<BdlEntry> {
-    let at = base + index as u64 * 16;
+    let at = base.checked_add(index as u64 * 16)?;
     Some(BdlEntry {
         addr: mem.read_u64(at).ok()?,
         len: mem.read_u32(at + 8).ok()?,
@@ -850,7 +850,7 @@ impl Hda {
     }
 
     /// Advances all running streams by the real time since their last tick.
-    fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         let now = Instant::now();
         self.advance(now);
         if !self.run.iter().any(|r| r.running) {
@@ -911,15 +911,19 @@ impl Hda {
                 break;
             };
             let off = self.run[i].off;
-            let n = ((e.len - off) as usize).min(todo);
+            let n = (e.len.saturating_sub(off) as usize).min(todo);
+            // A buffer address at the end of the address space names no memory.
+            let dma = e.addr.checked_add(off as u64);
             if input {
                 // a failed write (bad guest address) is dropped like on real DMA
-                let _ = self.mem.write(e.addr + off as u64, &capture[done..done + n]);
+                if let Some(at) = dma {
+                    let _ = self.mem.write(at, &capture[done..done + n]);
+                }
                 done += n;
             } else {
                 let start = pcm.len();
                 pcm.resize(start + n, 0);
-                if self.mem.read(e.addr + off as u64, &mut pcm[start..]).is_err() {
+                if dma.is_none_or(|at| self.mem.read(at, &mut pcm[start..]).is_err()) {
                     pcm[start..].fill(0);
                 }
             }
@@ -1308,6 +1312,25 @@ mod tests {
         h.mmio_write(sd(s, SD_CTL) as u64, &[CTL_RUN | CTL_IOCE, 0, 0x20]);
         w32(h, INTCTL, 0x8000_0000 | 1 << s);
         s
+    }
+
+    #[test]
+    fn buffers_at_the_end_of_the_address_space_are_dropped_dma() {
+        let (mut h, mem, _, _) = setup();
+        leave_reset(&mut h);
+        let s = setup_input(&mut h, &mem, 0x0011);
+        // Both buffers start just below 2^64: no memory there, no overflow.
+        mem.write_u64(0x3000, u64::MAX - 3).unwrap();
+        mem.write_u64(0x3010, u64::MAX - 3).unwrap();
+        let t0 = h.run[s].last.unwrap();
+        h.advance(t0 + Duration::from_millis(5));
+        assert_eq!(h.reg32(sd(s, SD_LPIB)), 960);
+        // A descriptor list at the end of the address space has no entries.
+        w32(&mut h, sd(s, SD_BDPL), 0xFFFF_FF80);
+        w32(&mut h, sd(s, SD_BDPU), 0xFFFF_FFFF);
+        h.run[s].bdl_idx = 4000;
+        h.advance(t0 + Duration::from_millis(10));
+        assert_eq!(h.regs[sd(s, SD_STS)] & STS_DESE, STS_DESE);
     }
 
     #[test]

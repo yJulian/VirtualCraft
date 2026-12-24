@@ -437,7 +437,10 @@ impl App {
             let r = package::unpack(&path, &dest, new_identity, &mut |d, t| p.set(d, t))?;
             Ok(JobDone::Register {
                 root: r.bundle.root.clone(),
-                message: format!("“{}” imported", r.bundle.config.name),
+                message: match r.notes.as_slice() {
+                    [] => format!("“{}” imported", r.bundle.config.name),
+                    notes => format!("“{}” imported. Not taken over: {}", r.bundle.config.name, notes.join(", ")),
+                },
             })
         });
     }

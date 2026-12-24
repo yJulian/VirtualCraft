@@ -1,0 +1,41 @@
+# Fuzzing of the device emulation and the file parsers (docs/technical.md,
+# "Fuzzing"). Not a member of the main workspace: `cargo build/test
+# --workspace` never builds it.
+[package]
+name = "vc-fuzz"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+vc-vmm = { path = "../crates/vc-vmm", features = ["fuzzing"] }
+vc-disk = { path = "../crates/vc-disk" }
+vc-tpm = { path = "../crates/vc-tpm" }
+
+# Overflow checks and debug assertions on, as in a debug build, but fast enough
+# to run millions of inputs.
+[profile.release]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+debug = 1
+incremental = false
+codegen-units = 16
+
+[profile.release.package."*"]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+# RSA key generation of the TPM is unbearably slow without optimization.
+[profile.release.package.num-bigint-dig]
+opt-level = 3
+[profile.release.package.rsa]
+opt-level = 3
+[profile.release.package.argon2]
+opt-level = 3
+[profile.release.package.blake2]
+opt-level = 3

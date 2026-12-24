@@ -394,7 +394,8 @@ impl Channel {
         if limit == 0 || limit == 0xFFFF {
             limit = 0xFFFE;
         }
-        self.start_pio_in(c.data, limit & !1, true);
+        // A limit of 1 rounds down to 0, which would be a block size of 0.
+        self.start_pio_in(c.data, (limit & !1).max(2), true);
     }
 
     fn write_control(&mut self, v: u8) {
@@ -842,5 +843,22 @@ mod tests {
         let mut st = [0];
         c.read_register(7, &mut st);
         assert_eq!(st[0], ST_READY);
+    }
+
+    /// A byte count limit of 1 (odd: rounded down to 0) must not divide by zero.
+    #[test]
+    fn atapi_byte_count_limit_of_one() {
+        let mut c = channel(DriveKind::Cdrom, vec![7; 4 * 2048]);
+        for (o, v) in [(1, 0), (4, 0x01), (5, 0x00), (7, 0xA0)] {
+            c.write_register(o, &[v]);
+        }
+        for w in [[0x28, 0], [0, 0], [0, 1], [0, 0], [1, 0], [0, 0]] {
+            c.write_register(0, &w);
+        }
+        let mut word = [0u8; 2];
+        for _ in 0..8 {
+            c.read_register(0, &mut word);
+        }
+        assert_eq!(word, [7, 7]);
     }
 }

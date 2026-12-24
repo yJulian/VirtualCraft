@@ -165,7 +165,7 @@ impl GuestMemory {
     /// into the VM, so the guest can touch it again at any time; its
     /// content is undefined afterwards (old data or zeroes). Returns the bytes released.
     pub fn discard(&self, gpa: u64, len: u64) -> u64 {
-        let start = (gpa + PAGE - 1) & !(PAGE - 1);
+        let Some(start) = gpa.checked_add(PAGE - 1).map(|g| g & !(PAGE - 1)) else { return 0 };
         let end = gpa.saturating_add(len) & !(PAGE - 1);
         if end <= start {
             return 0;
@@ -366,6 +366,9 @@ mod tests {
     #[test]
     fn discard_outside_ram_or_below_a_page_does_nothing() {
         let mem = GuestMemory::new(&[(0, 1 << 20)]).unwrap();
+        // Addresses near the end of the address space must not overflow.
+        assert_eq!(mem.discard(u64::MAX - 100, 1 << 20), 0);
+        assert_eq!(mem.discard(u64::MAX, u64::MAX), 0);
         assert_eq!(mem.discard(0x800, 0x1000), 0); // no whole page
         assert_eq!(mem.discard(2 << 20, 0x1000), 0); // outside
         assert_eq!(mem.discard(0xF_F000, 0x2000), 0); // crosses the end

@@ -37,6 +37,7 @@ the development tools. For an overview see the [README](../README.md).
 - [Headless service](#headless-service)
 - [Development](#development)
   - [Guest tests](#guest-tests)
+  - [Fuzzing](#fuzzing)
   - [Continuous integration](#continuous-integration)
 - [Roadmap](#roadmap)
 
@@ -1061,10 +1062,59 @@ other than 0) and `Vm::wait_for`.
   user's cache directory and verified on every run. Kernel and initramfs of the direct boot cases come out of
   the same ISO. `--bench` installs fio in the guest from Alpine's (signed) package repository.
 
+### Fuzzing
+
+`fuzz/` (`vc-fuzz`, its own workspace: `cargo build/test --workspace` never touches it) throws hostile input at the
+device emulation and the file parsers. It needs nothing but the stable toolchain.
+
+```powershell
+cargo run --release --manifest-path fuzz/Cargo.toml -- list                       # the targets
+cargo run --release --manifest-path fuzz/Cargo.toml -- run virtio-blk --time 60  # one target for 60 s (or --iters N)
+cargo run --release --manifest-path fuzz/Cargo.toml -- run all --iters 20000 --seed 7 --keep-going
+cargo run --release --manifest-path fuzz/Cargo.toml -- repro virtio-blk fuzz/artifacts/virtio-blk/panic-…  # one input
+cargo run --release --manifest-path fuzz/Cargo.toml -- min virtio-blk fuzz/artifacts/virtio-blk/panic-…    # shrink it
+cargo run --release --manifest-path fuzz/Cargo.toml -- smoke                      # what CI runs
+```
+
+* **Targets** are plain `fn(&[u8])`, so a `cargo-fuzz` `fuzz_target!(|data| vc_vmm::fuzz::…(data))` can call the same
+  functions later. A device target reads the input as a sequence of guest actions (`fuzz::Cur`: port and MMIO
+  accesses, guest memory writes, queue notifications, time passing) against the device on a RAM-only machine
+  (`hv::NullVm`, 1 MiB of guest memory). The target list (`list`) covers the virtio devices and their queues, NVMe,
+  AHCI/ATA/ATAPI, IDE, e1000, xHCI, UHCI, HD Audio, VGA and the VMware SVGA adapter, a bus with the platform
+  devices (serial, PIT, PIC, i8042, RTC, fw_cfg, IOAPIC, PCI configuration), saving and restoring the state of
+  every device, the NAT, the switch and its DHCP server, the guest RPC channel with copy and paste, the VNC
+  server (over a loopback socket), the VM state file, qcow2 and VHDX images and the TPM.
+* **Driver**: seeded (`--seed`, default 1), mutates its corpus (the inputs in `fuzz/regressions/<target>/`, in
+  `fuzz/corpus/<target>/` and generated ones; a few targets start from a valid file), runs on every input under a
+  timeout (`--timeout`, default 10 s: a hang counts as a failure) and an allocation cap (`--alloc-cap`, one
+  allocation, default 256 MiB), and writes a failing input to `fuzz/artifacts/<target>/`. A run is reproduced by
+  its seed and iteration count or by the saved file. Panics include arithmetic overflow (the fuzz profile has
+  `overflow-checks` and `debug-assertions` on). Exit codes of `repro`: 101 panic, 3 timeout, 4 allocation cap.
+* **Coverage guidance** is possible on the stable toolchain on Linux, through LLVM's sanitizer coverage pass; the
+  driver provides the callbacks. It found most bugs far faster than blind mutation. It fails to link with the MSVC
+  toolchain (`Associative COMDAT symbol … does not exist`), so Windows runs are blind:
+
+  ```sh
+  RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc-guard" \
+    cargo build --release --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu
+  ```
+
+  (`--target` keeps build scripts uninstrumented.) A run prints the edges it saw ("not instrumented" without).
+* **A bug found** gets a fix and a regression test next to the code (in the module's `tests`, not here), and the
+  input goes into `fuzz/regressions/<target>/` (small files only); `smoke` replays them first.
+* **Adding a target**: write `pub fn my_device(data: &[u8])` in `crates/vc-vmm/src/fuzz/` (devices and anything
+  private to `vc-vmm`; build the device as the existing targets do, use `Cur` for the input, keep every address
+  inside the 1 MiB of RAM or deliberately outside) or in `fuzz/src/extra.rs` (other crates), and add it to
+  `fuzz::targets()` / `extra::TARGETS`. Give it a `seeds()` entry if it needs a valid file to get anywhere. No
+  `catch_unwind` in a target: a panic is the finding.
+* **Limits**: the harness does not run the vCPU loop or a real hypervisor (only the devices), so bugs that need the
+  guest's CPU state are out of reach; host side effects are kept away (the NAT target only reaches the loopback
+  interface, DNS lookups of the NAT are not fuzzed).
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request: build and unit tests of the workspace on Windows
-and Linux, and the guest tests on a Linux runner with `/dev/kvm`. Without `/dev/kvm` that job ends with the warning
+and Linux, a short fuzz run (`fuzz-smoke`), and the guest tests on a Linux runner with `/dev/kvm`. Without `/dev/kvm` that job ends with the warning
 “Guest tests skipped”; the logs of failed guest tests are kept as an artifact for a week. GitHub's Windows
 runners are not used for guest tests, so run `cargo guest-tests` on Windows yourself. The workflow
 can only read the repository and uses no secrets; actions are pinned to commits.
@@ -1075,12 +1125,12 @@ Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF withou
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
 (Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)),
 nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock, cloud images, templates with linked clones,
-headless service, [sandboxed VM process](#sandbox-vc_vmmsandbox).
+headless service, [sandboxed VM process](#sandbox-vc_vmmsandbox), [fuzzing](#fuzzing) of the device emulation.
 
 Next:
 
 1. In progress ([hardening-plan.md](hardening-plan.md)):
-   fuzzing; then large pages and CPU/disk limits
+   authenticated control channels; then large pages and CPU/disk limits
 2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
 3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
 4. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space

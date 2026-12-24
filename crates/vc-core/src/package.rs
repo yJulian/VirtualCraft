@@ -305,7 +305,74 @@ pub fn inspect(package: &Path) -> Result<PackageManifest> {
     read_manifest(&mut first)
 }
 
+/// A package comes from somewhere else: its `vm.toml` must not point the VM at files
+/// or folders of this computer. Disks and boot files have to lie inside the
+/// package (as `pack` makes them), and so do the files of its snapshots, which
+/// are deleted and overwritten with the snapshots. What gives a VM access to
+/// this computer (shared folders, USB devices, VNC, no sandbox, autostart) is
+/// for this user to decide and is reset. Returns what was reset, for the user.
+fn vet_config(staging: &Path) -> Result<Vec<String>> {
+    let path = staging.join(CONFIG_FILE);
+    let text = fs::read_to_string(&path).with_context(|| format!("package has no {CONFIG_FILE}"))?;
+    let mut config: crate::config::VmConfig = toml::from_str(&text).context("the VM configuration in the package is invalid")?;
+    let inside = |p: &Path| {
+        p.components().all(|c| matches!(c, std::path::Component::Normal(_))) && safe_relative_path(&to_portable_string(p)).is_some()
+    };
+    let files = config.disks.iter().map(|d| &d.file).chain(config.boot.kernel.iter()).chain(config.boot.initrd.iter());
+    for file in files {
+        if !inside(file) {
+            bail!("the package refers to a file outside of itself: {}", file.display());
+        }
+    }
+    let snapshots = staging.join(crate::snapshot::SNAPSHOTS_FILE);
+    if snapshots.exists() {
+        let text = fs::read_to_string(&snapshots)?;
+        let tree: crate::snapshot::SnapshotTree = toml::from_str(&text).context("the snapshot list in the package is invalid")?;
+        for s in &tree.snapshots {
+            let files = s.disks.iter().flat_map(|d| [&d.disk, &d.layer]).chain(&s.nvram).chain(&s.tpm).chain(&s.state);
+            if let Some(file) = files.into_iter().find(|f| !inside(f)) {
+                bail!("a snapshot in the package refers to a file outside of it: {}", file.display());
+            }
+        }
+    }
+    // State of a running VM (process ID, ports, dropped files) never comes from a package.
+    let runtime = staging.join(RUNTIME_DIR);
+    if runtime.exists() {
+        fs::remove_dir_all(&runtime)?;
+    }
+    crate::runtime::set_dropped_files(staging, &[])?;
+
+    let mut notes = Vec::new();
+    if !config.shares.is_empty() {
+        notes.push(format!("{} shared folder(s) removed", config.shares.len()));
+        config.shares.clear();
+    }
+    if config.boot.iso.as_deref().is_some_and(|p| !inside(p)) {
+        notes.push("installation ISO outside the package removed".into());
+        config.boot.iso = None;
+    }
+    if !config.usb.is_empty() {
+        notes.push("USB devices no longer passed through".into());
+        config.usb.clear();
+    }
+    if std::mem::take(&mut config.vnc.enabled) {
+        notes.push("VNC server turned off".into());
+    }
+    if std::mem::take(&mut config.startup.autostart) {
+        notes.push("automatic start turned off".into());
+    }
+    if config.sandbox == crate::config::SandboxMode::Off {
+        notes.push("sandbox turned on again".into());
+        config.sandbox = Default::default();
+    }
+    config.linked_base = None;
+    fs::write(&path, toml::to_string_pretty(&config)?).with_context(|| format!("write {}", path.display()))?;
+    Ok(notes)
+}
+
 pub struct UnpackResult {
+    /// Settings of the package that were reset (see `vet_config`).
+    pub notes: Vec<String>,
     pub manifest: PackageManifest,
     pub bundle: VmBundle,
 }
@@ -325,7 +392,7 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
     let staging = dest_parent.join(format!(".{}.importing-{}", dir_name, Uuid::new_v4().simple()));
     fs::create_dir_all(&staging)?;
 
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Vec<String>> {
         let prefix = format!("{}/", manifest.bundle_dir);
         let mut actual: BTreeMap<String, String> = BTreeMap::new();
         let mut expected: Option<BTreeMap<String, String>> = None;
@@ -388,13 +455,16 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
         if let Some(extra) = actual.keys().find(|k| !expected.contains_key(*k)) {
             bail!("file without checksum in package: {extra}");
         }
-        Ok(())
+        vet_config(&staging)
     })();
 
-    if let Err(e) = result {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(e);
-    }
+    let notes = match result {
+        Ok(notes) => notes,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
     fs::rename(&staging, &target)?;
     let mut bundle = VmBundle::open(&target)?;
     if new_identity {
@@ -411,7 +481,7 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
         }
         bundle.save()?;
     }
-    Ok(UnpackResult { manifest, bundle })
+    Ok(UnpackResult { notes, manifest, bundle })
 }
 
 #[cfg(test)]
@@ -459,6 +529,99 @@ mod tests {
         fs::write(&pkg, data).unwrap();
         assert!(unpack(&pkg, &tmp.join("dst-bad"), false, &mut |_, _| {}).is_err());
 
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Builds a package around `vm.toml` text (with valid checksums).
+    fn forged(path: &Path, config: &str, more: &[(&str, &str)]) {
+        let manifest = PackageManifest {
+            format: PACKAGE_FORMAT.into(),
+            format_version: 1,
+            created: Utc::now(),
+            creator: "test".into(),
+            vm_id: Uuid::new_v4(),
+            vm_name: "Forged".into(),
+            bundle_dir: "Forged.vcvm".into(),
+            compressed: false,
+            total_size: config.len() as u64,
+            files: Vec::new(),
+        };
+        let mut b = tar::Builder::new(File::create(path).unwrap());
+        let m = toml::to_string_pretty(&manifest).unwrap();
+        b.append_data(&mut header(m.len() as u64), MANIFEST_NAME, m.as_bytes()).unwrap();
+        b.append_data(&mut header(config.len() as u64), format!("Forged.vcvm/{CONFIG_FILE}"), config.as_bytes()).unwrap();
+        let mut sums = format!("{:x}  {CONFIG_FILE}\n", Sha256::digest(config.as_bytes()));
+        for (name, text) in more {
+            b.append_data(&mut header(text.len() as u64), format!("Forged.vcvm/{name}"), text.as_bytes()).unwrap();
+            sums += &format!("{:x}  {name}\n", Sha256::digest(text.as_bytes()));
+        }
+        b.append_data(&mut header(sums.len() as u64), CHECKSUMS_NAME, sums.as_bytes()).unwrap();
+        b.finish().unwrap();
+    }
+
+    #[test]
+    fn a_package_cannot_point_the_vm_at_files_of_this_computer() {
+        use crate::config::{Boot, SharedFolder};
+        let tmp = std::env::temp_dir().join(format!("vc-pkg-forged-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let outside = std::env::temp_dir().join("secret.vhdx");
+        let base = |disk: PathBuf| {
+            let mut cfg = VmConfig::new("Forged", OsType::Linux);
+            cfg.disks.push(Disk { file: disk, format: DiskFormat::Vhdx, interface: DiskInterface::Virtio, readonly: false, cdrom: false });
+            cfg.shares.push(SharedFolder { tag: "host".into(), path: std::env::temp_dir(), readonly: false });
+            cfg.usb.push(toml::from_str("vendor = 1\nproduct = 2").unwrap());
+            cfg.vnc.enabled = true;
+            cfg.startup.autostart = true;
+            cfg.sandbox = crate::config::SandboxMode::Off;
+            cfg.boot = Boot { iso: Some(outside.clone()), ..Boot::default() };
+            cfg
+        };
+        // Disks outside of the package: absolute and `..`.
+        for disk in [outside.clone(), PathBuf::from("../../secret.vhdx"), PathBuf::from("disks/../../x")] {
+            let pkg = tmp.join("bad.vcraft");
+            forged(&pkg, &toml::to_string_pretty(&base(disk)).unwrap(), &[]);
+            let dest = tmp.join("dest-bad");
+            assert!(unpack(&pkg, &dest, false, &mut |_, _| {}).is_err());
+            // Nothing was left behind.
+            assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        }
+        let config = toml::to_string_pretty(&base(PathBuf::from("disks/disk0.vhdx"))).unwrap();
+        // Deleting this snapshot would delete the file.
+        let snapshot = |state: &Path| {
+            let s = crate::snapshot::Snapshot {
+                id: Uuid::new_v4(),
+                name: "s".into(),
+                created: Utc::now(),
+                parent: None,
+                disks: Vec::new(),
+                nvram: None,
+                tpm: None,
+                state: Some(state.into()),
+                dependents: Vec::new(),
+                auto: true,
+            };
+            toml::to_string(&crate::snapshot::SnapshotTree { current: None, resume: None, snapshots: vec![s] }).unwrap()
+        };
+        let pkg = tmp.join("snapshot.vcraft");
+        forged(&pkg, &config, &[(crate::snapshot::SNAPSHOTS_FILE, &snapshot(&outside))]);
+        assert!(unpack(&pkg, &tmp.join("dest-snapshot"), false, &mut |_, _| {}).is_err());
+        // What reaches this computer is reset, the VM is imported.
+        let pkg = tmp.join("ok.vcraft");
+        let more = [
+            (crate::snapshot::SNAPSHOTS_FILE, snapshot(Path::new("snapshots/1.vmstate"))),
+            (".runtime/runtime.json", "{}".to_string()),
+            ("dropped-files.tmp", "[\"/etc/passwd\"]".to_string()),
+        ];
+        forged(&pkg, &config, &more.each_ref().map(|(n, t)| (*n, t.as_str())));
+        let out = unpack(&pkg, &tmp.join("dest-ok"), false, &mut |_, _| {}).unwrap();
+        assert!(out.bundle.config.shares.is_empty());
+        let cfg = &out.bundle.config;
+        assert!(cfg.boot.iso.is_none() && cfg.usb.is_empty() && !cfg.vnc.enabled && !cfg.startup.autostart);
+        assert_eq!((cfg.sandbox, out.notes.len()), (Default::default(), 6), "{:?}", out.notes);
+        assert!(!out.bundle.runtime_dir().join("runtime.json").exists());
+        assert!(crate::runtime::dropped_files(&out.bundle.root).is_empty());
+        assert_eq!(crate::snapshot::load(&out.bundle).unwrap().snapshots.len(), 1);
+        assert_eq!(out.bundle.config.disks[0].file, PathBuf::from("disks/disk0.vhdx"));
         fs::remove_dir_all(tmp).unwrap();
     }
 }

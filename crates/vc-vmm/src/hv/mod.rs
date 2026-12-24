@@ -361,10 +361,10 @@ pub trait HvVm: Send + Sync {
 
 /// A VM without a hypervisor behind it, for device tests: mappings and
 /// interrupts go nowhere, vCPUs cannot run.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub struct NullVm;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl HvVm for NullVm {
     fn hypervisor(&self) -> &'static str {
         "none"
