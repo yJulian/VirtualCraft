@@ -1,0 +1,444 @@
+# VirtualCraft – technical reference
+
+This document holds the in-depth material: building and packaging, the CLI in detail, the architecture of the
+native VMM, the hypervisor layer, the KVM and Hyper-V backends, networking internals, the on-disk formats and
+the development tools. For an overview see the [README](../README.md).
+
+## Contents
+
+- [Overview](#overview)
+- [Building](#building)
+  - [Setup](#setup)
+- [Quick start (CLI)](#quick-start-cli)
+- [Architecture](#architecture)
+  - [Native VMM (vc-vmm)](#native-vmm-vc-vmm)
+    - [Internal and host-only networks](#internal-and-host-only-networks)
+  - [Hypervisor layer (`vc_vmm::hv`)](#hypervisor-layer-vc_vmmhv)
+    - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
+  - [Linux hosts (KVM) – experimental](#linux-hosts-kvm--experimental)
+  - [Hyper-V backend (deprecated, GPU partitioning only)](#hyper-v-backend-deprecated-gpu-partitioning-only)
+- [Formats](#formats)
+  - [VM bundle (`Name.vcvm/`)](#vm-bundle-namevcvm)
+  - [Snapshots](#snapshots)
+  - [Package (`*.vcraft`)](#package-vcraft)
+  - [Library / portable mode](#library--portable-mode)
+- [Development](#development)
+- [Roadmap](#roadmap)
+
+Related documents: [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
+[feature plan](feature-plan.md), [virtualization plan](virtualization-plan.md).
+
+## Overview
+
+VM management in Rust – with its **own VMM directly on the host hypervisor** (the Windows Hypervisor Platform, WHPX; experimentally KVM on Linux), no QEMU involved: **Windows and Linux guests** via **UEFI or BIOS from installation ISOs** (OVMF and SeaBIOS are built in, BIOS-era systems such as Windows XP included) or Linux via direct kernel boot, with SATA/AHCI, IDE, virtio and **NAT networking**, plus Secure Boot and an emulated TPM 2.0. The former Hyper-V backend is deprecated (see below).
+
+* `virtualcraft` – GUI with its own title bar (borderless window, dark design): VM list with live status, live preview with mouse/keyboard input, integrated serial console for CLI-only VMs, creation wizard, settings, import/export (also via drag & drop)
+* `virtualcraft-cli` – the same features on the command line, including an interactive console
+* `virtualcraft-vmm` – the native VM process (one per running VM, started by the GUI/CLI)
+
+## Building
+
+```powershell
+cargo build --release
+# Result: target\release\virtualcraft.exe, virtualcraft-cli.exe, virtualcraft-vmm.exe
+```
+
+The programs link the C runtime statically (`.cargo\config.toml`), so they run without the VC++ redistributable.
+
+### Setup
+
+```powershell
+winget install JRSoftware.InnoSetup     # once
+.\installer\build.ps1                    # -SkipBuild, -GuestAdditions (ships the Guest Additions ISO)
+# Result: target\installer\VirtualCraft-Setup-<version>.exe
+```
+
+The setup ([`installer\virtualcraft.iss`](../installer/virtualcraft.iss)) installs for the current user only, without administrator rights,
+into `%LOCALAPPDATA%\Programs\VirtualCraft`: Start menu entry, optional desktop icon, `.vcraft` association and
+`virtualcraft-cli` on the user's `PATH`, uninstall entry under *Apps*. Updates and uninstallation wait until
+VirtualCraft is closed and no VM of this installation runs (VMs are never killed). VM data in `%APPDATA%` and
+`%USERPROFILE%\VirtualCraft` stays untouched. Silent: `VirtualCraft-Setup-<version>.exe /VERYSILENT`.
+
+Requirement for the native backend: the Windows feature **“Windows Hypervisor Platform”** (`optionalfeatures.exe` or `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`). The DLL is only loaded at runtime; without the feature VirtualCraft still starts and shows the reason (`virtualcraft-cli host`).
+
+The firmware (EDK2/OVMF, BSD-licensed, and SeaBIOS/SeaVGABIOS, LGPLv3, see `firmware/`) is embedded in the
+programs. Custom firmware takes precedence: `OVMF_CODE.fd` + `OVMF_VARS.fd` or `bios-256k.bin` +
+`vgabios-stdvga.bin` in `VIRTUALCRAFT_FIRMWARE_DIR`, in the `firmware\` folder next to the programs, or in the
+program folder.
+
+## Quick start (CLI)
+
+```powershell
+# Boot an installation ISO natively via UEFI: new 16 GiB VHDX, NAT, SSH forward host:2222 → guest:22
+virtualcraft-cli create "Alpine" --iso alpine-virt.iso --disk-size 16G --cpus 2 --memory 2G --forward 2222:22
+virtualcraft-cli start Alpine --console      # leave the console: Ctrl+] or F12
+virtualcraft-cli stop Alpine                 # clean shutdown (--force = power off)
+
+# Windows installation (Windows 10/11, Server): SATA disk, DVD drive, e1000 network, RTC in local time
+virtualcraft-cli create "Windows" --os windows --iso Win.iso --disk-size 64G --cpus 4 --memory 8G
+virtualcraft-cli start Windows               # display and input in the GUI (“Display” tab)
+
+# BIOS-era Windows (XP, Server 2003): SeaBIOS, IDE disk and DVD drive, standard VGA
+virtualcraft-cli create "XP" --os windows --firmware bios --no-tpm --iso XP.iso --disk-size 16G --cpus 1 --memory 2G
+
+# Linux via direct kernel boot (no firmware): kernel + initrd, console only
+virtualcraft-cli create "Mini" --kernel vmlinuz --initrd initramfs --copy-boot `
+    --cmdline "root=/dev/vda rw" --headless --disk-size 4G
+
+# Make it portable and start it directly elsewhere
+virtualcraft-cli pack Alpine -o alpine.vcraft --compress
+virtualcraft-cli run alpine.vcraft --console # imports if necessary and starts
+
+# Snapshots: save, go back, delete (a running VM on the native backend keeps running,
+# its memory is saved too and restoring resumes it there)
+virtualcraft-cli snapshot create Alpine "Clean install"
+virtualcraft-cli snapshot list Alpine
+virtualcraft-cli snapshot restore Alpine "Clean install"
+virtualcraft-cli snapshot delete Alpine "Clean install"
+
+# Groups and tags, start with Windows, automatic snapshots (settings are also in the GUI)
+virtualcraft-cli set Alpine --group Work --tag "linux, dev"
+virtualcraft-cli list --group Work           # also: list --tag dev, group list|rename|delete
+virtualcraft-cli set Alpine --autostart true --autostart-delay 30 --on-host-shutdown save
+virtualcraft-cli set Alpine --auto-snapshot true --auto-snapshot-hours 6 --auto-snapshot-keep 5
+
+virtualcraft-cli --help                      # all commands: list, info, set, disk, screenshot, log, import, ...
+```
+
+## Architecture
+
+```
+apps/
+  virtualcraft/        GUI (egui/eframe)
+  virtualcraft-cli/    CLI (clap, crossterm)
+  virtualcraft-vmm/    native VM process
+crates/
+  vc-core/             VM model (vm.toml), bundles, library, .vcraft packages,
+                       backend trait, process control (JSON monitor client)
+  vc-vmm/              native VMM: hypervisor layer (`hv`: traits + WHPX), guest memory, vCPUs,
+                       devices, Linux boot, ACPI tables, monitor server
+  vc-disk/             disk images in pure Rust: VHDX (read/write/create, differencing chains), RAW
+  vc-hyperv/           Hyper-V backend (deprecated; generation 2, only for GPU partitioning)
+  vc-tpm/              TPM 2.0 emulation (platform independent, used by the native VMM)
+  vc-svga3d/           SVGA3D for the VMware adapter: guest-backed objects, DX contexts,
+                       Direct3D 11 renderer (platform independent core)
+  vc-backends/         backend selection for GUI/CLI
+```
+
+**Every running VM is its own process** that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
+on `127.0.0.1` (status, pause, shutdown, screenshot, input) and the serial console over TCP. The credentials are
+stored in `<bundle>/.runtime/runtime.json`. This lets the GUI and CLI control native and Hyper-V VMs with the same
+code. A new backend only has to implement `vc_core::Backend::start`.
+
+### Native VMM (vc-vmm)
+
+| Area | Implementation |
+|---|---|
+| Hypervisor | `hv` traits (see below); WHPX: `WinHvPlatform.dll` / `WinHvEmulation.dll` (loaded dynamically), partition, memory mapping, vCPU threads |
+| CPU | Reset vector (UEFI) or 64-bit entry (direct kernel boot), SMP with up to 256 vCPUs via the hypervisor's local APIC emulation in x2APIC mode (WHPX `X2Apic` emulation, xAPIC with at most 255 vCPUs on hosts without it; KVM's in-kernel x2APIC with `KVM_CAP_X2APIC_API`), CPUID changes (`hv::CpuidPatch`; the x2APIC bit follows the backend, not the host), MSR exits; Hyper-V enlightenments (`hardware.enlightenments`, on for new Windows VMs, `virtualcraft-cli set <vm> --enlightenments on`): APIC assist (EOI avoidance), relaxed timing, PV spinlock hints, PV TLB flush and IPI hypercalls – implemented by the hypervisor itself (see below) |
+| Timers | TSC/APIC frequency from the hypervisor (VMware-compatible interface for Linux), ACPI PM timer, PIT, CMOS RTC with periodic interrupt (Windows: local time); with enlightenments the Hyper-V reference TSC page, frequency MSRs and synthetic timers (direct mode, SynIC) |
+| Chipset | i440FX/PIIX-compatible PCI bus (config mechanism #1, BARs, 0xCF9 reset), IOAPIC with level triggering (EOI), 8254 PIT; for BIOS boots two cascaded 8259 PICs (with ELCR) whose output is injected into the boot CPU as ExtINT (WHPX: pending-event register and interrupt-window exits) |
+| ACPI/SMBIOS | RSDP/XSDT/FADT/FACS/MADT/DSDT with PCI root (`_CRS`, `_PRT`), ISA devices (keyboard, mouse, RTC, PIT, COM1), processor objects (MADT: local APIC entries for APIC IDs below 255, local x2APIC + x2APIC NMI entries from 255; `ACPI0007` devices for all), `\_S5`, fixed power button – own AML generator; for BIOS guests ACPI 2.0 style tables (RSDP 1.0 + RSDT, FADT revision 3, `Processor` objects in `\_PR`, xAPIC entries only, so at most 255 CPUs) as Windows XP/2003 expect; SMBIOS 3.0 (system, chassis, CPUs, memory) |
+| Firmware | UEFI: OVMF from emulated CFI flash (variables persisted in `nvram/efivars.fd`). BIOS: SeaBIOS from ROM below 4 GiB, aliased at 0xE0000, SeaVGABIOS as the VGA option ROM. Both get memory map, boot order, ACPI table loader and SMBIOS through `fw_cfg` (BIOS: with the DMA interface) |
+| Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X). AHCI, NVMe and virtio-blk requests run on one I/O thread per disk (`blkio.rs`): the vCPU only queues them, the thread does image I/O and DMA in submission order (flush/FUA and overlapping writes keep their order) and raises the completion interrupt; NVMe and virtio-blk keep as many requests in flight as their queues hold. Pausing (live snapshots, differencing-disk switch) first drains every queue. IDE stays synchronous. Discard: ATA DATA SET MANAGEMENT/TRIM, NVMe Dataset Management (deallocate) and Write Zeroes (DEAC), virtio-blk `DISCARD`/`WRITE_ZEROES`; discarded ranges read as zeros (advertised as such). VHDX releases whole payload blocks (`PAYLOAD_BLOCK_ZERO`, which in a differencing disk hides the parent; the space is reused for new blocks after the next flush) and zeroes partial ones; RAW punches holes (sparse file: `FSCTL_SET_ZERO_DATA` on Windows, `fallocate(PUNCH_HOLE)` on Linux), else writes zeros |
+| Network | virtio-net with multiqueue (one queue pair per vCPU up to 8, MSI-X vector per queue, control queue with RX filter; single-queue drivers see a one-pair device) or e1000. Modes: built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP/UDP port forwards; bridged via Npcap; **internal** and **host-only** VM-to-VM networks (see below) |
+| Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window) or VMware SVGA II (`--video vmware`: Linux `vmwgfx` with screen targets and hardware cursor; the open-vm-tools of Fedora/Ubuntu adapt the guest resolution to the window via GuestRPC; Windows gets the same with the Guest Additions in `guest/windows`: display driver `vcdisp` + agent `vc-agent`; up to 4 monitors (`--monitors`, `display.monitors`: screen targets for `vmwgfx`, screen objects in the video memory, layout sent as GuestRPC display topology so open-vm-tools switches the extra monitors on; one tab per monitor in the GUI, VNC shows the first; `vcdisp` drives only the first); under UEFI the firmware screen is a ramfb; experimental `--accel3d`: SVGA3D DX10 contexts rendered with Direct3D 11 on the host GPU, see [graphics-plan.md](graphics-plan.md)), shared-memory display with dirty tracking, linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
+| TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json` |
+| Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC – in the hypervisor's own format, see `HvVm::save_cpu`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
+| Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
+
+ISO images are attached natively to an ATAPI DVD drive on the AHCI controller (BIOS: on the secondary IDE
+channel); the firmware boots them via El Torito.
+Windows guests get SATA disks (BIOS: IDE disks) and an e1000 card and therefore need no extra drivers (tested:
+Windows Server 2022 – setup, unattended installation; Windows XP Professional x64 – BIOS, IDE). Keyboard input is forwarded as physical keys; the layout is set in the
+guest. Graphical VMs have a USB tablet: the mouse pointer in the guest sits exactly where it is in the preview
+(Windows, Linux and OVMF ship the drivers). Until the guest has loaded its USB driver, a PS/2 mouse serves as a
+fallback.
+
+**Not native yet:** SMM (WHPX has none, so Secure Boot uses an OVMF build without SMM: enforcement works, but
+the variable store is not protected against the guest OS), floppy drives.
+
+#### Internal and host-only networks
+
+```powershell
+# Two VMs on the internal network "lab": they see each other at L2, nothing else
+virtualcraft-cli set "VM A" --network internal --network-name lab
+virtualcraft-cli set "VM B" --network internal --network-name lab
+# Host-only: DHCP from VirtualCraft, the host takes part; SSH from the host via a forward
+virtualcraft-cli set "VM C" --network host-only --network-name dev
+virtualcraft-cli create "VM D" --iso alpine.iso --network host-only --network-name dev --forward 2223:22
+```
+
+In `vm.toml`: `[network] mode = "internal"` or `"host-only"`, `name = "lab"`. VMs with the same mode and name
+share one network; no driver, Npcap or admin rights are needed. Like port forwards, the network is open to every
+program on this computer (its switch listens on 127.0.0.1), not to other machines.
+
+* **internal**: a plain Ethernet segment between the VMs. No DHCP, no host, no internet – give the guests static
+  addresses (or run a DHCP server in one of them).
+* **host-only**: as internal, plus VirtualCraft's DHCP server in a subnet of its own, `192.168.N.0/24` with N
+  between 100 and 199 derived from the network name (shown in the settings and by `virtualcraft-cli info`).
+  Guests get `.10`–`.250` (leases by MAC address), no gateway and no DNS. The host is `.1`: connections from a
+  guest to `192.168.N.1:<port>` reach the host's `127.0.0.1:<port>`, and the VM's port forwards
+  (`127.0.0.1:<host port>` → guest) work as with NAT. Ping to `.1` is answered.
+
+  **Trade-off:** the host has no network interface in the subnet (that would need a TAP or Npcap driver), so host
+  programs cannot open `192.168.N.x` directly – they reach guests only through the forwarded ports on 127.0.0.1.
+  Every VMM answers as `.1` for its own guest with its user-mode TCP/IP stack (the NAT engine without internet).
+
+How it works (`vc-vmm/src/netswitch.rs`): every network has one learning Ethernet switch (MAC learning with
+aging, broadcast/multicast and unknown unicast flooded, the host-only DHCP server) behind a UDP socket on
+127.0.0.1. The first VM on a network starts it as a small process (`virtualcraft-vmm --net-switch host-only:dev`)
+that ends 30 s after the last VM left, so the network survives any VM quitting or crashing. VMMs exchange one
+Ethernet frame per datagram with it. UDP on loopback was chosen because it works the same on Windows and Linux
+without rights or drivers, needs no framing and leaves nothing behind when a process dies; shared memory would
+be faster but needs per-OS code and its own liveness protocol. The switch port is one of eight candidates in
+20000–29999 derived from the network name; VMMs find it with a HELLO that the switch answers with the network's
+name (foreign programs on a candidate port are skipped), and binding the port is the election when two VMs start
+at once. Links and switch exchange keep-alives every second: the switch forgets VMs silent for 5 s, VMMs look for
+(and if needed start) a new switch after 3 s of silence, so a killed switch costs a few seconds of traffic.
+Every frame is one loopback datagram to the switch and one from it (no offloads); `VC_TRACE_NET=1` logs
+the switch a VMM uses and every frame.
+
+Older `vm.toml` files with options of the removed QEMU backend still load:
+the backend `qemu` becomes `auto`, the e1000e/RTL8139 cards an e1000, the Cirrus/VirtIO GPU adapters the standard VGA.
+QCOW2, VMDK and VDI images are no longer supported (convert them to VHDX or RAW first).
+
+### Hypervisor layer (`vc_vmm::hv`)
+
+The device model and the VM logic reach the host's virtualization API only through three traits, so a
+second hypervisor slots in without touching the devices:
+
+| Trait | Role |
+|---|---|
+| `Hypervisor` | one per host API: `probe()` (availability, TSC/APIC frequency, Hyper-V enlightenments), `create_vm(&VmOptions)` (vCPU count, CPUID changes, enlightenments) |
+| `HvVm` | one per VM, usable from any thread: map/unmap guest memory (`MapFlags`: RAM, ROM, dirty-tracked), query dirty pages, report x2APIC support, send interrupts to the local APICs (`Interrupt` with 32-bit destination, also from MSI messages), kick a vCPU, set registers (`Reg`/`RegValue`), save/restore a vCPU's complete state and the VM-wide hypervisor state (`save_vm`: guest reference clock), hand out vCPU runners |
+| `HvVcpu` | one per vCPU thread: `run(&dyn ExitHandler)` runs the guest until the VM loop has to act (`VcpuExit::Continue`, `Halted`, `Shutdown`) |
+
+The VMM implements `ExitHandler`: port and MMIO accesses, the VMware backdoor, IOAPIC EOIs, the 8259 PIC's
+ExtINT and guest-time statistics. Each backend decodes its own exits – WHPX (`hv/whpx/`) runs MMIO and
+string I/O through `WinHvEmulation.dll`, KVM (`hv/kvm/`) gets them pre-decoded from `kvm_run`. `hv::host()`
+picks the backend of the host. Saved VM states record the hypervisor and are only restored on the same one.
+`cargo run -p vc-vmm --example hello_guest` is a hypervisor-neutral smoke test. `HvVcpu::run` may handle
+several exits before it returns (KVM completes an I/O exit only by entering the guest again): an exit handler
+that needs the loop to act calls `HvVm::kick`, as the VM's stop/pause requests do.
+
+**vCPU limit: 256.** Both backends run the local APICs with x2APIC (`HvVm::x2apic`); Linux, which sees a VMware
+platform, learns through the backdoor (`GETVCPU_INFO`, "legacy x2APIC") that x2APIC works without interrupt
+remapping. IOAPIC entries and MSIs address 8-bit APIC IDs, so 0..=255 is what devices can reach; going beyond
+needs a virtual IOMMU with interrupt remapping or a paravirtual extended destination ID (`Interrupt::destination`
+and both backends already take 32-bit IDs; KVM puts bits 31:8 into the MSI's `address_hi`). With more than 255
+vCPUs the VMM switches the CPUs to x2APIC before a direct kernel boot, as firmware does (OVMF does it itself);
+on WHPX hosts without the x2APIC emulation mode the VM falls back to xAPIC (CPUID bit cleared, 255 vCPUs at most);
+with Hyper-V enlightenments Linux sees Hyper-V instead, treats x2APIC as usable by itself and runs the
+enlightened APIC in x2APIC mode (on WHPX the hypervisor's, on KVM the in-kernel synthetic APIC MSRs);
+BIOS guests see 255 CPUs at most.
+
+#### Hyper-V enlightenments (`hv::hyperv`)
+
+With `VmOptions::enlightenments` the guest finds "Microsoft Hv" at CPUID 0x4000_0000 and the paravirtual
+interfaces of the Hyper-V TLFS: hypercall page, VP index and runtime, reference counter and **reference TSC
+page**, frequency MSRs, **SynIC** and **synthetic timers in direct mode**, APIC MSRs with the VP assist page
+(EOI avoidance), the hints for relaxed timing, PV spinlocks (spin retry count, HvCallNotifyLongSpinWait) and the
+PV TLB flush / cluster IPI hypercalls. The VMM implements none of it: the hypervisor does.
+
+* **WHPX**: the partition's synthetic processor features (`WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks`)
+  – what `WHvCapabilityCodeSyntheticProcessorFeaturesBanks` reports (Windows 11 / Server 2022 and later; older
+  hosts report none and the VM runs without) intersected with what the VMM wants. The Windows hypervisor
+  generates the Hyper-V leaves; the VMM only adds its recommendations to leaf 0x4000_0004.
+* **KVM**: `KVM_GET_SUPPORTED_HV_CPUID` (system ioctl, or a scratch vCPU on older kernels), filtered to the same
+  set ("Microsoft Hv" vendor, no nested/eVMCS leaves, plus `HV_ACCESS_TSC_INVARIANT`); SynIC through
+  `KVM_CAP_HYPERV_SYNIC2` on every vCPU (synthetic timers need it). Without SynIC v2 there are no timers.
+* `virtualcraft-cli host` lists what the host offers; the VM log names what a VM got.
+* **CPUID 0x4000_00xx**: without enlightenments the VMM is VMware-compatible there (Linux: "Hypervisor detected:
+  VMware", TSC frequency from 0x4000_0010). With them the range is Hyper-V's and the VMware signature and timing
+  leaf move to 0x4000_0100/0x4000_0110. The backdoor port itself does not depend on the signature;
+  `vc-agent` looks at both places (older agents need the guest additions from this version). Linux guests with
+  enlightenments detect Hyper-V (TSC frequency from the Hyper-V MSRs, `hyperv_clocksource_tsc_page`, stimer0
+  clockevents), but the kernel's VMware platform code, vmmouse and vmw_balloon stay off and systemd's
+  `ConditionVirtualization=vmware` keeps open-vm-tools from starting – which is why the setting defaults to off
+  for Linux.
+* **Snapshots**: WHPX saves the synthetic registers (guest OS ID, hypercall, VP assist, reference TSC, SynIC
+  control/pages/SINTs), the SynIC message and event flag pages and the timer state (`WHvGetVirtualProcessorState`)
+  plus the partition's reference time; KVM saves the synthetic MSRs (incl. the timers' config/count) and the VM
+  clock (`KVM_GET_CLOCK`), which drives KVM's reference time. The guest clock continues where the snapshot was
+  taken. A state with enlightenments only restores into a VM with them.
+
+### Linux hosts (KVM) – experimental
+
+The KVM backend (`hv/kvm/`) talks to
+`/dev/kvm` directly (no QEMU, no libvirt) with the same division of work as on WHPX: KVM's *split* IRQ chip
+emulates the local APICs in the kernel, the IOAPIC and the 8259 PIC stay in the VMM. IOAPIC and MSI messages go
+in through `KVM_SIGNAL_MSI` (level-triggered vectors also get a GSI route so KVM reports their EOI), the PIC
+reaches vCPU 0 through `KVM_INTERRUPT` and interrupt-window exits, unknown MSRs read as zero
+(`KVM_CAP_X86_USER_SPACE_MSR`), and each vCPU gets its APIC ID and a flat core topology in CPUID. Live
+snapshots save KVM's own vCPU state (registers, XSAVE, local APIC, events, MSRs). A `CLI; HLT` never leaves
+`KVM_RUN` with the in-kernel local APIC, so vCPU 0 is kicked once a second to notice it and power the VM off as on WHPX.
+
+Tested (December 2026, WSL2 with nested KVM, kernel 6.18, Intel; `virtualcraft-cli`/`virtualcraft-vmm`, no GUI):
+
+* `cargo run -p vc-vmm --example hello_guest` prints `OK (KVM)`.
+* Linux direct kernel boot (Alpine 6.12 `virt` kernel + initramfs, serial console): 2 vCPUs, IOAPIC and
+  MSI-X interrupts, shell on ttyS0, `poweroff` (ACPI S5) and `halt` power the VM off.
+* UEFI: bundled OVMF → GRUB → Alpine virt ISO (AHCI DVD) to a login on ttyS0 and the VGA console
+  (`virtualcraft-cli screenshot`), virtio-blk disk, NAT with DHCP and HTTP to the internet, the TPM
+  (OVMF measures into it; ACPI TPM2 table), 4 vCPUs. SeaBIOS (`--firmware bios`) boots the same ISO.
+* Pause/resume, `reset`, guest `reboot`, ACPI shutdown (`virtualcraft-cli stop`), forced stop.
+* Live snapshot round trip: `snapshot create` on the running VM, changes to RAM and disk, `stop --force`,
+  `snapshot restore`, `start` – the guest resumes with RAM (tmpfs file) and disk contents of the snapshot.
+* x2APIC (Alpine 6.12): "x2apic enabled" with 8, 64 and 256 vCPUs (direct kernel boot) and 256 vCPUs under
+  OVMF; the virtio-blk MSI-X and the COM1 IOAPIC interrupt pinned to the CPU with APIC ID 255 arrive there;
+  live snapshot round trips with 8, 64 and 256 vCPUs. The same on WHPX (Windows 11, Intel), there UEFI with 4 vCPUs.
+  With `hardware.enlightenments` ("Using enlightened APIC (x2apic mode)"): 8 vCPUs on both, 256 on KVM.
+
+Not tested yet: Windows guests, the GUI on Linux, AMD hosts, bare-metal (non-nested)
+KVM, VMware SVGA/3D, USB/xHCI devices besides the tablet, shared folders, guest tools via the backdoor.
+
+Requirements and differences:
+
+* Read/write access to `/dev/kvm` (usually the `kvm` group) and Linux 4.11 or newer (split IRQ chip,
+  immediate exit); `virtualcraft-cli host` names what is missing.
+* Guest tools (open-vm-tools, `vc-agent`) call the VMware backdoor from user mode. KVM only lets that through
+  with `options kvm enable_vmware_backdoor=1` (e.g. in `/etc/modprobe.d/kvm.conf`); without it, resolution
+  and clipboard sync stay off. Kernel-mode users of the backdoor (the Linux VMware platform code, vmmouse)
+  work either way.
+* Not available on Linux yet: host audio (the guest's sound card plays into the void and records silence),
+  bridged networking, USB passthrough and the host-shutdown handling. NAT, internal and host-only networks,
+  disks, display, VNC, TPM, shared folders and snapshots are host independent.
+* The KVM local APIC timer runs at 1 GHz; Linux guests learn this through the VMware timing leaf (with
+  enlightenments: the Hyper-V APIC frequency MSR).
+* Hyper-V enlightenments tested with the Alpine guest: Hyper-V detected, `hyperv_clocksource_tsc_page`,
+  "Hyper-V clockevent" (stimer0, direct mode) on both vCPUs, IPI and TLB flush hypercalls, enlightened APIC, and a
+  live snapshot round trip with the reference TSC clocksource and the timers continuing.
+
+Building for Linux: `cargo build --release` on a Linux machine (the GUI also needs the usual X11/Wayland
+development packages of eframe).
+
+### Hyper-V backend (deprecated, GPU partitioning only)
+
+> **Deprecated.** VirtualCraft targets WHPX (Windows) and KVM (Linux). Secure Boot and TPM 2.0 run on the
+> native VMM; the Hyper-V backend is only kept for GPU partitioning, which WHPX cannot offer, and will be
+> removed. It refuses VMs without GPU-P: set such VMs to `backend = "auto"` (the guest then sees new hardware,
+> and Hyper-V's TPM state is not carried over – keep the BitLocker recovery key at hand).
+
+With `--gpu partition` (`gpu = "partition"`, backend `auto`) a bundle runs as a generation 2 Hyper-V VM:
+
+* **GPU-P** – a share of the host GPU for the guest (`Get-VMHostPartitionableGpu` must list the GPU). For
+  Windows guests, VirtualCraft copies the host graphics driver into the guest before each start if needed
+  (`System32\HostDriverStore`), also after driver updates. The package the host's running kernel driver comes
+  from is the authoritative one – a guest with the user-mode driver of an older package reports code 43.
+* Windows guests also get Hyper-V's Secure Boot and virtual TPM.
+
+VirtualCraft creates the Hyper-V VM on first start (configuration in the bundle under `.runtime\hyperv`, note
+`virtualcraft-id:<ID>`) and reconciles it with `vm.toml` on every start: CPUs, RAM, disks, ISO, network
+(“Default Switch”), boot order, COM1 and GPU partition. While the VM runs, a
+`virtualcraft-vmm --hyperv` process translates the VirtualCraft monitor protocol to Hyper-V WMI: status, pause,
+shutdown via the integration service, preview via Hyper-V thumbnails, keyboard (scancodes) and absolute mouse
+via the synthetic devices, serial console via a named pipe. The GUI and CLI therefore work unchanged.
+
+Hyper-V needs administrator rights: without further setup, Windows asks via UAC when the VM starts.
+`virtualcraft-cli hyperv-setup` (or *File → Set up Hyper-V*) adds the account to the
+“Hyper-V Administrators” group once; after the next sign-in, VMs start without a prompt.
+
+Tested so far with Intel Iris Xe on Windows 11 (build 26300): VM creation, driver transfer, boot from a
+VirtualCraft VHDX, preview, keyboard, shutdown; in a Windows 11 guest the GPU partition works
+(“Intel Iris Xe Graphics”, status OK).
+
+## Formats
+
+### VM bundle (`Name.vcvm/`)
+
+A folder is a complete, portable VM:
+
+```
+Name.vcvm/
+├── vm.toml        configuration (paths relative to the bundle)
+├── disks/         disk images (VHDX, RAW, …)
+├── boot/          kernel/initrd for direct boot
+├── nvram/         UEFI variables (efivars.fd), TPM state
+├── snapshots/     machine state of live snapshots (`<id>.vmstate`)
+├── snapshots.toml snapshot tree (only if the VM has snapshots)
+└── .runtime/      runtime data (runtime.json, logs) – never packed
+```
+
+A bundle can be copied to a USB stick and added there via *File → Open VM bundle* or
+`virtualcraft-cli add <folder>`.
+
+### Snapshots
+
+A snapshot saves all writable disks, the UEFI variables and the TPM state (GUI tab *Snapshots* or
+`virtualcraft-cli snapshot`). Each disk's current file is frozen as `disks/<name>.<id>.vhdx`, and
+the VM continues on a new differencing VHDX under the original name, so `vm.toml` never changes:
+
+```
+disks/disk0.1a2b3c4d.vhdx   snapshot "Clean install" (the former disk)
+disks/disk0.5e6f7a8b.vhdx   snapshot "Updated" – changes since "Clean install"
+disks/disk0.vhdx            current state – changes since "Updated"
+```
+
+Snapshots form a tree: restoring an older one and taking a new snapshot starts a branch. Deleting
+a snapshot merges its data into everything that builds on it, so no other state changes. The
+differencing disks are regular Windows VHDX files (parent locator with relative path), which the
+native backend and Hyper-V open directly. Snapshots need VHDX
+disks inside the bundle.
+
+Snapshots of a **running** VM (native backend) are live: the VM pauses for about a second per GiB of used
+memory, its complete machine state goes into `snapshots/<id>.vmstate`, the disks are frozen as above and
+the VM continues. Restoring such a snapshot (VM powered off) makes the next start resume exactly there
+instead of booting – applications, open files and the guest clock continue from that moment; network
+connections to the outside are gone. The state only fits the hardware it was taken with: after changing
+CPUs, memory or devices the VM boots normally. Restore and delete need the VM powered off.
+
+### Package (`*.vcraft`)
+
+A tar archive, optionally gzip-compressed:
+
+```
+virtualcraft-package.toml   manifest (format, version, VM name/ID, file list, size) – always first
+<Name>.vcvm/vm.toml
+<Name>.vcvm/disks/…, boot/…, nvram/…
+checksums.sha256            SHA-256 of all files – always last, verified on import
+```
+
+Disks, kernel and initrd located outside the bundle are embedded when packing. A package
+therefore always contains everything needed. On import, paths are checked for safety (no `..`),
+checksums are verified, and a new ID is generated if the VM ID already exists.
+
+On Windows the GUI opens `.vcraft` files on double-click: it registers itself for the current user on
+start unless another program handles the extension (`virtualcraft-cli associate [--remove]` to set or
+remove it explicitly). Opening a package of a VM that is already in the library just selects it.
+
+### Library / portable mode
+
+The VM list lives in `%APPDATA%\VirtualCraft\library.toml`. New VMs end up in
+`%USERPROFILE%\VirtualCraft\VMs`. If a file `virtualcraft.portable` sits next to the programs, everything is
+stored there (`library.toml`, `VMs\`), to carry around on a USB stick. Alternatively:
+the environment variable `VIRTUALCRAFT_HOME`.
+
+## Development
+
+```powershell
+cargo test --workspace
+# Test the native VMM directly (serial console on stdout):
+cargo run -p vc-vmm --example boot_linux -- <bzImage> <initrd> <seconds> "rdinit=/bin/sh"
+#   Environment variables: VC_CPUS, VC_DISK=<vhdx|img>, VC_FB=1, VC_NET=1, VC_INPUT="command1;command2",
+#   VC_NET=internal:<name>|host-only:<name> (named network), VC_MAC=<last byte> (several VMs on one network)
+cargo run -p vc-vmm --example boot_uefi -- OVMF_CODE.fd vars.fd <seconds> shot.png [disk.vhdx|install.iso ...]
+cargo run -p vc-vmm --example boot_uefi -- bios - <seconds> shot.png [disk.vhdx|install.iso ...]   # SeaBIOS
+#   .iso = DVD drive; VC_SATA, VC_NVME, VC_IDE, VC_NIC=e1000, VC_MEM, VC_CPUS, VC_SHOTS=<n> (screenshot every n s),
+#   VC_BIOS_LOG shows SeaBIOS' debug console (port 0x402),
+#   VC_KEYS="5:spc;30:ret" (keys on a schedule), VC_KEYS_AFTER=<text> (schedule starts after serial output)
+#   Guest reboots restart the VM – complete installations run through
+#   VC_TRACE=<n> logs the first n VM exits plus flash and virtio-blk accesses,
+#   VC_TRACE_AHCI all AHCI commands and interrupts; VC_TPM=1|<state.json> adds a TPM 2.0,
+#   VC_TRACE_TPM logs every TPM command with its response code, VC_TPM_CA=<dir> EK certificates from that CA
+#   Both: VC_SAVE=<seconds>:<file> saves the machine state then (VM continues), VC_RESTORE=<file> starts from
+#   it, VC_PEEK=<n> prints RIP/TSC/activity of every vCPU every n seconds, VC_TRACE_STATE logs saved registers
+cargo run -p vc-tpm --example mssim -- [state.json] [port] [CA dir]   # TPM for tpm2-tools: -T mssim:host=127.0.0.1
+cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX interop tests
+```
+
+## Roadmap
+
+1. USB passthrough / more USB devices
+2. Secure Boot (OVMF build with Secure Boot, without SMM)
+3. Linux hosts: run guests on the KVM backend, then host audio (PipeWire/ALSA), bridging (TAP) and USB passthrough (usbfs)
