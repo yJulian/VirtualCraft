@@ -4,8 +4,9 @@
 //! `ahci`, so this is the storage path for guests without virtio drivers.
 //! Setting `PxCI` hands the command (FIS, PRDT) to the drive's I/O thread
 //! ([`crate::blkio`]), which executes it, moves the data through the PRDT
-//! and queues the completion; FIS, `PxCI` and the interrupt are updated
-//! under the controller's lock. No NCQ, no port multipliers.
+//! and queues the completion (a lone command on an idle port runs right on
+//! the vCPU); FIS, `PxCI` and the interrupt are updated under the
+//! controller's lock. No NCQ, no port multipliers.
 
 use std::sync::{Arc, Mutex};
 
@@ -350,7 +351,13 @@ impl Ahci {
                 Some(job) => {
                     let p = &mut self.ports[port];
                     p.busy |= 1 << slot;
-                    p.io.as_ref().expect("port with a drive has an I/O thread").submit(job);
+                    let io = p.io.as_ref().expect("port with a drive has an I/O thread");
+                    // A lone command on an idle port runs right here.
+                    if pending.count_ones() > 1 {
+                        io.submit(job);
+                    } else if io.run_or_submit(job) {
+                        self.complete(port);
+                    }
                 }
                 // Nothing to run (or done already): the slot is free again.
                 None => self.ports[port].ci &= !(1 << slot),
