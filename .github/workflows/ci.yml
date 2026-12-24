@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# Jobs only read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned to commits; the comment names the release.
+jobs:
+  build:
+    name: Build and unit tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Unit tests
+        run: cargo test --workspace --locked
+
+  guest-tests:
+    name: Guest tests (KVM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Look for KVM
+        id: kvm
+        shell: bash
+        run: |
+          if [ -c /dev/kvm ]; then
+            sudo chmod a+rw /dev/kvm
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Guest tests skipped::This runner has no /dev/kvm, no guest was tested."
+            echo "**Guest tests skipped**: this runner has no /dev/kvm." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.kvm.outputs.available == 'true'
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.kvm.outputs.available == 'true'
+      - name: Cache the guest image
+        if: steps.kvm.outputs.available == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/virtualcraft-guest-tests
+          # The file pins version and checksum of the image.
+          key: guest-image-${{ hashFiles('tests/guest/src/image.rs') }}
+      # With /dev/kvm there, "nothing tested" (exit code 77) fails the job too.
+      - name: Guest tests
+        if: steps.kvm.outputs.available == 'true'
+        run: cargo guest-tests --timeout-scale 3
+      - name: Keep the VM logs
+        if: failure() && steps.kvm.outputs.available == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-test-logs
+          path: target/guest-tests
+          if-no-files-found: ignore
+          retention-days: 7
