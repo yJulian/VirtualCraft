@@ -182,6 +182,6 @@ More examples – BIOS guests, direct kernel boot, networks, groups, autostart �
 
 ## License
 
-VirtualCraft is licensed under either of **MIT** or **Apache-2.0**, at your option (see `Cargo.toml`).
+VirtualCraft is licensed under either of **MIT** or **Apache-2.0**, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
 The bundled firmware keeps its own licenses: EDK2/OVMF (BSD) and SeaBIOS/SeaVGABIOS (LGPLv3) – see
 [`firmware/`](firmware).
