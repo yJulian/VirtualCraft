@@ -391,6 +391,8 @@ if exist \"%~dp0vc-agent.exe\" (\r\n\
   if not exist \"%ProgramFiles%\\VirtualCraft\" mkdir \"%ProgramFiles%\\VirtualCraft\"\r\n\
   copy /y \"%~dp0vc-agent.exe\" \"%ProgramFiles%\\VirtualCraft\\\" >nul\r\n\
   reg add HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v VirtualCraftAgent /t REG_SZ /d \"\\\"%ProgramFiles%\\VirtualCraft\\vc-agent.exe\\\"\" /f >nul\r\n\
+  sc create VirtualCraftClock start= auto DisplayName= \"VirtualCraft Clock\" binPath= \"\\\"%ProgramFiles%\\VirtualCraft\\vc-agent.exe\\\" --clock-service\" >nul 2>&1\r\n\
+  sc start VirtualCraftClock >nul 2>&1\r\n\
   start \"\" \"%ProgramFiles%\\VirtualCraft\\vc-agent.exe\"\r\n\
 )\r\n";
 

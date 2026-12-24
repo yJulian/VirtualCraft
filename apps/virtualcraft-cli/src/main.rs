@@ -16,7 +16,7 @@ use vc_core::package::{self, PackOptions};
 use vc_core::snapshot;
 use vc_core::units::{format_size, parse_size};
 use vc_core::{
-    runtime, BackendKind, Disk, DiskFormat, Firmware, GpuMode, HostShutdown, Library, VideoAdapter,
+    guestcrash, runtime, BackendKind, Disk, DiskFormat, Firmware, GpuMode, GuestCrashAction, HostShutdown, Library, VideoAdapter,
     NetworkMode, OsType, VmBundle, VmConfig, VmState, CpuModel, CpuPinning,
 };
 
@@ -374,6 +374,15 @@ struct SetArgs {
     /// Hyper-V enlightenments on or off (native backend: paravirtual clock, timers, APIC assist; default on for Windows)
     #[arg(long, value_parser = parse_on_off)]
     enlightenments: Option<bool>,
+    /// When the guest system crashes (native backend, pvpanic device): report, pause, power-off or off
+    #[arg(long)]
+    guest_crash: Option<GuestCrashAction>,
+    /// Host-guest connections without a network (virtio-vsock) on or off; `info` shows the endpoint
+    #[arg(long, value_parser = parse_on_off)]
+    vsock: Option<bool>,
+    /// Random number generator (virtio-rng, fed by the host) on or off
+    #[arg(long, value_parser = parse_on_off)]
+    rng: Option<bool>,
     /// UEFI Secure Boot on or off (native backend; recreates the UEFI variables, boot entries are reset)
     #[arg(long, value_parser = parse_on_off)]
     secure_boot: Option<bool>,
@@ -435,6 +444,16 @@ struct SetArgs {
     /// How many automatic snapshots to keep
     #[arg(long)]
     auto_snapshot_keep: Option<u32>,
+}
+
+/// The status column of `list`: a crashed guest matters more than that its
+/// VM is still running.
+fn status_label(vm: &VmBundle) -> String {
+    let state = runtime::state(vm);
+    if state.is_active() && guestcrash::load(vm).is_some_and(|c| !c.rebooted) {
+        return if state == VmState::Paused { "Crash, paused".into() } else { "Guest crashed".into() };
+    }
+    state.label()
 }
 
 #[derive(Subcommand)]
@@ -743,7 +762,7 @@ fn run(cli: Cli) -> Result<()> {
                     .map(|e| match &e.bundle {
                         Ok(b) => serde_json::json!({
                             "name": b.config.name, "id": b.config.id, "path": b.root,
-                            "state": runtime::state(b).label(), "os": b.config.os.id(),
+                            "state": runtime::state(b).label(), "guest_crash": guestcrash::load(b), "os": b.config.os.id(),
                             "cpus": b.config.hardware.cpus, "memory_mib": b.config.hardware.memory_mib,
                             "group": b.config.group, "tags": b.config.tags,
                         }),
@@ -764,7 +783,7 @@ fn run(cli: Cli) -> Result<()> {
                         Ok(b) => println!(
                             "{:<24} {:<14} {:<9} {:>4} {:>8}  {:<8}  {}",
                             b.config.name,
-                            runtime::state(&b).label(),
+                            status_label(&b),
                             b.config.os.id(),
                             b.config.hardware.cpus,
                             format_size(b.config.hardware.memory_mib << 20),
@@ -884,6 +903,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("ID:          {}", c.id);
             println!("Bundle:      {}", b.root.display());
             println!("Status:      {}", runtime::state(&b).label());
+            if let Some(crash) = guestcrash::load(&b) {
+                println!("             {}", crash.describe());
+            }
             if let Some(s) = runtime::summary(&b) {
                 println!("Backend:     {} ({}), PID {}", s.backend.label(), s.accelerator, s.pid);
                 println!("Console:     {}", s.serial);
@@ -914,6 +936,11 @@ fn run(cli: Cli) -> Result<()> {
             println!("TPM:         {}", if c.hardware.tpm { format!("TPM 2.0, {tpm_state}") } else { "off".into() });
             println!("Secure Boot: {}", if c.hardware.secure_boot { "on" } else { "off" });
             println!("Hyper-V PV:  {}", if c.hardware.enlightenments { "enlightenments on" } else { "off" });
+            if c.hardware.vsock {
+                println!("vsock:       {}", runtime::vsock_endpoint(&b).display());
+            }
+            println!("Guest crash: {}", c.hardware.guest_crash.label());
+            println!("Random:      {}", if c.hardware.rng { "virtio-rng" } else { "off" });
             if c.hardware.audio {
                 println!("Sound:       HD Audio{}", if c.hardware.audio_input { " (microphone on)" } else { "" });
             }
@@ -1012,6 +1039,9 @@ fn run(cli: Cli) -> Result<()> {
                 tpm: a.tpm,
                 audio_input: a.audio_input,
                 enlightenments: a.enlightenments,
+                rng: a.rng,
+                vsock: a.vsock,
+                guest_crash: a.guest_crash,
                 secure_boot: a.secure_boot,
                 balloon: a.balloon,
                 balloon_auto: a.balloon_auto,

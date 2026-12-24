@@ -96,6 +96,19 @@ pub fn serial_log_path(vm: &VmBundle) -> PathBuf {
     vm.runtime_dir().join(SERIAL_LOG)
 }
 
+/// Where programs of the user connect to the guest's vsock ports while the VM
+/// runs: a named pipe on Windows, otherwise a Unix socket in the user's own
+/// runtime directory (bundles may lie on file systems without sockets).
+pub fn vsock_endpoint(vm: &VmBundle) -> PathBuf {
+    if cfg!(windows) {
+        return PathBuf::from(format!(r"\\.\pipe\virtualcraft-{}-vsock", vm.config.id));
+    }
+    match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()) {
+        Some(dir) => dir.join("virtualcraft").join(format!("{}.vsock", vm.config.id)),
+        None => vm.runtime_dir().join("vsock.sock"),
+    }
+}
+
 pub fn process_log_path(vm: &VmBundle) -> PathBuf {
     vm.runtime_dir().join(PROCESS_LOG)
 }
@@ -175,6 +188,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         bail!("“{}” is already running", vm.config.name);
     }
     fs::create_dir_all(vm.runtime_dir())?;
+    crate::guestcrash::clear(vm);
     let log_path = process_log_path(vm);
     let log = File::create(&log_path)?;
     if launch.elevated && launch.stdin.is_some() {

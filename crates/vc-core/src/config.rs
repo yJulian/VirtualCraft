@@ -474,6 +474,22 @@ pub fn random_bytes() -> [u8; 16] {
 }
 
 labeled_enum! {
+    /// What the VM process does when the guest system reports a crash
+    /// (pvpanic). It is logged and shown in any case but `Off`.
+    pub enum GuestCrashAction {
+        Report => ("report", "Report it and keep the VM running"),
+        Pause => ("pause", "Report it and pause the VM"),
+        PowerOff => ("power-off", "Report it and power the VM off") | "poweroff",
+        Off => ("off", "Nothing (no pvpanic device)"),
+    }
+    default = Report
+}
+
+fn is_default_guest_crash(a: &GuestCrashAction) -> bool {
+    *a == GuestCrashAction::default()
+}
+
+labeled_enum! {
     /// What the VM process does when the host shuts down or signs out.
     pub enum HostShutdown {
         Nothing => ("nothing", "Do nothing (the VM stops with Windows)"),
@@ -790,6 +806,17 @@ pub struct Hardware {
     /// Lower limit of automatic ballooning in MiB; 0 = a quarter of the RAM, at least 1 GiB.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub balloon_min_mib: u32,
+    /// virtio-rng (native VMM): random bytes of the host for the guest. Off for
+    /// VMs saved before it existed, on for new ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rng: bool,
+    /// virtio-vsock (native VMM): connections between programs on the host and
+    /// in the guest without a network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vsock: bool,
+    /// What happens when the guest system crashes (native VMM, pvpanic device).
+    #[serde(default, skip_serializing_if = "is_default_guest_crash")]
+    pub guest_crash: GuestCrashAction,
     /// Hyper-V enlightenments for the guest (native VMM): reference TSC page,
     /// synthetic timers, APIC assist, PV spinlocks/TLB flush/IPI. On for new
     /// Windows VMs; Linux guests then see Hyper-V instead of VMware.
@@ -838,6 +865,9 @@ impl Default for Hardware {
             free_page_reporting: true,
             balloon_auto: false,
             balloon_min_mib: 0,
+            rng: true,
+            vsock: false,
+            guest_crash: GuestCrashAction::default(),
             enlightenments: false,
             nested: false,
         }
@@ -1080,6 +1110,15 @@ mod tests {
         assert!(CpuPinning::Auto.validate(8, 8).is_ok());
         assert!(CpuPinning::Auto.validate(9, 8).is_err());
         assert!(CpuPinning::Off.validate(300, 1).is_ok());
+    }
+
+    #[test]
+    fn rng_is_on_for_new_vms_and_off_for_older_files() {
+        let new = VmConfig::new("L", OsType::Linux);
+        let text = toml::to_string_pretty(&new).unwrap();
+        assert!(new.hardware.rng && text.contains("rng = true"));
+        let old: VmConfig = toml::from_str(&text.replace("rng = true\n", "")).unwrap();
+        assert!(!old.hardware.rng);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use vc_core::{
-    runtime, BackendKind, CpuModel, CpuPinning, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, HostShutdown,
+    runtime, BackendKind, CpuModel, CpuPinning, Disk, DiskFormat, DisplayMode, Firmware, GpuMode, GuestCrashAction, HostShutdown,
     Library, NetworkMode, OsType, PortForward, VideoAdapter, VmBundle, VmConfig,
 };
 
@@ -240,6 +240,9 @@ pub struct VmPatch {
     pub tpm: Option<bool>,
     pub audio_input: Option<bool>,
     pub enlightenments: Option<bool>,
+    pub rng: Option<bool>,
+    pub vsock: Option<bool>,
+    pub guest_crash: Option<GuestCrashAction>,
     pub secure_boot: Option<bool>,
     pub balloon: Option<bool>,
     pub balloon_auto: Option<bool>,
@@ -288,6 +291,9 @@ impl VmPatch {
             && self.audio_input.is_none()
             && self.secure_boot.is_none()
             && self.enlightenments.is_none()
+            && self.rng.is_none()
+            && self.vsock.is_none()
+            && self.guest_crash.is_none()
             && self.balloon.is_none()
             && self.balloon_auto.is_none()
             && self.balloon_min_mib.is_none()
@@ -408,6 +414,15 @@ pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<P
     }
     if let Some(on) = a.enlightenments {
         c.hardware.enlightenments = on;
+    }
+    if let Some(on) = a.rng {
+        c.hardware.rng = on;
+    }
+    if let Some(on) = a.vsock {
+        c.hardware.vsock = on;
+    }
+    if let Some(action) = a.guest_crash {
+        c.hardware.guest_crash = action;
     }
     if let Some(m) = a.cpu_model {
         c.hardware.cpu_model = m;

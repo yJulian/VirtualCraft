@@ -144,8 +144,10 @@ Parameters marked `?` are optional. Results are objects.
 ### `vm.list`
 `{group?, tag?}` → `{vms:[VM], unavailable:[{path, error}]}`
 
-A **VM** summary: `{id, name, state, state_detail, os, cpus, memory_mib, backend, group, tags, path}`.
+A **VM** summary: `{id, name, state, state_detail, os, cpus, memory_mib, backend, group, tags, path, guest_crash}`.
 `state` is one of `stopped`, `starting`, `running`, `paused`, `error`, `unknown`.
+`guest_crash` is `null`, or the crash the guest system reported since the last start:
+`{time, dumping, action, rebooted}`.
 
 ### `vm.get`
 `{vm}` → the summary plus `config` (the VM's settings as in `vm.toml`, **without
@@ -168,7 +170,7 @@ always created in the library's VM directory. Result of the job:
 `{vm, set:{…}}` → `{vm: VM, notes, warning}`. `set` may contain: `name, cpus,
 cpu_model, cpu_pinning, nested, memory_mib, iso, no_iso, kernel, initrd, cmdline,
 backend, gpu, video, accel3d, monitors, tpm, audio_input, enlightenments,
-secure_boot, balloon, balloon_auto, balloon_min_mib, headless, graphical,
+rng, vsock, guest_crash (`report`, `pause`, `power-off`, `off`), secure_boot, balloon, balloon_auto, balloon_min_mib, headless, graphical,
 network, network_name, vnc, vnc_listen, vnc_port, vnc_password (write-only),
 group, tag (comma separated), autostart, autostart_delay, autostart_order,
 on_host_shutdown, auto_snapshot, auto_snapshot_hours, auto_snapshot_keep`. Only

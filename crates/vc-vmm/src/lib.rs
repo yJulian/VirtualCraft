@@ -89,6 +89,11 @@ mod guest_rpc;
 pub mod svga;
 mod vga;
 pub mod virtio;
+#[cfg(windows)]
+mod vsock_host;
+#[cfg(not(windows))]
+#[path = "unix/vsock_host.rs"]
+mod vsock_host;
 
 /// Checks whether the host's hypervisor is present and usable.
 pub fn probe() -> hv::HvProbe {

@@ -4,6 +4,10 @@ pub mod balloon;
 pub mod blk;
 pub mod fs;
 pub mod net;
+pub mod rng;
+pub mod vsock;
+#[cfg(test)]
+mod test_queue;
 
 use std::sync::{Arc, Mutex};
 
@@ -182,6 +186,10 @@ pub trait VirtioDevice: Send {
     fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
     /// Handles available buffers of `queue`; returns true if any were used.
     fn process(&mut self, queue: usize, queues: &mut [Virtqueue], mem: &GuestMemory) -> bool;
+    /// Another queue to run after this one (replies to what `process` took).
+    fn follow_up(&self, _queue: usize) -> Option<usize> {
+        None
+    }
     fn reset(&mut self) {}
     /// The driver accepted these features (FEATURES_OK); queue roles may depend on them.
     fn set_driver_features(&mut self, _features: u64) {}
@@ -321,6 +329,9 @@ impl VirtioPci {
         if self.dev.process(queue, &mut self.queues, &self.mem) {
             let v = self.queues[queue].msix_vector;
             self.signal(v, 1);
+        }
+        if let Some(next) = self.dev.follow_up(queue) {
+            self.kick(next);
         }
     }
 

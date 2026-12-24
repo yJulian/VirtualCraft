@@ -13,6 +13,10 @@ the development tools. For an overview see the [README](../README.md).
 - [Architecture](#architecture)
   - [Native VMM (vc-vmm)](#native-vmm-vc-vmm)
     - [Internal and host-only networks](#internal-and-host-only-networks)
+    - [Guest clock after a restore or a pause](#guest-clock-after-a-restore-or-a-pause)
+    - [Random numbers (virtio-rng)](#random-numbers-virtio-rng)
+    - [Guest crashes (pvpanic)](#guest-crashes-pvpanic)
+    - [Host-guest connections (virtio-vsock)](#host-guest-connections-virtio-vsock)
   - [Hypervisor layer (`vc_vmm::hv`)](#hypervisor-layer-vc_vmmhv)
     - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
@@ -152,6 +156,7 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Storage | AHCI SATA controller (ICH9, MSI) with ATA disks and ATAPI DVD drive; PIIX3 IDE (legacy ports, IRQ 14/15, PIO and bus master DMA, two channels with master/slave); NVMe 1.3 (one controller per disk, MSI-X, PRP lists); virtio-blk over virtio-pci (MSI-X). AHCI, NVMe and virtio-blk requests run on one I/O thread per disk (`blkio.rs`): the vCPU only queues them, the thread does image I/O and DMA in submission order (flush/FUA and overlapping writes keep their order) and raises the completion interrupt; NVMe and virtio-blk keep as many requests in flight as their queues hold. Pausing (live snapshots, differencing-disk switch) first drains every queue. IDE stays synchronous. Discard: ATA DATA SET MANAGEMENT/TRIM, NVMe Dataset Management (deallocate) and Write Zeroes (DEAC), virtio-blk `DISCARD`/`WRITE_ZEROES`; discarded ranges read as zeros (advertised as such). VHDX releases whole payload blocks (`PAYLOAD_BLOCK_ZERO`, which in a differencing disk hides the parent; the space is reused for new blocks after the next flush) and zeroes partial ones; RAW punches holes (sparse file: `FSCTL_SET_ZERO_DATA` on Windows, `fallocate(PUNCH_HOLE)` on Linux), else writes zeros |
 | Network | virtio-net with multiqueue (one queue pair per vCPU up to 8, MSI-X vector per queue, control queue with RX filter; single-queue drivers see a one-pair device) or e1000. Modes: built-in user-mode NAT (slirp-style): DHCP (guest 10.0.2.15), DNS via the host resolver (10.0.2.3), TCP/UDP over host sockets, 10.0.2.2 = host loopback, TCP/UDP port forwards; bridged via Npcap; **internal** and **host-only** VM-to-VM networks (see below) |
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window) or VMware SVGA II (`--video vmware`: Linux `vmwgfx` with screen targets and hardware cursor; the open-vm-tools of Fedora/Ubuntu adapt the guest resolution to the window via GuestRPC; Windows gets the same with the Guest Additions in `guest/windows`: display driver `vcdisp` + agent `vc-agent`; up to 4 monitors (`--monitors`, `display.monitors`: screen targets for `vmwgfx`, screen objects in the video memory, layout sent as GuestRPC display topology so open-vm-tools switches the extra monitors on; one tab per monitor in the GUI, VNC shows the first; `vcdisp` drives only the first); under UEFI the firmware screen is a ramfb; experimental `--accel3d`: SVGA3D DX10 contexts rendered with Direct3D 11 on the host GPU, see [graphics-plan.md](graphics-plan.md)), shared-memory display with dirty tracking, linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
+| Host-guest | virtio-balloon, virtio-rng (`virtio/rng.rs`), pvpanic (`devices/pvpanic.rs`), virtio-vsock (`virtio/vsock.rs`, off by default); see the sections below |
 | TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json`, optionally [encrypted](#encrypted-tpm-state) |
 | Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC – in the hypervisor's own format, see `HvVm::save_cpu`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
@@ -211,6 +216,116 @@ the switch a VMM uses and every frame.
 Older `vm.toml` files with options of the removed QEMU backend still load:
 the backend `qemu` becomes `auto`, the e1000e/RTL8139 cards an e1000, the Cirrus/VirtIO GPU adapters the standard VGA.
 QCOW2, VMDK and VDI images are no longer supported (convert them to VHDX or RAW first).
+
+#### Guest clock after a restore or a pause
+
+**Restored live snapshot.** The TSC, the ACPI PM timer and the Hyper-V reference time continue where they were
+saved, so the guest's monotonic clock does not jump and no timeout fires. Its wall clock is therefore as old as
+the snapshot, on WHPX and KVM alike, until something in the guest sets it:
+
+* The CMOS RTC (`devices/rtc.rs`) always shows the host's time of today: UTC, or for Windows guests the host's
+  local time with the offset valid now (the state holds the zone it was saved in, so a daylight saving change or
+  another host does not shift it). A guest that keeps its RTC in another zone keeps that zone.
+* The VMM queues the GuestRPC command `Time_Synchronize 1` for the tools, which deliver it once they have
+  reopened their channel (about 1-3 s). They read the host's time over the backdoor (`BDOOR_CMD_GETTIME` 23,
+  `GETTIMEFULL` 46, `GETTIMEFULL_WITH_LAG` 55) and step the clock.
+
+| Guest | Wall clock after a restore |
+|---|---|
+| Linux/BSD with open-vm-tools (plugin `timeSync`, a separate package `open-vm-tools-timesync` on Alpine) | corrected by `vmtoolsd` |
+| Windows with the guest agent | corrected by the service `VirtualCraftClock` (`vc-agent.exe --clock-service`, LocalSystem; the agent in the user's session has no right to set the clock). **Not tested in a Windows guest.** Guest additions from before this version have to be installed again |
+| Linux without open-vm-tools, or with Hyper-V enlightenments on (the tools do not see VMware then) | **not corrected**; an NTP client in the guest does it with the next poll if it may step (chrony: `makestep`), or run `hwclock -s` |
+| Any guest tools on a KVM host without `kvm.enable_vmware_backdoor=1` | **not corrected** (see [Linux hosts](#linux-hosts-kvm--experimental)) |
+| Windows without the agent | not corrected by VirtualCraft; Windows compares itself with the RTC or NTP on its own schedule |
+
+**Pause** (also the short one while a live snapshot is taken). The guest's TSC runs on, so the wall clock of a
+TSC-based guest is right after resuming, with or without tools; the price is that the monotonic clock includes
+the pause, as after a stall of a real machine. (Stopping it as well would leave every guest without tools behind
+by the length of each pause and each automatic snapshot.) After resuming the tools get `Time_Synchronize 0`
+for guests that count timer interrupts: it only sets a clock forward that is more than 0.1 s behind.
+
+#### Random numbers (virtio-rng)
+
+`virtio/rng.rs` answers a guest's requests from the host's random source (`BCryptGenRandom`/`getrandom`), at most
+64 KiB per request. Linux has the driver built in and feeds its entropy pool with it (`/dev/hwrng`); Windows needs
+`viorng` from virtio-win and otherwise shows a PCI device without a driver. On for new VMs, off for VMs saved
+before the device existed: `[hardware] rng`, `virtualcraft-cli set <vm> --rng on|off`, Settings > Hardware.
+
+The device is function 4 of the PIIX3 (00:01.4), because the 32 device numbers are all assigned; no other device
+moves. Turning it on does not invalidate a live snapshot taken without it: the resumed guest does not see the
+device until it reboots (`vmstate::may_be_added`, as for the balloon). Removing a device the snapshot has is a
+hardware change.
+
+#### Guest crashes (pvpanic)
+
+The guest's kernel reports a kernel panic or blue screen on I/O port 0x505 (`devices/pvpanic.rs`, ACPI device
+`QEMU0001`). The ISA variant is used because every driver knows it and it needs no PCI slot; its `_STA` hides the
+device, so Windows without the driver does not list an unknown one. Linux has the driver as the module
+`pvpanic-mmio` (`pvpanic` in old kernels) and loads it by itself; Windows needs `pvpanic` from virtio-win
+(**not tested in a Windows guest**).
+
+`[hardware] guest_crash`, `virtualcraft-cli set <vm> --guest-crash <action>` or Settings > Hardware:
+
+| Action | Effect |
+|---|---|
+| `report` (default) | shown and logged, the VM keeps running (and reboots if the guest does so) |
+| `pause` | the same, then the VM is paused with the crash screen; the memory can still be examined or saved |
+| `power-off` | the same, then the VM is powered off |
+| `off` | no pvpanic device |
+
+A guest with a crash kernel (kdump) reports that instead; it is only shown, because the VM has to run on for the
+dump. A crash is written to the log, to `query-status` (`guest-crash`, until the guest reboots) and to
+`.runtime/guest-crash.json`, which GUI and CLI (`list`, `info`) read. The file stays until the next start, so a crash is
+also visible after the VM rebooted or was powered off. Live snapshots from before the device still restore; the
+guest finds it at its next boot.
+
+#### Host-guest connections (virtio-vsock)
+
+Stream connections between programs on the host and in the guest without a network
+(`virtio/vsock.rs`, 00:01.6). Off by default: `[hardware] vsock`, `virtualcraft-cli set <vm> --vsock on`,
+Settings > Hardware. In the guest it is the ordinary `AF_VSOCK`: the guest has CID 3, the host CID 2. Linux has the
+driver built in; Windows needs `viosock` from virtio-win (**not tested in a Windows guest**).
+
+While the VM runs, the host has one endpoint per VM (`virtualcraft-cli info <vm>` prints it):
+
+| Host | Endpoint | Access |
+|---|---|---|
+| Windows | named pipe `\\.\pipe\virtualcraft-<VM id>-vsock` | the user who runs the VM (DACL); no remote clients; a VM does not use a pipe name that already exists |
+| Linux | Unix socket `$XDG_RUNTIME_DIR/virtualcraft/<VM id>.vsock`, without that variable `<bundle>/.runtime/vsock.sock` | mode 0600 in a 0700 folder, and the client's user ID is checked (root is let in) |
+
+A program opens the endpoint once per connection and sends one line, ended by `\n`, with a decimal port:
+
+| Line | Meaning | Answer |
+|---|---|---|
+| `CONNECT <port>` | connect to a program that listens in the guest | `OK <host port>`, or `ERR <reason>` and the end (`ERR refused`; after 10 s `ERR the guest does not answer`) |
+| `ACCEPT <port>` | wait for **one** connection of the guest to this port (below 0x40000000) | `OK <guest port>` once it is there; there is no time limit |
+
+After `OK ...\n` the stream carries the connection's data and nothing else.
+
+```bash
+# In the guest:          socat VSOCK-LISTEN:5000,fork EXEC:/bin/cat
+# On a Linux host:
+(echo "CONNECT 5000"; cat) | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/virtualcraft/<VM id>.vsock
+```
+
+* A server on the host keeps a few `ACCEPT`s pending and sends a new one for each that was answered; a guest that
+  finds none is refused. Closing the stream withdraws an `ACCEPT`. Pending ones survive a reboot of the guest.
+* Data sent after an `ACCEPT` line before its answer goes to whoever connects.
+* Either side can end only its sending direction; closing ends both. On a Unix socket that is `shutdown`, on a named
+  pipe an empty message (a write of zero bytes, read as zero bytes; the convention of `go-winio` and Docker). A Windows
+  program that waits for this end has to switch its handle to `PIPE_READMODE_MESSAGE` (`ERROR_MORE_DATA` then only means
+  that the rest follows); for all others the message boundaries mean nothing.
+* Windows programs that read and write at the same time have to open the pipe with `FILE_FLAG_OVERLAPPED`.
+* At most 128 clients per VM; further ones are closed at once.
+
+**Live snapshots.** Connections cannot be part of a snapshot, because their other ends are programs of the host. The
+running VM keeps its connections while one is taken. A restored guest gets the transport reset event: its old
+connections end with `ECONNRESET`, listening sockets go on and new connections work at once.
+
+**The guest is not trusted.** Per connection it has 256 KiB of credit, and more than that ends the connection.
+Lengths are checked against the buffers before anything is copied, packets are limited to 64 KiB, answers to 1024
+waiting ones, and packets with foreign addresses are dropped or refused. A program on the host still has to treat
+what it reads as input from the guest.
 
 ### Hypervisor layer (`vc_vmm::hv`)
 
@@ -482,7 +597,8 @@ disks inside the bundle.
 Snapshots of a **running** VM (native backend) are live: the VM pauses for about a second per GiB of used
 memory, its complete machine state goes into `snapshots/<id>.vmstate`, the disks are frozen as above and
 the VM continues. Restoring such a snapshot (VM powered off) makes the next start resume exactly there
-instead of booting – applications, open files and the guest clock continue from that moment; network
+instead of booting – applications, open files and the guest's monotonic clock continue from that moment (the wall
+clock is set by the guest tools, see [Guest clock](#guest-clock-after-a-restore-or-a-pause)); network
 connections to the outside are gone. The state only fits the hardware it was taken with: after changing
 CPUs, memory or devices the VM boots normally. Restore and delete need the VM powered off.
 
@@ -660,11 +776,12 @@ can only read the repository and uses no secrets; actions are pinned to commits.
 
 Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF without SMM), KVM runs guests,
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
-(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)), nested virtualization.
+(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)),
+nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock.
 
 Next:
 
-1. In progress ([hardening-plan.md](hardening-plan.md)): guest clock after restore, virtio-rng/pvpanic/vsock,
+1. In progress ([hardening-plan.md](hardening-plan.md)):
    cloud images and templates, headless service; then fuzzing, a sandboxed VMM, large pages and CPU/disk limits
 2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
 3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD

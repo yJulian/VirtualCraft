@@ -201,6 +201,7 @@ fn vm_summary(b: &VmBundle) -> Value {
         "id": c.id, "name": c.name, "state": state, "state_detail": detail, "os": c.os.id(),
         "cpus": c.hardware.cpus, "memory_mib": c.hardware.memory_mib,
         "backend": c.backend.kind.id(), "group": c.group, "tags": c.tags, "path": b.root,
+        "guest_crash": vc_core::guestcrash::load(b),
     })
 }
 
