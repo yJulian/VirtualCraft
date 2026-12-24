@@ -1,0 +1,138 @@
+name: Release
+
+# A tag "v<version>" builds the packages for Windows and Linux and attaches
+# them to the GitHub release of that tag (docs/technical.md, "Releases").
+# Started by hand it only builds them, as a trial.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned to commits; the comment names the release. No build cache:
+# what is published comes from the tagged source only.
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag has to name the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[[^w]/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version. Set the version there, commit, and tag that commit v$version."
+            exit 1
+          fi
+
+  tests:
+    name: Tests
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    name: Windows packages
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: .\installer\build.ps1
+      - name: Try the packages
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive (Get-Item target\installer\*.zip) $env:RUNNER_TEMP\zip
+          & (Get-Item $env:RUNNER_TEMP\zip\*\virtualcraft-cli.exe) --version
+          if ($LASTEXITCODE -ne 0) { throw 'the program from the ZIP file does not run' }
+          $setup = Start-Process (Get-Item target\installer\*Setup*.exe) -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', "/DIR=$env:RUNNER_TEMP\setup" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "the setup ended with $($setup.ExitCode)" }
+          & $env:RUNNER_TEMP\setup\virtualcraft-cli.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'the installed program does not run' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-windows
+          path: target/installer/*
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Linux packages
+    needs: version
+    # The oldest runner: the programs need at least its glibc (2.35).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: ./installer/linux/build.sh
+      - name: Try the packages
+        run: |
+          tar -C "$RUNNER_TEMP" -xzf target/installer/*.tar.gz
+          "$RUNNER_TEMP"/VirtualCraft-*/virtualcraft-cli --version
+          sudo apt-get update -q
+          sudo apt-get install -y -q ./target/installer/*.deb
+          virtualcraft-cli --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-linux
+          path: target/installer/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: [tests, windows, linux]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The only job that may write; it runs nothing from the repository.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: packages
+      - name: Attach the packages to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd packages
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # Made on the website, or a second run.
+            gh release upload "$GITHUB_REF_NAME" --clobber -- *
+            exit
+          fi
+          options=()
+          case $GITHUB_REF_NAME in *-*) options+=(--prerelease) ;; esac
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          | | Installer | Without installation |
+          |---|---|---|
+          | **Windows** 10/11 | `VirtualCraft-Setup-….exe` | `…-windows-x86_64.zip` |
+          | **Linux** (experimental) | `virtualcraft_…_amd64.deb` | `…-linux-x86_64.tar.gz` |
+
+          The Windows programs are not signed, so SmartScreen may warn at the first start. `SHA256SUMS.txt` has the checksums.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "VirtualCraft ${GITHUB_REF_NAME#v}" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "${options[@]}" -- *

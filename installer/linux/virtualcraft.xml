@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-virtualcraft-package">
+    <comment>VirtualCraft VM package</comment>
+    <comment xml:lang="de">VirtualCraft-VM-Paket</comment>
+    <glob pattern="*.vcraft"/>
+  </mime-type>
+</mime-info>

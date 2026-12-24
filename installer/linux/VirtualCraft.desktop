@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=VirtualCraft
+Comment=Create and run virtual machines
+Comment[de]=Virtuelle Maschinen erstellen und ausführen
+Exec=virtualcraft %f
+Icon=virtualcraft
+Terminal=false
+Categories=System;Emulator;
+MimeType=application/x-virtualcraft-package;
+StartupWMClass=VirtualCraft

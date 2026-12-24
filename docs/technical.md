@@ -41,6 +41,7 @@ the development tools. For an overview see the [README](../README.md).
   - [Guest tests](#guest-tests)
   - [Fuzzing](#fuzzing)
   - [Continuous integration](#continuous-integration)
+  - [Releases](#releases)
 - [Roadmap](#roadmap)
 
 Related documents: [local API](api.md), [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
@@ -68,7 +69,8 @@ The programs link the C runtime statically (`.cargo\config.toml`), so they run w
 ```powershell
 winget install JRSoftware.InnoSetup     # once
 .\installer\build.ps1                    # -SkipBuild, -GuestAdditions (ships the Guest Additions ISO)
-# Result: target\installer\VirtualCraft-Setup-<version>.exe
+# Result in target\installer: VirtualCraft-Setup-<version>.exe and VirtualCraft-<version>-windows-x86_64.zip
+#   (-ZipOnly: no setup, needs no Inno Setup)
 ```
 
 The setup ([`installer\virtualcraft.iss`](../installer/virtualcraft.iss)) installs for the current user only, without administrator rights,
@@ -76,6 +78,10 @@ into `%LOCALAPPDATA%\Programs\VirtualCraft`: Start menu entry, optional desktop 
 `virtualcraft-cli` on the user's `PATH`, uninstall entry under *Apps*. Updates and uninstallation wait until
 VirtualCraft is closed and no VM of this installation runs (VMs are never killed). VM data in `%APPDATA%` and
 `%USERPROFILE%\VirtualCraft` stays untouched. Silent: `VirtualCraft-Setup-<version>.exe /VERYSILENT`.
+
+**Linux**: `installer/linux/build.sh` builds a `.tar.gz` that runs without installation and a `.deb` (programs in
+`/usr/lib/virtualcraft`, links in `/usr/bin`, menu entry, `.vcraft` association). The programs need at least the
+glibc of the system they were built on; the releases are built on Ubuntu 22.04 (glibc 2.35).
 
 Requirement for the native backend: the Windows feature **“Windows Hypervisor Platform”** (`optionalfeatures.exe` or `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`). The DLL is only loaded at runtime; without the feature VirtualCraft still starts and shows the reason (`virtualcraft-cli host`).
 
@@ -1274,6 +1280,26 @@ and Linux, a short fuzz run (`fuzz-smoke`), and the guest tests on a Linux runne
 “Guest tests skipped”; the logs of failed guest tests are kept as an artifact for a week. GitHub's Windows
 runners are not used for guest tests, so run `cargo guest-tests` on Windows yourself. The workflow
 can only read the repository and uses no secrets; actions are pinned to commits.
+
+### Releases
+
+`.github/workflows/release.yml` builds the packages when a tag `v<version>` is pushed:
+
+```powershell
+# 1. Set version in Cargo.toml ([workspace.package]); "cargo build" updates Cargo.lock. Commit and push.
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The tag has to name the version in `Cargo.toml`, or the run ends at once. The tests of *Continuous integration* run
+alongside; the packages are built without a cache, unpacked or installed, and started once; only if all of it
+succeeds is the release published with the setup, the ZIP file, the `.deb`, the `.tar.gz` and `SHA256SUMS.txt`. A release made on
+GitHub's website works too: it creates the tag, and the files are added to it. A version with a suffix (`v0.2.0-rc.1`)
+becomes a pre-release. Started by hand (*Actions → Release → Run workflow*, on a branch) the workflow only builds
+the packages; they are attached to the run.
+
+The programs are not signed (SmartScreen warns), and the packages come without the Windows Guest Additions,
+whose driver needs the WDK and a certificate.
 
 ## Roadmap
 
