@@ -5,9 +5,7 @@ use std::io;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use vc_disk::DiskImage;
-
-use super::{guest_ram, Cur, RAM};
+use super::{guest_ram, Cur, MemDisk, HEAP, RAM};
 use crate::hv::NullVm;
 use crate::memory::GuestMemory;
 use crate::pci::PciDevice;
@@ -20,37 +18,6 @@ const DEVICE_CFG: u64 = 0x2000;
 const NOTIFY: u64 = 0x3000;
 const MSIX_TABLE: u64 = 0x4000;
 const BAR0: u64 = 0x8000;
-
-/// A disk of 32 KiB in memory that fails instead of panicking out of range.
-struct MemDisk {
-    data: Vec<u8>,
-    read_only: bool,
-}
-
-impl DiskImage for MemDisk {
-    fn size(&self) -> u64 {
-        self.data.len() as u64
-    }
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
-        let end = offset.checked_add(buf.len() as u64).filter(|&e| e <= self.size());
-        anyhow::ensure!(end.is_some(), "read beyond the end");
-        buf.copy_from_slice(&self.data[offset as usize..][..buf.len()]);
-        Ok(())
-    }
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.read_only, "read only");
-        let end = offset.checked_add(data.len() as u64).filter(|&e| e <= self.size());
-        anyhow::ensure!(end.is_some(), "write beyond the end");
-        self.data[offset as usize..][..data.len()].copy_from_slice(data);
-        Ok(())
-    }
-    fn flush(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-}
 
 /// What a device needs from the harness besides the generic actions.
 struct Rig {
@@ -82,8 +49,7 @@ fn ring_base(q: usize) -> u64 {
     0x1000 + q as u64 * 0x1000
 }
 
-/// Start of the space for request buffers.
-const HEAP: u64 = 0x20000;
+
 
 impl Poster {
     /// Copies `data` into buffer space; returns its address.
@@ -367,7 +333,7 @@ pub fn queue(data: &[u8]) {
 pub fn blk(data: &[u8]) {
     let mem = guest_ram();
     let mut cur = Cur::new(data);
-    let disk = MemDisk { data: vec![0x5A; 64 * 512], read_only: cur.u8() % 4 == 0 };
+    let disk = MemDisk::new(64, 512, cur.u8() % 4 == 0);
     let blk = virtio::blk::Block::new(Box::new(disk), "fuzz".into(), mem.clone());
     let (binder, quiesce) = (blk.binder(), blk.quiesce());
     let pci = Arc::new(Mutex::new(VirtioPci::new(Box::new(blk), mem.clone(), Arc::new(NullVm), None)));

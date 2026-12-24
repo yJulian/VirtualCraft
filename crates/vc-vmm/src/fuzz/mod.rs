@@ -10,7 +10,10 @@
 //! The list [`targets`] is the registry; `cargo-fuzz` could call the same
 //! functions from `fuzz_target!`.
 
+mod display;
 mod fs;
+mod pci;
+mod platform;
 mod virtio;
 
 use std::sync::Arc;
@@ -29,6 +32,17 @@ pub fn targets() -> &'static [Target] {
         ("virtio-balloon", virtio::balloon),
         ("virtio-rng", virtio::rng),
         ("virtio-vsock", virtio::vsock),
+        ("nvme", pci::nvme),
+        ("ahci", pci::ahci),
+        ("ide", pci::ide),
+        ("e1000", pci::e1000),
+        ("xhci", display::xhci),
+        ("uhci", display::uhci),
+        ("hda", display::hda),
+        ("vga", display::vga),
+        ("svga", display::svga),
+        ("platform", platform::platform),
+        ("device-state", platform::device_state),
     ]
 }
 
@@ -116,4 +130,72 @@ pub const RAM: u64 = 1 << 20;
 
 pub fn guest_ram() -> Arc<GuestMemory> {
     Arc::new(GuestMemory::new(&[(0, RAM)]).unwrap())
+}
+
+/// A disk in memory that fails instead of panicking out of range.
+pub struct MemDisk {
+    pub data: Vec<u8>,
+    pub read_only: bool,
+}
+
+impl MemDisk {
+    pub fn new(sectors: usize, sector: usize, read_only: bool) -> Self {
+        MemDisk { data: vec![0x5A; sectors * sector], read_only }
+    }
+}
+
+impl vc_disk::DiskImage for MemDisk {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        let end = offset.checked_add(buf.len() as u64).filter(|&e| e <= self.size());
+        anyhow::ensure!(end.is_some(), "read beyond the end");
+        buf.copy_from_slice(&self.data[offset as usize..][..buf.len()]);
+        Ok(())
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.read_only, "read only");
+        let end = offset.checked_add(data.len() as u64).filter(|&e| e <= self.size());
+        anyhow::ensure!(end.is_some(), "write beyond the end");
+        self.data[offset as usize..][..data.len()].copy_from_slice(data);
+        Ok(())
+    }
+    fn flush(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+}
+
+/// The platform pieces devices are wired to: a VM without a hypervisor and an IOAPIC.
+pub struct Env {
+    pub mem: Arc<GuestMemory>,
+    pub hv: Arc<dyn crate::hv::HvVm>,
+    pub ioapic: Arc<std::sync::Mutex<crate::devices::ioapic::IoApic>>,
+}
+
+impl Env {
+    pub fn new() -> Env {
+        let hv: Arc<dyn crate::hv::HvVm> = Arc::new(crate::hv::NullVm);
+        let ioapic = Arc::new(std::sync::Mutex::new(crate::devices::ioapic::IoApic::new(hv.clone(), 0)));
+        Env { mem: guest_ram(), hv, ioapic }
+    }
+
+    pub fn irq(&self, pin: u8) -> crate::bus::IrqLine {
+        crate::bus::IrqLine::new(self.ioapic.clone(), pin)
+    }
+}
+
+/// Start of the area where targets put the structures a device reads by DMA.
+pub const HEAP: u64 = 0x20000;
+
+/// A structure address: mostly aligned inside the heap, sometimes anywhere.
+pub fn ptr(cur: &mut Cur) -> u64 {
+    match cur.u8() % 16 {
+        0 => cur.addr(RAM),
+        1 => 0,
+        _ => HEAP + (cur.u8() as u64 % 0x80) * 0x400 + (cur.u8() as u64 % 4) * 0x100,
+    }
 }

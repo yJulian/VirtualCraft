@@ -391,7 +391,7 @@ impl Uhci {
         self.update_irq();
     }
 
-    fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         if self.cmd & CMD_RS == 0 {
             self.last_frame = Instant::now();
             return;
