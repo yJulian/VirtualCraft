@@ -12,3 +12,6 @@ vc-core.workspace = true
 vc-disk.workspace = true
 vc-hyperv.workspace = true
 vc-vmm.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

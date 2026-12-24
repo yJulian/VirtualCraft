@@ -4267,6 +4267,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+ "uuid",
  "vc-core",
  "vc-disk",
  "vc-hyperv",
@@ -4300,6 +4301,7 @@ name = "vc-disk"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "libc",
  "uuid",
 ]

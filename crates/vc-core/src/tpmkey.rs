@@ -201,7 +201,7 @@ impl TpmLock {
 }
 
 #[cfg(windows)]
-fn try_lock(path: &Path) -> std::io::Result<Option<File>> {
+pub(crate) fn try_lock(path: &Path) -> std::io::Result<Option<File>> {
     use std::os::windows::fs::OpenOptionsExt;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     match fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(path) {
@@ -211,8 +211,10 @@ fn try_lock(path: &Path) -> std::io::Result<Option<File>> {
     }
 }
 
+// shared with the template state lock
+
 #[cfg(unix)]
-fn try_lock(path: &Path) -> std::io::Result<Option<File>> {
+pub(crate) fn try_lock(path: &Path) -> std::io::Result<Option<File>> {
     use std::os::fd::AsRawFd;
     let f = fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
     // SAFETY: plain system call on a descriptor we own.
@@ -582,6 +584,7 @@ pub fn check_new_passphrase(passphrase: &str) -> Result<()> {
 ///
 /// Also finishes an interrupted conversion (with the passphrase it has).
 pub fn encrypt(vm: &VmBundle, passphrase: &str, os_store: bool) -> Result<Option<String>> {
+    crate::template::refuse_if_template(vm, "change the TPM state of")?;
     ensure_stopped(vm)?;
     let _lock = TpmLock::acquire(vm)?;
     let existing = load(vm)?;
@@ -665,6 +668,7 @@ pub fn encrypt(vm: &VmBundle, passphrase: &str, os_store: bool) -> Result<Option
 
 /// Turns the encryption off again (state file and snapshot copies).
 pub fn decrypt(vm: &VmBundle, passphrase: Option<&str>) -> Result<()> {
+    crate::template::refuse_if_template(vm, "change the TPM state of")?;
     ensure_stopped(vm)?;
     let _lock = TpmLock::acquire(vm)?;
     let mut file = match load(vm)? {

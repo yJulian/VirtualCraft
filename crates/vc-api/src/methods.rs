@@ -461,6 +461,8 @@ fn start_error(e: &anyhow::Error) -> ApiError {
 fn vm_start(shared: &Arc<Shared>, p: P) -> ApiResult<Value> {
     let b = resolve(shared, &p.str("vm")?)?;
     let id = b.config.id;
+    // A template or a clone with a missing base is refused before any key is touched.
+    vc_core::template::check_startable(&b).map_err(|e| ApiError::failed(&e))?;
     if runtime::state(&b).is_active() {
         return Err(ApiError::state(format!("“{}” is already running", b.config.name)));
     }

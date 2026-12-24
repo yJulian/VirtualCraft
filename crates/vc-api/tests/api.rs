@@ -521,3 +521,59 @@ fn encrypted_tpm_start_is_tpm_locked_and_vm_get_shows_it() {
     assert!(!bundle.runtime_dir().join(vc_core::runtime::RUNTIME_FILE).exists());
     server.shutdown();
 }
+
+#[test]
+fn a_template_cannot_be_removed_changed_or_started_through_the_api() {
+    let env = Env::new();
+    let server = env.start();
+    let mut c = env.client();
+    let vm = create_vm(&mut c, "base");
+    let id = vm["id"].as_str().unwrap().to_string();
+    let path = PathBuf::from(c.call("vm.get", json!({ "vm": id })).unwrap()["path"].as_str().unwrap());
+
+    // Mark it as a template and make a linked clone, as the CLI does.
+    let mut tpl = vc_core::VmBundle::open(&path).unwrap();
+    vc_core::template::mark(&mut tpl).unwrap();
+    let clone = vc_core::template::create_linked(&tpl, "child", &env.home.join("lib").join("VMs"), &mut |_, _| {}).unwrap();
+    vc_core::Library::open_home(env.home.join("lib")).unwrap().add(&clone.root).unwrap();
+
+    // Settings other than labels, snapshots and start are refused with an error, nothing is changed.
+    let e = rpc_err(c.call("vm.update", json!({ "vm": id, "set": { "cpus": 2 } })));
+    assert!(e.message.contains("template"), "{e}");
+    let job = c.call("vm.update", json!({ "vm": id, "set": { "tag": "gold" } })).unwrap();
+    assert!(job.get("vm").is_some(), "{job}");
+    let j = c.call("snapshot.create", json!({ "vm": id, "name": "x", "wait": true })).unwrap();
+    assert_eq!(j["state"], "failed", "{j}");
+    assert!(j["error"]["message"].as_str().unwrap().contains("template"), "{j}");
+    let j = c.call("vm.start", json!({ "vm": id, "wait": true }));
+    assert!(j.is_err() || j.as_ref().unwrap()["state"] == "failed", "{j:?}");
+    assert!(!vc_core::runtime::state(&vc_core::VmBundle::open(&path).unwrap()).is_active());
+
+    // Removal is refused while a clone depends on it, with and without files.
+    for files in [false, true] {
+        let j = c.call("vm.delete", json!({ "vm": id, "confirm": id, "delete_files": files, "wait": true })).unwrap();
+        assert_eq!(j["state"], "failed", "{j}");
+        assert!(j["error"]["message"].as_str().unwrap().contains("child"), "{j}");
+        assert!(path.exists());
+    }
+    assert_eq!(c.call("vm.list", json!({})).unwrap()["vms"].as_array().unwrap().len(), 2);
+
+    // A clone that cannot be reached keeps blocking (its folder is renamed away, like an unplugged drive).
+    // The folder stays readable here, so the clone counts as unreachable only when its vm.toml is damaged.
+    let toml = clone.root.join("vm.toml");
+    let saved = std::fs::read(&toml).unwrap();
+    std::fs::write(&toml, b"not = [valid").unwrap();
+    let j = c.call("vm.delete", json!({ "vm": id, "confirm": id, "delete_files": true, "wait": true })).unwrap();
+    assert_eq!(j["state"], "failed", "{j}");
+    assert!(path.exists());
+    std::fs::write(&toml, saved).unwrap();
+
+    // Without the clone the template can go.
+    let cid = clone.config.id.to_string();
+    let j = c.call("vm.delete", json!({ "vm": cid, "confirm": cid, "delete_files": true, "wait": true })).unwrap();
+    assert_eq!(j["state"], "succeeded", "{j}");
+    let j = c.call("vm.delete", json!({ "vm": id, "confirm": id, "delete_files": true, "wait": true })).unwrap();
+    assert_eq!(j["state"], "succeeded", "{j}");
+    assert!(!path.exists());
+    server.shutdown();
+}

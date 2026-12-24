@@ -504,9 +504,6 @@ pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<P
 /// Removes a stopped VM from the library, optionally with its files.
 pub fn remove_vm(lib: &mut Library, b: &VmBundle, delete_files: bool) -> Result<()> {
     ensure_stopped(b)?;
-    lib.remove(&b.root)?;
-    if delete_files {
-        std::fs::remove_dir_all(&b.root)?;
-    }
-    Ok(())
+    // The guard for templates with linked clones lives in vc-core.
+    lib.remove_vm(&b.root, delete_files)
 }

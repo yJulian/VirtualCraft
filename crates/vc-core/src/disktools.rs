@@ -35,6 +35,9 @@ fn disk(vm: &VmBundle, index: usize) -> Result<&Disk> {
 
 /// Why the tools cannot be used on disk `index` (`None`: they can).
 pub fn blocker(vm: &VmBundle, index: usize) -> Result<Option<String>> {
+    if vm.config.template {
+        return Ok(Some("A template is write-protected; turn template mode off first".into()));
+    }
     let d = disk(vm, index)?;
     if d.cdrom {
         return Ok(Some("CD/DVD images are read-only media".into()));
@@ -78,6 +81,7 @@ fn converted_path(vm: &VmBundle, file: &Path, format: DiskFormat) -> PathBuf {
 
 /// Runs `op` on disk `index` and returns a message for the user.
 pub fn run(vm: &mut VmBundle, index: usize, op: &DiskOp, progress: &mut dyn FnMut(u64, u64)) -> Result<String> {
+    crate::template::refuse_if_template(vm, "change the disks of")?;
     if let Some(reason) = blocker(vm, index)? {
         bail!("{reason}");
     }

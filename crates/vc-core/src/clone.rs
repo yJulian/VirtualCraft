@@ -55,6 +55,10 @@ pub fn clone_vm(src: &VmBundle, name: &str, mode: CloneMode, dest_dir: &Path, pr
     if name.is_empty() {
         bail!("The clone needs a name");
     }
+    if src.config.template && matches!(mode, CloneMode::Linked { .. }) {
+        // A template is never snapshotted; its clones are differencing disks on its own files.
+        return crate::template::create_linked(src, name, dest_dir, progress);
+    }
     let linked = match mode {
         CloneMode::Full => {
             if runtime::state(src).is_active() {
@@ -76,6 +80,8 @@ pub fn clone_vm(src: &VmBundle, name: &str, mode: CloneMode, dest_dir: &Path, pr
     config.id = Uuid::new_v4();
     config.hardware.tpm_key_vm = None;
     config.name = name.to_string();
+    config.template = false;
+    config.linked_base = None;
     config.created = Utc::now();
     config.disks = plan.iter().map(|p| p.disk.clone()).collect();
     if let (Some(iso), true) = (&mut config.boot.iso, linked.is_some()) {
@@ -85,6 +91,16 @@ pub fn clone_vm(src: &VmBundle, name: &str, mode: CloneMode, dest_dir: &Path, pr
     let dst = VmBundle::create(dest_dir, config)?;
 
     let result = fill(src, &dst, &plan, linked.as_ref(), progress).and_then(|()| {
+        // Its own cloud-init identity (new instance ID and host name).
+        if let Some(c) = crate::cloudimg::params(src) {
+            crate::cloudimg::reseed(&dst, &c)?;
+            let src_seed = src.root.join(crate::cloudimg::SEED_FILE);
+            let mut own = dst.clone();
+            for d in own.config.disks.iter_mut().filter(|d| d.cdrom && dst.resolve(&d.file) == src_seed) {
+                d.file = crate::cloudimg::SEED_FILE.into();
+            }
+            own.save()?;
+        }
         if let Some(s) = &linked {
             let dep = Dependent { vm: dst.config.id, name: dst.config.name.clone(), root: dst.root.clone() };
             snapshot::add_dependent(src, s.id, dep).context("record the clone in the source's snapshot")?;
@@ -182,7 +198,7 @@ fn skipped(src: &VmBundle, path: &Path, linked: bool) -> bool {
     let top = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
     let is_log = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log"));
     let boot_iso = linked && src.config.boot.iso.as_ref().is_some_and(|i| src.resolve(i) == path);
-    matches!(top.as_str(), RUNTIME_DIR | SNAPSHOTS_DIR | SNAPSHOTS_FILE | DISKS_DIR | NVRAM_DIR | "vm.toml")
+    matches!(top.as_str(), RUNTIME_DIR | SNAPSHOTS_DIR | SNAPSHOTS_FILE | DISKS_DIR | NVRAM_DIR | "vm.toml" | crate::template::TEMPLATE_FILE)
         || top.ends_with(".tmp")
         || is_log
         || boot_iso

@@ -70,6 +70,8 @@ impl Backends {
     /// `tpm_passphrase` opens an encrypted TPM state where the user account
     /// does not; a [`vc_core::tpmkey::UnlockError`] asks for it.
     pub fn start_noted(&self, vm: &VmBundle, tpm_passphrase: Option<&str>) -> Result<(BackendKind, Option<String>)> {
+        // Before anything is touched (the automatic snapshot would freeze a template's disks).
+        vc_core::template::check_startable(vm)?;
         let problems = vm.validate();
         if !problems.is_empty() {
             bail!("{}", problems.join("\n"));
@@ -102,5 +104,33 @@ impl Backends {
             std::fs::create_dir_all(parent)?;
         }
         vc_disk::create(path, native, size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vc_core::{Disk, DiskFormat, DiskInterface, OsType, VmConfig};
+
+    /// A template must be refused before anything is touched: the automatic
+    /// "before start" snapshot would freeze (rename) the base disk of its clones.
+    #[test]
+    fn starting_a_template_touches_nothing() {
+        let dir = std::env::temp_dir().join(format!("vc-backends-{}", uuid::Uuid::new_v4()));
+        let mut cfg = VmConfig::new("Tpl", OsType::Linux);
+        cfg.auto_snapshot.before_start = true;
+        cfg.disks.push(Disk { file: "disks/disk0.vhdx".into(), format: DiskFormat::Vhdx, interface: DiskInterface::Virtio, readonly: false, cdrom: false });
+        let mut vm = VmBundle::create(&dir, cfg).unwrap();
+        vc_disk::vhdx::create_dynamic(&vm.root.join("disks/disk0.vhdx"), 8 << 20, vc_disk::vhdx::DEFAULT_BLOCK_SIZE).unwrap();
+        vc_core::template::mark(&mut vm).unwrap();
+        let before: Vec<_> = std::fs::read_dir(vm.disks_dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let err = Backends::new().start_noted(&vm, None).unwrap_err().to_string();
+        assert!(err.contains("template"), "{err}");
+        let after: Vec<_> = std::fs::read_dir(vm.disks_dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(before, after);
+        assert!(!vm.root.join("snapshots.toml").exists());
+        let mut vm = vm;
+        vc_core::template::unmark(&mut vm).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

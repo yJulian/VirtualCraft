@@ -289,6 +289,7 @@ pub fn take_resume_state(vm: &VmBundle) -> Result<Option<PathBuf>> {
 }
 
 fn take(vm: &VmBundle, name: &str, mut live: Option<&mut dyn LiveVm>) -> Result<Snapshot> {
+    crate::template::refuse_if_template(vm, "take a snapshot of")?;
     if live.is_none() {
         ensure_stopped(vm)?;
     }
@@ -418,6 +419,7 @@ fn replace_with_copy(from: &Path, to: &Path) -> Result<()> {
 
 /// Returns the VM to the state of snapshot `id`; the current state is lost.
 pub fn restore(vm: &VmBundle, id: Uuid) -> Result<()> {
+    crate::template::refuse_if_template(vm, "restore a snapshot of")?;
     ensure_stopped(vm)?;
     let mut tree = load(vm)?;
     let snapshot = tree.get(id).context("snapshot not found")?.clone();
@@ -445,6 +447,7 @@ pub fn restore(vm: &VmBundle, id: Uuid) -> Result<()> {
 /// Deletes snapshot `id`. Its data is merged into whatever builds on it
 /// (later snapshots and/or the current state), so no other state changes.
 pub fn delete(vm: &VmBundle, id: Uuid) -> Result<()> {
+    crate::template::refuse_if_template(vm, "delete a snapshot of")?;
     ensure_stopped(vm)?;
     let mut tree = load(vm)?;
     let snapshot = tree.get(id).context("snapshot not found")?.clone();

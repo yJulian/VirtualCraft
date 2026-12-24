@@ -27,6 +27,10 @@ the development tools. For an overview see the [README](../README.md).
   - [VM bundle (`Name.vcvm/`)](#vm-bundle-namevcvm)
   - [Snapshots](#snapshots)
   - [Package (`*.vcraft`)](#package-vcraft)
+  - [qcow2 import](#qcow2-import-vc_diskqcow2)
+  - [Cloud images](#cloud-images-vc_corecloudimg)
+  - [Templates and linked clones](#templates-and-linked-clones-vc_coretemplate)
+
   - [Encrypted TPM state](#encrypted-tpm-state)
   - [Library / portable mode](#library--portable-mode)
 - [Development](#development)
@@ -621,6 +625,76 @@ On Windows the GUI opens `.vcraft` files on double-click: it registers itself fo
 start unless another program handles the extension (`virtualcraft-cli associate [--remove]` to set or
 remove it explicitly). Opening a package of a VM that is already in the library just selects it.
 
+### qcow2 import (`vc_disk::qcow2`)
+
+qcow2 is **only an import format**: VMs never run from it. `virtualcraft-cli disk import-qcow2 <file> <out> [--raw]`
+(and the cloud-image path below) reads qcow2 v2/v3 and writes a sparse dynamic VHDX or a RAW file; zero and
+unallocated clusters stay unallocated. The file is treated as untrusted: every offset, table and size is checked
+against the file length and fixed limits (cluster size 512 B–2 MiB, L1 table ≤ 64 MiB, virtual size ≤ 64 TiB),
+decompression is capped to one cluster, and malformed input gives an error, never a panic. Refused with a clear
+message: a **backing file** or **external data file** (following them could pull other files of the host into
+the disk – flatten with `qemu-img convert` first), **encryption**, extended L2 entries, an image marked corrupt
+and unknown incompatible feature bits. Compressed clusters (zlib/deflate) are supported; **zstd** clusters are
+reported as unsupported (no zstd crate in the tree). Internal snapshots are ignored (the active state is read).
+
+### Cloud images (`vc_core::cloudimg`)
+
+`virtualcraft-cli cloud list|download <id>|create <name> --image <id|file> …` and *File → New VM from cloud
+image …* in the GUI. The catalog (`CLOUD_IMAGES`: Ubuntu 24.04, Debian 13, Fedora 45) points at the
+distributions' own HTTPS servers; each image is verified against the SHA-256/512 checksum file the distribution
+publishes next to it (over the same TLS connection, no GPG check) before it is used. The file is cached in
+`<library>/CloudImages/` under a name that contains the start of the hash, so a changed upstream image is fetched
+again and a cached file is never trusted by name. Downloads resume (`.part`) and can be cancelled.
+
+Creating the VM imports the image to `disks/disk0.vhdx`, grows it to the requested size (cloud-init's
+`growpart`/`resize_rootfs` enlarge the root file system at the first boot) and attaches a NoCloud seed disc
+(`cloud/cidata.iso`, volume `CIDATA`) with user-data (host name, user with sudo, SSH keys, password **hash**
+`$6$…` – the plain password is never stored –, locale, time zone) and meta-data (`instance-id` = the VM's ID).
+`cloud/cloud-init.json` keeps the same settings (hash only) so clones can get their own seed. Cloud images have
+no desktop: by default the VM is headless with the serial console (`virtualcraft-cli console`) and an optional
+SSH port forward (`--ssh-port`).
+
+### Templates and linked clones (`vc_core::template`)
+
+*Make template* (`virtualcraft-cli template mark <vm>`) freezes a stopped VM with VHDX disks inside its bundle
+and no snapshots: it cannot be started, `VmBundle::save` rejects every change except name, description, group
+and tags, and its disk files are made read-only. `template.json` in the template records the VHDX identity
+(data-write GUID) of every base disk and the linked clones built on it.
+
+A **linked clone** (`template clone <template> <name>`, *Clone …* on a template; `clone --linked` of a template
+does the same) has differencing VHDX disks whose parent is the template's disk (absolute locator path, VHDX
+parent linkage GUID), so it is created instantly. It gets its own VM ID (the native backend derives the MAC
+address from it), fresh UEFI variables and a fresh TPM – the template's `nvram/` is never copied – and, for a
+template made from a cloud image, its own seed disc (new instance ID and host name; user, keys and password
+hash carry over). `vm.toml` of the clone has `[linked_base]` (template ID, name, folder). Port forwards are
+copied as they are: give simultaneously running clones different host ports. The guest's `/etc/machine-id` is
+part of the disk; run `cloud-init clean --machine-id` in the guest before marking a template.
+
+Protection of the base: while live clones exist, the template cannot be turned back (`template unmark`),
+removed or deleted – `remove` and the GUI list the clones and refuse –; a clone that was deleted by hand no
+longer counts. Starting a clone checks its chain first and reports a **missing** base (“was the template
+moved or deleted?”) or a **changed** one (VHDX parent linkage no longer matches) with the template's name and
+path. `template full <vm>` (*Make independent …*) copies the shared data into the clone's own files (snapshots
+of the clone stay valid) and releases the template. Packing a linked clone flattens its disks into the package
+(the clone stays as it is); a linked clone *with snapshots* is refused with a hint to make it independent first.
+Unpacking a package of a template with a new identity yields a normal VM.
+
+Fail-closed bookkeeping: `template.json` is changed under a lock file (`template.lock`), a new clone is recorded
+before it is usable (a crash leaves a record too many, never one too few), and the removal guard lives in
+`Library::remove` / `Library::remove_vm`, which the CLI, GUI and API (`ops::remove_vm`) all use; `vm.update` of a template accepts labels only, `vm.start` and snapshots return an error. A clone counts as gone only when
+that is certain (its parent folder is readable, not empty, and the bundle folder is missing, or the bundle opens and is another
+VM or no longer linked). A clone on an unplugged drive or offline share, or with a damaged `vm.toml`, is
+*unreachable* and keeps blocking; `template clones` marks it, and `template forget-clone <template> <id>` is the
+deliberate way to drop its record. A missing or damaged `template.json` is an error (nothing is deleted); `template
+rescan` rebuilds it from the disks and the clones registered in the library. A clone moved to another place is found
+through the library (it is registered there) and updates its record when it is started; one that was moved
+and never opened from the library cannot be known. Snapshots, disk tools, TPM conversion and every start refuse on a
+template; `start_noted` checks this before the automatic snapshot. Imported copies of a cloud-init VM (new ID, new
+MAC) get a new seed instance ID, as clones do, so the guest configures its network again.
+Cloud images: Alpine's `cloudinit` image (tiny-cloud) does not apply this seed (user, keys, disk growth), so it
+is not in the catalog.
+
+
 ### Encrypted TPM state
 
 The TPM state holds what the guest entrusts to its TPM: the hierarchy seeds, persistent keys, NV indices
@@ -777,12 +851,12 @@ can only read the repository and uses no secrets; actions are pinned to commits.
 Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF without SMM), KVM runs guests,
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
 (Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)),
-nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock.
+nested virtualization, guest clock after a restore, virtio-rng, pvpanic, virtio-vsock, cloud images, templates with linked clones.
 
 Next:
 
 1. In progress ([hardening-plan.md](hardening-plan.md)):
-   cloud images and templates, headless service; then fuzzing, a sandboxed VMM, large pages and CPU/disk limits
+   headless service; then fuzzing, a sandboxed VMM, large pages and CPU/disk limits
 2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
 3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
 4. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space

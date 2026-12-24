@@ -209,6 +209,12 @@ enum Command {
     /// Catalog of installation images (Fedora, Ubuntu, Debian, ...)
     #[command(subcommand)]
     Iso(IsoCommand),
+    /// Official cloud images: download and create VMs with cloud-init
+    #[command(subcommand)]
+    Cloud(CloudCommand),
+    /// Templates and linked clones: mark a stopped VM as a template, create clones that share its disks
+    #[command(subcommand)]
+    Template(TemplateCommand),
     /// Local API for scripts and tools (JSON-RPC over a named pipe or Unix socket)
     #[command(subcommand)]
     Api(api::ApiCommand),
@@ -478,6 +484,80 @@ enum IsoCommand {
 }
 
 #[derive(Subcommand)]
+enum TemplateCommand {
+    /// Marks a stopped VM as a template (it cannot be started or changed; its disks are write-protected)
+    Mark { vm: String },
+    /// Turns a template without clones back into a normal VM
+    Unmark { vm: String },
+    /// Creates a linked clone: differencing disks on the template's disks, with its own ID, MAC address, EFI variables and TPM
+    Clone {
+        template: String,
+        name: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Lists the linked clones of a template
+    Clones { template: String },
+    /// Turns a linked clone into an independent VM (copies the shared data into its disks)
+    Full { vm: String },
+    /// Drops the record of a clone that is gone for good (its drive is destroyed, ...). Unreachable clones keep protecting the template until then
+    ForgetClone { template: String, clone_id: String },
+    /// Rebuilds a lost or damaged template.json from the disks and the clones in the library
+    Rescan { template: String },
+}
+
+#[derive(Subcommand)]
+enum CloudCommand {
+    /// Lists the cloud images
+    List,
+    /// Downloads an image into <library>/CloudImages (resumable, checksum-verified)
+    Download { id: String },
+    /// Creates a VM from a cloud image: import, grow the disk, attach a cloud-init seed disc
+    Create {
+        name: String,
+        /// Catalog id (see `cloud list`; downloaded if needed) or a qcow2/raw/vhdx file
+        #[arg(long)]
+        image: String,
+        /// Virtual disk size, at least the image's size
+        #[arg(long, default_value = "20G")]
+        disk_size: String,
+        #[arg(long, default_value_t = 2)]
+        cpus: u32,
+        #[arg(long, default_value = "1G")]
+        memory: String,
+        /// Account created in the guest
+        #[arg(long, default_value = "user")]
+        user: String,
+        /// Password of the account (visible in the process list; stored only as a SHA-512 hash)
+        #[arg(long)]
+        password: Option<String>,
+        /// Ready-made `$6$` hash instead of --password
+        #[arg(long)]
+        password_hash: Option<String>,
+        /// SSH public key (the line itself or a .pub file); repeatable
+        #[arg(long = "ssh-key")]
+        ssh_keys: Vec<String>,
+        /// Host name (default: derived from the VM name)
+        #[arg(long)]
+        hostname: Option<String>,
+        /// e.g. de_DE.UTF-8
+        #[arg(long)]
+        locale: Option<String>,
+        /// e.g. Europe/Berlin
+        #[arg(long)]
+        time_zone: Option<String>,
+        /// Forward this host port to the guest's SSH port
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// Show a graphical console instead of serial only
+        #[arg(long)]
+        graphical: bool,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum DiskCommand {
     /// Creates a new disk and attaches it
     Add {
@@ -546,6 +626,14 @@ enum DiskCommand {
     },
     /// Merges a differencing chain into a standalone dynamic VHDX
     Flatten { source: PathBuf, output: PathBuf },
+    /// Imports a qcow2 image as a sparse VHDX or RAW file (backing files, external data and encryption are refused)
+    ImportQcow2 {
+        source: PathBuf,
+        output: PathBuf,
+        /// Write a RAW image instead of a VHDX
+        #[arg(long)]
+        raw: bool,
+    },
 }
 
 /// What a `disk` tool command works on.
@@ -906,6 +994,12 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(crash) = guestcrash::load(&b) {
                 println!("             {}", crash.describe());
             }
+            if c.template {
+                println!("Template:    yes ({} linked clone(s))", vc_core::template::clones(&b).map_or_else(|e| format!("list unavailable: {e}"), |c| c.len().to_string()));
+            }
+            if let Some(l) = &c.linked_base {
+                println!("Linked to:   template “{}” ({})", l.template_name, l.template_root.display());
+            }
             if let Some(s) = runtime::summary(&b) {
                 println!("Backend:     {} ({}), PID {}", s.backend.label(), s.accelerator, s.pid);
                 println!("Console:     {}", s.serial);
@@ -1239,6 +1333,12 @@ fn run(cli: Cli) -> Result<()> {
             DiskCommand::Convert { target, index, to, output } => {
                 disk_tool(&lib, &target, index, vc_core::disktools::DiskOp::Convert { to }, output)?
             }
+            DiskCommand::ImportQcow2 { source, output, raw } => {
+                let target = if raw { vc_disk::tools::ImportTarget::Raw } else { vc_disk::tools::ImportTarget::Vhdx };
+                vc_disk::tools::import_qcow2(&source, &output, target, &mut progress_printer("Importing"))?;
+                eprintln!();
+                println!("{} written.", output.display());
+            }
             DiskCommand::Flatten { source, output } => {
                 vc_disk::tools::flatten(&source, &output, &mut progress_printer("Flattening"))?;
                 eprintln!();
@@ -1436,6 +1536,118 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+
+        Command::Cloud(cmd) => {
+            let cache = vc_core::cloudimg::cache_dir(lib.base_dir());
+            match cmd {
+                CloudCommand::List => {
+                    println!("{:<14} {:<38} {:<10} {:>9}", "ID", "Name", "Version", "Size");
+                    for e in vc_core::cloudimg::CLOUD_IMAGES {
+                        println!("{:<14} {:<38} {:<10} {:>9}", e.id, e.name, e.version, format_size(e.size));
+                    }
+                }
+                CloudCommand::Download { id } => {
+                    let entry = vc_core::cloudimg::find(&id).with_context(|| format!("unknown image “{id}” – see `virtualcraft-cli cloud list`"))?;
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let path = vc_core::cloudimg::fetch(entry, &cache, &cancel, &mut progress_printer(entry.name))?;
+                    eprintln!();
+                    println!("{}", path.display());
+                }
+                CloudCommand::Create { name, image, disk_size, cpus, memory, user, password, password_hash, ssh_keys, hostname, locale, time_zone, ssh_port, graphical, dir } => {
+                    let source = match vc_core::cloudimg::find(&image) {
+                        Some(entry) => {
+                            let cancel = std::sync::atomic::AtomicBool::new(false);
+                            let p = vc_core::cloudimg::fetch(entry, &cache, &cancel, &mut progress_printer(entry.name))?;
+                            eprintln!();
+                            p
+                        }
+                        None => PathBuf::from(&image),
+                    };
+                    if !source.is_file() {
+                        bail!("“{image}” is neither a catalog id (see `cloud list`) nor an image file");
+                    }
+                    let mut keys = Vec::new();
+                    for k in &ssh_keys {
+                        let text = if Path::new(k).is_file() { std::fs::read_to_string(k)? } else { k.clone() };
+                        keys.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from));
+                    }
+                    let host = hostname.unwrap_or_else(|| vc_core::unattend::sanitize_computer_name(&name, 63));
+                    let mut cloud = vc_core::cloudimg::CloudInit::new(&user, password.as_deref(), keys, &host);
+                    if password_hash.is_some() {
+                        cloud.password_hash = password_hash;
+                    }
+                    cloud.locale = locale.unwrap_or_default();
+                    cloud.time_zone = time_zone;
+                    let req = vc_core::cloudimg::CloudVmRequest {
+                        name,
+                        dest_dir: dir.unwrap_or_else(|| lib.vm_dir()),
+                        cpus,
+                        memory_mib: parse_memory_mib(&memory)?,
+                        disk_bytes: parse_size(&disk_size).map_err(anyhow::Error::msg)?,
+                        cloud,
+                        ssh_host_port: ssh_port,
+                        image_label: vc_core::cloudimg::find(&image).map_or_else(|| image.clone(), |e| format!("{} {}", e.name, e.version)),
+                        headless: !graphical,
+                    };
+                    let bundle = vc_core::cloudimg::create_vm(&req, &source, &mut progress_printer("Importing"))?;
+                    eprintln!();
+                    lib.add(&bundle.root)?;
+                    println!("VM “{}” created: {}", bundle.config.name, bundle.root.display());
+                    println!("Start it with `virtualcraft-cli start \"{}\"`; the first boot configures it with cloud-init.", bundle.config.name);
+                }
+            }
+        }
+
+        Command::Template(cmd) => match cmd {
+            TemplateCommand::Mark { vm } => {
+                let mut b = lib.find(&vm)?;
+                vc_core::template::mark(&mut b)?;
+                println!("“{}” is now a template. Create clones with `virtualcraft-cli template clone \"{}\" <name>`.", b.config.name, b.config.name);
+            }
+            TemplateCommand::Unmark { vm } => {
+                let mut b = lib.find(&vm)?;
+                vc_core::template::unmark_in(&mut b, &lib.bundles())?;
+                println!("“{}” is a normal VM again.", b.config.name);
+            }
+            TemplateCommand::Clone { template, name, dir } => {
+                let t = lib.find(&template)?;
+                let dest = dir.unwrap_or_else(|| lib.vm_dir());
+                let c = vc_core::template::create_linked(&t, &name, &dest, &mut |_, _| {})?;
+                lib.add(&c.root)?;
+                println!("Linked clone “{}” created: {}", c.config.name, c.root.display());
+            }
+            TemplateCommand::Clones { template } => {
+                let t = lib.find(&template)?;
+                if !t.config.template {
+                    bail!("“{}” is not a template", t.config.name);
+                }
+                let list = vc_core::template::clones(&t)?;
+                if list.is_empty() {
+                    println!("No linked clones.");
+                }
+                for s in list {
+                    let note = s.unreachable.map(|w| format!("  [unreachable: {w}]")).unwrap_or_default();
+                    println!("{}  {}  {}{note}", &s.clone.vm.to_string()[..8], s.clone.name, s.clone.root.display());
+                }
+            }
+            TemplateCommand::ForgetClone { template, clone_id } => {
+                let t = lib.find(&template)?;
+                eprintln!("Warning: if this clone still exists somewhere (unplugged drive, offline share), the template is no longer protected against it.");
+                let c = vc_core::template::forget_clone(&t, &clone_id)?;
+                println!("Forgot the clone “{}” ({}).", c.name, c.root.display());
+            }
+            TemplateCommand::Rescan { template } => {
+                let mut t = lib.find(&template)?;
+                let n = vc_core::template::rescan(&mut t, &lib.bundles())?;
+                println!("Rebuilt the clone list of “{}” from the library: {n} clone(s). Clones outside the library are not recorded.", t.config.name);
+            }
+            TemplateCommand::Full { vm } => {
+                let mut b = lib.find(&vm)?;
+                vc_core::template::make_full(&mut b, &mut progress_printer("Copying"))?;
+                eprintln!();
+                println!("“{}” is an independent VM now.", b.config.name);
+            }
+        },
 
         Command::Api(cmd) => api::run(cmd)?,
 

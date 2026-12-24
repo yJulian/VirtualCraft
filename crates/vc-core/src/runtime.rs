@@ -184,6 +184,7 @@ impl Spawned {
 
 /// Spawns the VM process detached from the caller and waits for its monitor.
 pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
+    crate::template::check_startable(vm)?;
     if state(vm).is_active() {
         bail!("“{}” is already running", vm.config.name);
     }

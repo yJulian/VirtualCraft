@@ -425,3 +425,32 @@ fn without_a_secret_service_the_passphrase_remains() {
     assert_eq!(status(&vm).unwrap(), Status::Encrypted { passphrase: true, os_store: false });
     unlock(&vm, Some(PASS)).unwrap();
 }
+
+#[test]
+fn linked_clones_of_a_template_get_a_tpm_of_their_own() {
+    let (t, vm, _, _) = vm("tpl");
+    encrypt(&vm, PASS, false).unwrap();
+    // A template that arrived as a copy: its TPM key belongs to another VM ID.
+    let pkg = t.0.join("x.vcraft");
+    for s in snapshot::load(&vm).unwrap().snapshots {
+        snapshot::delete(&vm, s.id).unwrap();
+    }
+    pack(&vm, &pkg, &PackOptions::default(), &mut |_, _| {}).unwrap();
+    let mut tpl = unpack(&pkg, &t.0.join("copy"), true, &mut |_, _| {}).unwrap().bundle;
+    assert!(tpl.config.hardware.tpm_key_vm.is_some());
+    crate::template::mark(&mut tpl).unwrap();
+    // Encrypting or decrypting would change a template's TPM state.
+    assert!(decrypt(&tpl, Some(PASS)).is_err());
+
+    let c = crate::template::create_linked(&tpl, "Clone", &t.0.join("clones"), &mut |_, _| {}).unwrap();
+    assert_eq!(c.config.hardware.tpm_key_vm, None, "the clone must not claim the template's key");
+    assert!(!c.tpm_state_path().exists() && !key_path(&c).exists());
+    assert_eq!(status(&c).unwrap(), Status::Plain);
+    // Its start works: no key is needed for a plain, new TPM; it can be encrypted on its own.
+    assert!(key_for_start(&c, None).unwrap().is_none());
+    crate::template::check_startable(&c).unwrap();
+    encrypt(&c, OTHER, false).unwrap();
+    unlock(&c, Some(OTHER)).unwrap();
+    // The template's own state is untouched and still opens with its passphrase.
+    unlock(&tpl, Some(PASS)).unwrap();
+}

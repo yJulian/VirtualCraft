@@ -409,6 +409,22 @@ pub struct VmConfig {
     /// Automatic snapshots (before each start, periodically while running).
     #[serde(default, skip_serializing_if = "AutoSnapshot::is_default")]
     pub auto_snapshot: AutoSnapshot,
+    /// Template: stopped for good and immutable, linked clones build on its
+    /// disks (see [`crate::template`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub template: bool,
+    /// Set on a linked clone: the template whose disks it is built on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_base: Option<LinkedBase>,
+}
+
+/// Where a linked clone's base disks come from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LinkedBase {
+    pub template_id: Uuid,
+    pub template_name: String,
+    /// Bundle directory of the template (absolute).
+    pub template_root: PathBuf,
 }
 
 /// Remote access over VNC (native backend). The password is the VNC
@@ -677,6 +693,8 @@ impl VmConfig {
             tags: Vec::new(),
             startup: Startup::default(),
             auto_snapshot: AutoSnapshot::default(),
+            template: false,
+            linked_base: None,
         };
         if os == OsType::Windows {
             cfg.hardware.memory_mib = 4096;

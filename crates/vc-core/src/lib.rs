@@ -13,6 +13,7 @@ pub mod base64;
 pub mod backend;
 pub mod bundle;
 pub mod catalog;
+pub mod cloudimg;
 pub mod clone;
 pub mod config;
 pub mod disktools;
@@ -26,6 +27,8 @@ pub mod monitor;
 pub mod runtime;
 pub mod snapshot;
 pub mod stats;
+pub mod template;
+
 pub mod tpmkey;
 pub mod unattend;
 pub mod units;

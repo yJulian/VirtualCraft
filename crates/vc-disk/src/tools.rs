@@ -254,6 +254,46 @@ pub fn vhdx_to_raw(src: &Path, dst: &Path, progress: Progress) -> Result<()> {
     result.with_context(|| format!("write {}", dst.display()))
 }
 
+/// Target format of [`import_qcow2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportTarget {
+    Vhdx,
+    Raw,
+}
+
+/// Converts a qcow2 image (untrusted; see [`crate::qcow2`]) into a new image
+/// at `dst`, which must not exist. Zero clusters stay unallocated, so the
+/// result is sparse. `dst` is removed again when the import fails.
+pub fn import_qcow2(src: &Path, dst: &Path, target: ImportTarget, progress: Progress) -> Result<()> {
+    if dst.exists() {
+        bail!("{} already exists", dst.display());
+    }
+    let mut disk = crate::qcow2::Qcow2Disk::open(src)?;
+    match target {
+        ImportTarget::Vhdx => {
+            let t = Target { size: disk.size(), block_size: vhdx::DEFAULT_BLOCK_SIZE, logical_sector: 512, physical_sector: 4096 };
+            copy_to_dynamic(&mut disk, &t, dst, progress)
+        }
+        ImportTarget::Raw => {
+            let mut out = OpenOptions::new().write(true).create_new(true).open(dst).with_context(|| format!("create {}", dst.display()))?;
+            let result: Result<()> = (|| {
+                out.set_len(disk.size())?;
+                for_each_data_chunk(&mut disk, 4 * MB, progress, |off, data| {
+                    out.seek(SeekFrom::Start(off))?;
+                    out.write_all(data).with_context(|| format!("write at offset {off:#x}"))
+                })?;
+                out.sync_all()?;
+                Ok(())
+            })();
+            if result.is_err() {
+                drop(out);
+                let _ = std::fs::remove_file(dst);
+            }
+            result.with_context(|| format!("write {}", dst.display()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,6 +2,7 @@
 //!
 //! * [`raw::RawDisk`] – flat images (`.img`, `.raw`)
 //! * [`vhdx::VhdxDisk`] – Hyper-V VHDX (fixed, dynamic and differencing disks)
+//! * [`qcow2::Qcow2Disk`] – read-only qcow2 reader for imports
 
 use std::path::Path;
 
@@ -9,6 +10,7 @@ use anyhow::{bail, Result};
 
 pub mod copy;
 pub mod crc32c;
+pub mod qcow2;
 pub mod raw;
 mod sparse;
 pub mod tools;
