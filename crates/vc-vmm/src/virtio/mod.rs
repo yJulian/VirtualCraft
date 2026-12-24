@@ -4,6 +4,9 @@ pub mod balloon;
 pub mod blk;
 pub mod fs;
 pub mod net;
+pub mod rng;
+#[cfg(test)]
+mod test_queue;
 
 use std::sync::{Arc, Mutex};
 

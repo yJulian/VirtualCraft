@@ -57,6 +57,7 @@ use crate::virtio::balloon::{Balloon, BalloonHandle};
 use crate::virtio::blk::Block;
 use crate::virtio::fs::Fs;
 use crate::virtio::net::{Net, RxQueue};
+use crate::virtio::rng::Rng;
 use crate::virtio::VirtioPci;
 
 /// Framebuffer location for direct kernel boot (mapped as RAM).
@@ -149,6 +150,8 @@ pub struct VmSpec {
     pub shares: Vec<ShareSpec>,
     /// virtio-balloon; the flag turns free page reporting on.
     pub balloon: Option<bool>,
+    /// virtio-rng fed by the host's random source.
+    pub rng: bool,
     /// Hyper-V enlightenments (paravirtual clock, timers, APIC assist) where
     /// the hypervisor offers them; see [`hv::hyperv`].
     pub enlightenments: bool,
@@ -236,6 +239,11 @@ const SLOT_AHCI: u8 = 0x1F;
 const SLOT_XHCI: u8 = 0x16;
 /// virtio-balloon, just below the xHCI controller.
 pub(crate) const SLOT_BALLOON: u8 = 0x15;
+/// virtio-rng. The device numbers are all spoken for (disks and shared
+/// folders grow into the range below the balloon), so the small devices are
+/// further functions of the PIIX3, which every VM has as 00:01.0: they exist
+/// without the balloon or any other device and move nothing.
+pub(crate) const DEVFN_RNG: u8 = (1 << 3) | 4;
 /// NVMe controllers occupy the slots below the AHCI function.
 const SLOT_FIRST_NVME: u8 = 0x18;
 const MAX_NVME: usize = (SLOT_AHCI - SLOT_FIRST_NVME) as usize;
@@ -675,6 +683,17 @@ impl Vm {
                 bus.add_pio(ctl, 1, Arc::new(Mutex::new(IdePort::new(ide.clone(), channel, true))));
             }
             slots.push(PciSlot { devfn: (1 << 3) | 1, dev: ide });
+        }
+        // Last, so that the resources assigned for a direct kernel boot stay
+        // where they were without these devices.
+        if spec.rng {
+            let transport = VirtioPci::new(
+                Box::new(Rng::default()),
+                mem.clone(),
+                hv.clone(),
+                Some((ioapic.clone(), pci::intx_gsi(DEVFN_RNG >> 3, 0))),
+            );
+            slots.push(PciSlot { devfn: DEVFN_RNG, dev: Arc::new(Mutex::new(transport)) });
         }
         let pci_bus = PciBus::new(slots);
         bus.add_pio(pci::CONFIG_ADDRESS_PORT, 8, Arc::new(Mutex::new(PciConfigPorts::new(

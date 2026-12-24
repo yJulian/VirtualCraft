@@ -365,6 +365,12 @@ impl SettingsEditor {
                     );
                     ui.checkbox(&mut c.hardware.enlightenments, "Hyper-V enlightenments (native backend; recommended for Windows)");
                     ui.end_row();
+                    ui.label("Random numbers").on_hover_text(
+                        "virtio-rng: random bytes of the host for the guest, so it has good random numbers right after booting. \
+                         Linux has the driver built in; Windows needs viorng from virtio-win and ignores the device without it.",
+                    );
+                    ui.checkbox(&mut c.hardware.rng, "Random number generator fed by the host (native backend)");
+                    ui.end_row();
                     ui.label("Sound");
                     ui.checkbox(&mut c.hardware.audio, "Intel HD Audio, output (native backend)");
                     ui.end_row();

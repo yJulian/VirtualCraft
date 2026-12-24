@@ -127,6 +127,20 @@ impl DiskImage for DiskSlot {
     }
 }
 
+/// Devices that a VM may have although the saved state does not know them:
+/// the guest never saw them and looks for them at its next boot. (The other
+/// way round, a missing device, is a hardware change.)
+fn may_be_added(device: &str) -> bool {
+    use crate::vm::{DEVFN_RNG, SLOT_BALLOON};
+    [SLOT_BALLOON << 3, DEVFN_RNG].iter().any(|devfn| device == format!("pci:{devfn:x}"))
+}
+
+/// Takes such devices out of the description of this machine.
+fn forget_added_devices(saved: &Value, now: &mut Value) {
+    let (Some(old), Some(devices)) = (saved["devices"].as_array(), now["devices"].as_array_mut()) else { return };
+    devices.retain(|n| old.contains(n) || !n.as_str().is_some_and(may_be_added));
+}
+
 impl Vm {
     /// Description of the machine a state belongs to: CPUs, memory layout
     /// and the device state sections.
@@ -221,10 +235,7 @@ impl Vm {
     pub fn restore_state(&self, path: &Path) -> Result<()> {
         let s = &self.shared;
         let mut r = StateReader::open(path)?;
-        // A balloon added after the snapshot was taken is harmless: the guest
-        // never saw it. The other way round is a hardware change.
         let mut now = self.machine();
-        let balloon = format!("pci:{:x}", crate::vm::SLOT_BALLOON << 3);
         let mut saved = r.json("machine")?;
         if saved.get("hypervisor").is_none() {
             // States from before the hypervisor abstraction are all WHPX.
@@ -253,11 +264,7 @@ impl Vm {
                 o.remove("cpu");
             }
         }
-        if let Some(devices) = now["devices"].as_array_mut() {
-            if saved["devices"].as_array().is_some_and(|d| !d.iter().any(|n| n == &balloon)) {
-                devices.retain(|n| n != &balloon);
-            }
-        }
+        forget_added_devices(&saved, &mut now);
         if saved != now {
             bail!("the saved state belongs to a different hardware configuration");
         }
@@ -288,10 +295,13 @@ impl Vm {
         if let Some(pci) = s.bus.pci() {
             for slot in pci.slots() {
                 let name = format!("pci:{:x}", slot.devfn);
-                if !r.has(&name) {
-                    continue; // balloon added since the snapshot
-                }
                 let mut d = slot.dev.lock().unwrap();
+                if !r.has(&name) {
+                    // Added since the snapshot (see `forget_added_devices`):
+                    // it must not decode addresses the guest uses otherwise.
+                    d.config_mut().set_u16(0x04, 0);
+                    continue;
+                }
                 if r.has(&format!("{name}:data")) {
                     d.restore_blob(&r.bytes(&format!("{name}:data"))?).with_context(|| name.clone())?;
                 }
@@ -359,6 +369,25 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn states_from_before_a_device_still_fit() {
+        let saved = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20"] });
+        let mut now = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20", "pci:a8", "pci:c"] });
+        forget_added_devices(&saved, &mut now);
+        assert_eq!(saved, now);
+        // Known to the state: compared as before.
+        let with_rng = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:c"] });
+        let mut same = with_rng.clone();
+        forget_added_devices(&with_rng, &mut same);
+        assert_eq!(with_rng, same);
+        let mut without = json!({ "cpus": 2, "devices": ["pio:70", "pci:0"] });
+        forget_added_devices(&with_rng, &mut without);
+        assert_ne!(with_rng, without, "a device the guest uses is gone");
+        let mut disk = json!({ "cpus": 2, "devices": ["pio:70", "pci:0", "pci:20", "pci:28"] });
+        forget_added_devices(&saved, &mut disk);
+        assert_ne!(saved, disk, "another disk is a hardware change");
+    }
 
     #[test]
     fn saved_cpu_defaults_to_host_for_old_states() {

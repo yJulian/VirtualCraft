@@ -786,6 +786,10 @@ pub struct Hardware {
     /// Lower limit of automatic ballooning in MiB; 0 = a quarter of the RAM, at least 1 GiB.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub balloon_min_mib: u32,
+    /// virtio-rng (native VMM): random bytes of the host for the guest. Off for
+    /// VMs saved before it existed, on for new ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rng: bool,
     /// Hyper-V enlightenments for the guest (native VMM): reference TSC page,
     /// synthetic timers, APIC assist, PV spinlocks/TLB flush/IPI. On for new
     /// Windows VMs; Linux guests then see Hyper-V instead of VMware.
@@ -828,6 +832,7 @@ impl Default for Hardware {
             free_page_reporting: true,
             balloon_auto: false,
             balloon_min_mib: 0,
+            rng: true,
             enlightenments: false,
         }
     }
@@ -1069,6 +1074,15 @@ mod tests {
         assert!(CpuPinning::Auto.validate(8, 8).is_ok());
         assert!(CpuPinning::Auto.validate(9, 8).is_err());
         assert!(CpuPinning::Off.validate(300, 1).is_ok());
+    }
+
+    #[test]
+    fn rng_is_on_for_new_vms_and_off_for_older_files() {
+        let new = VmConfig::new("L", OsType::Linux);
+        let text = toml::to_string_pretty(&new).unwrap();
+        assert!(new.hardware.rng && text.contains("rng = true"));
+        let old: VmConfig = toml::from_str(&text.replace("rng = true\n", "")).unwrap();
+        assert!(!old.hardware.rng);
     }
 
     #[test]

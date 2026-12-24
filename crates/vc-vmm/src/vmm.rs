@@ -306,6 +306,7 @@ fn build_spec(bundle: &VmBundle, sink: crate::devices::serial::SerialSink) -> Re
         cpu_pinning: crate::pinning::plan(&cfg.hardware.cpu_pinning, cfg.hardware.cpus.max(1))?,
         usb_xhci: cfg.hardware.usb_xhci || !cfg.usb.is_empty(),
         balloon: cfg.hardware.balloon.then_some(cfg.hardware.free_page_reporting),
+        rng: cfg.hardware.rng,
         windows_guest: cfg.os == OsType::Windows,
         uuid: *cfg.id.as_bytes(),
         cpus: cfg.hardware.cpus.max(1),

@@ -14,6 +14,7 @@ the development tools. For an overview see the [README](../README.md).
   - [Native VMM (vc-vmm)](#native-vmm-vc-vmm)
     - [Internal and host-only networks](#internal-and-host-only-networks)
     - [Guest clock after a restore or a pause](#guest-clock-after-a-restore-or-a-pause)
+    - [Random numbers (virtio-rng)](#random-numbers-virtio-rng)
   - [Hypervisor layer (`vc_vmm::hv`)](#hypervisor-layer-vc_vmmhv)
     - [Hyper-V enlightenments (`hv::hyperv`)](#hyper-v-enlightenments-hvhyperv)
     - [CPU models and vCPU pinning](#cpu-models-and-vcpu-pinning-hvcpumodel-pinning)
@@ -231,6 +232,18 @@ TSC-based guest is right after resuming, with or without tools; the price is tha
 the pause, as after a stall of a real machine. (Stopping it as well would leave every guest without tools behind
 by the length of each pause and each automatic snapshot.) After resuming the tools get `Time_Synchronize 0`
 for guests that count timer interrupts: it only sets a clock forward that is more than 0.1 s behind.
+
+#### Random numbers (virtio-rng)
+
+`virtio/rng.rs` answers a guest's requests from the host's random source (`BCryptGenRandom`/`getrandom`), at most
+64 KiB per request. Linux has the driver built in and feeds its entropy pool with it (`/dev/hwrng`); Windows needs
+`viorng` from virtio-win and otherwise shows a PCI device without a driver. On for new VMs, off for VMs saved
+before the device existed: `[hardware] rng`, `virtualcraft-cli set <vm> --rng on|off`, Settings > Hardware.
+
+The device is function 4 of the PIIX3 (00:01.4), because the 32 device numbers are all assigned; no other device
+moves. Turning it on does not invalidate a live snapshot taken without it: the resumed guest does not see the
+device until it reboots (`vmstate::may_be_added`, as for the balloon). Removing a device the snapshot has is a
+hardware change.
 
 ### Hypervisor layer (`vc_vmm::hv`)
 
