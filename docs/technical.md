@@ -526,17 +526,22 @@ Measured on KVM (WSL2, itself nested; 2 vCPUs, 2 GiB, 5 runs each, medians):
 | Random reads in 1 GiB | 181 ns | 184 ns |
 | Memory of the VM process, idle / 1 GiB in use / freed again | 167 / 1242 / 173 MiB | 174 / 1240 / 176 MiB |
 
-@FRAG@
+First use of memory gets much faster, random access here does not. `off` stays the default because memory that the guest
+gives back in pieces does not stay returned: `khugepaged` joins the 4 KiB pages to large ones again and fills the
+holes (`max_ptes_none`, 511 of 512 pages by default). A guest with 1 GiB freed in 64 KiB pieces and a balloon of 436 MiB
+took 750 MiB of the host at first, with either setting; with large pages it was 850 MiB after 4 minutes and 1184 MiB
+after 15, without them still 750 (one run). Whole free areas (free page reporting) stay returned.
 
 Windows has no large pages here. `MEM_LARGE_PAGES` needs the privilege "Lock pages in memory", which accounts lack
 by default and which the sandbox takes from the VM process; such memory could be neither paged out nor given back by the
 balloon. `auto` therefore uses 4 KiB pages and `require` says why it cannot start.
 
-* Tested on an i7-1360P. Two busy vCPUs used 1.00 and 0.20 host CPUs at 50 % and 10 % on WHPX; 24 MiB took 2.9 s
-  at 8 MiB/s on virtio, NVMe, SATA and IDE.
+* Tested on an i7-1360P. Two busy vCPUs used 1.00 and 0.20 host CPUs at 50 % and 10 % on WHPX, 1.00 and 0.21
+  on KVM; 24 MiB took 2.9 s at 8 MiB/s on virtio, NVMe, SATA and IDE.
 * Not tested: Windows guests with any of these settings, KVM and large pages on bare metal.
 * Known limits: a RAW image on a file system that cannot punch holes writes zeros for a discard, which the limit
-  counts as one operation.
+  counts as one operation. A low IOPS limit slows down virtio disks most: Linux sends them buffered writes as
+  single 4 KiB requests, because the device does not offer `VIRTIO_BLK_F_SEG_MAX`.
 
 ### Linux hosts (KVM) – experimental
 
