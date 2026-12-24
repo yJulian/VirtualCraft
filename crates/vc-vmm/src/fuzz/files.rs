@@ -250,9 +250,19 @@ pub fn guest_rpc(data: &[u8]) {
     let _ = crate::dndcp::decode_clipboard(data);
 }
 
-/// A VM state file: sections of JSON, bytes and sparse pages.
+/// The key and snapshot of all encrypted states here.
+fn state_access() -> (vc_tpm::StateKey, vc_core::Uuid) {
+    (vc_tpm::StateKey::from_parts([1; 16], [2; 16], zeroize::Zeroizing::new([3; 32])), vc_core::Uuid::from_bytes([4; 16]))
+}
+
+/// A VM state file: sections of JSON, bytes and sparse pages. The input is
+/// tried as it is, plain or encrypted, and as the content of an encrypted
+/// file with valid checksums, which mutations hardly ever have.
 pub fn state_file(data: &[u8]) {
     use crate::state::StateReader;
+    use std::io::Write;
+    use vc_core::tpmkey::StateAccess;
+    use vc_tpm::statefile::{self, SealedWriter};
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let dir = DIR.get_or_init(|| {
         let d = std::env::temp_dir().join(format!("vc-fuzz-{}-state", std::process::id()));
@@ -263,7 +273,27 @@ pub fn state_file(data: &[u8]) {
     if std::fs::write(&path, data).is_err() {
         return;
     }
-    if let Ok(mut r) = StateReader::open(&path) {
+    let (key, id) = state_access();
+    let access = StateAccess::sealed(key.clone(), id);
+    let mut readers = Vec::from_iter(StateReader::open(&path));
+    readers.extend(StateReader::open_with(&path, &access));
+    let _ = crate::vmstate::SavedCpu::read(&path);
+    let inner = dir.join("inner.vmstate");
+    if let Ok(mut w) = SealedWriter::create(&inner, &key, id.into_bytes(), &serde_json::Value::Null) {
+        let mut cur = Cur::new(data);
+        // Only sometimes: a patch in the wrong place makes all of it invalid.
+        for _ in 0..cur.u8().saturating_sub(253) {
+            w.patch(cur.below(data.len() + 9) as u64, cur.u32().into());
+        }
+        if w.write_all(data).is_ok() && w.finish().is_ok() {
+            readers.extend(StateReader::open_with(&inner, &access));
+        }
+    }
+    let converted = dir.join("converted.vmstate");
+    let _ = statefile::seal_file(&path, &converted, &key, id.into_bytes());
+    let _ = statefile::unseal_file(&path, &converted, &key, id.into_bytes());
+    for r in &mut readers {
+        let _ = r.verify(false);
         for name in ["machine", "devices", "cpu", "vcpu0", "ram:0", "pci", "svga"] {
             if r.has(name) {
                 let _ = r.json(name);
@@ -284,15 +314,24 @@ pub fn state_file(data: &[u8]) {
             }
         }
     }
-    let _ = std::fs::remove_file(&path);
+    drop(readers);
+    for file in [path, inner, converted] {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
-/// A valid state file to start from.
-pub fn state_seed() -> Vec<u8> {
+/// A valid state file to start from, plain or encrypted.
+pub fn state_seed(sealed: bool) -> Vec<u8> {
     use crate::state::StateWriter;
     let path = std::env::temp_dir().join(format!("vc-fuzz-{}-stateseed.vmstate", std::process::id()));
-    let mut w = StateWriter::create(&path).unwrap();
-    w.json("machine", &serde_json::json!({"hypervisor": "WHPX", "devices": [1, 2]})).unwrap();
+    let machine = serde_json::json!({"hypervisor": "WHPX", "devices": [1, 2]});
+    let (key, id) = state_access();
+    let mut w = if sealed {
+        StateWriter::create_sealed(&path, &key, id.into_bytes(), &machine).unwrap()
+    } else {
+        StateWriter::create(&path).unwrap()
+    };
+    w.json("machine", &machine).unwrap();
     w.bytes("devices", &[1, 2, 3, 4]).unwrap();
     w.pages("ram:0", 1 << 20, |off, buf| {
         buf.fill(if off == 8192 { 7 } else { 0 });

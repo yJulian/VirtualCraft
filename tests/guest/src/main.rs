@@ -48,6 +48,9 @@ struct Args {
     /// Run the fio disk benchmark instead of the tests (needs internet access)
     #[arg(long)]
     bench: bool,
+    /// Time this many live snapshots and restores of 2 GiB of random memory instead of the tests
+    #[arg(long, value_name = "ROUNDS", conflicts_with = "bench", value_parser = clap::value_parser!(u32).range(1..=20))]
+    bench_snapshot: Option<u32>,
 }
 
 fn main() -> ExitCode {
@@ -104,7 +107,7 @@ fn run(args: Args) -> Result<u8> {
 fn run_in(args: &Args, selected: &[&cases::Case], host: Host, logs: &Path, cache: &Path) -> Result<u8> {
     let caps = host.capabilities()?;
     if let Some(why) = &caps.unavailable {
-        for case in selected.iter().filter(|_| !args.bench) {
+        for case in selected.iter().filter(|_| !args.bench && args.bench_snapshot.is_none()) {
             println!("{:<16} SKIPPED", case.name);
         }
         println!("\nNothing was tested, no usable hypervisor: {why}");
@@ -113,8 +116,11 @@ fn run_in(args: &Args, selected: &[&cases::Case], host: Host, logs: &Path, cache
     println!("{}, logs in {}", caps.summary, logs.display());
     let images = image::prepare(cache, &host.home)?;
     let env = Env { host: &host, caps: &caps, images: &images };
-    if args.bench {
-        let result = cases::benchmark(&env);
+    if args.bench || args.bench_snapshot.is_some() {
+        let result = match args.bench_snapshot {
+            Some(rounds) => cases::snapshot_benchmark(&env, rounds as usize),
+            None => cases::benchmark(&env),
+        };
         let report = host.clean_up(&logs_of(logs, "bench")?)?;
         return result.map(|_| 0).inspect_err(|_| print!("{report}"));
     }

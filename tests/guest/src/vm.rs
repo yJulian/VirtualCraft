@@ -109,13 +109,28 @@ impl Host {
     /// pipe: a started VMM may hold on to its launcher's handles, and a pipe
     /// would then not end before the VM does.
     pub fn cli_within<S: AsRef<OsStr>>(&self, limit: Duration, args: impl IntoIterator<Item = S>) -> Result<String> {
+        self.cli_with_input(limit, args, "")
+    }
+
+    /// [`Host::cli_within`] with something on standard input.
+    pub fn cli_with_input<S: AsRef<OsStr>>(
+        &self,
+        limit: Duration,
+        args: impl IntoIterator<Item = S>,
+        input: &str,
+    ) -> Result<String> {
         let mut cmd = Command::new(&self.cli);
-        cmd.args(args).env("VIRTUALCRAFT_HOME", &self.home).stdin(Stdio::null());
+        cmd.args(args).env("VIRTUALCRAFT_HOME", &self.home);
+        cmd.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() });
         let shown = format!("{:?}", cmd.get_args().collect::<Vec<_>>());
         let log = self.home.join(format!("cli-{}.log", self.calls.fetch_add(1, Ordering::Relaxed)));
         let out = File::create(&log)?;
         cmd.stdout(out.try_clone()?).stderr(out);
         let mut child = cmd.spawn().with_context(|| format!("start {}", self.cli.display()))?;
+        if let Some(mut pipe) = child.stdin.take() {
+            // A command that failed already says why below.
+            let _ = pipe.write_all(input.as_bytes());
+        }
         let status = match poll(self.limit(limit), || Ok(child.try_wait()?)) {
             Ok(Some(status)) => status,
             other => {
@@ -159,7 +174,7 @@ impl Host {
         all.extend(args);
         self.cli(&all)?;
         let bundle = self.bundles().into_iter().find(|b| b.config.name == name).context("the new VM is not in the library")?;
-        Ok(Vm { host: self, name: name.into(), bundle, boot, pid: 0, tty: None, pos: 0, commands: 0 })
+        Ok(Vm { host: self, name: name.into(), bundle, boot, passphrase: None, pid: 0, tty: None, pos: 0, commands: 0 })
     }
 
     /// Copies the logs of all VMs to `dir` and removes the VMs. Returns the
@@ -256,6 +271,8 @@ pub struct Vm<'a> {
     pub name: String,
     pub bundle: VmBundle,
     boot: Boot,
+    /// Of the encrypted TPM state.
+    pub passphrase: Option<&'static str>,
     pid: u32,
     tty: Option<TcpStream>,
     /// How far the serial log has been read; it is appended to at each start.
@@ -269,6 +286,12 @@ impl Vm<'_> {
         self.host.cli(["set", &self.name].iter().chain(args)).map(drop)
     }
 
+    /// A command that reads the TPM passphrase and may convert or check
+    /// live snapshots.
+    pub fn tpm(&self, args: &[&str], passphrase: &str) -> Result<String> {
+        self.host.cli_with_input(Duration::from_secs(180), args, &format!("{passphrase}\n"))
+    }
+
     /// Changes settings the CLI has no option for.
     pub fn configure(&mut self, change: impl FnOnce(&mut vc_core::VmConfig)) -> Result<()> {
         self.bundle = VmBundle::open(&self.bundle.root)?;
@@ -278,7 +301,10 @@ impl Vm<'_> {
 
     pub fn start(&mut self) -> Result<()> {
         self.pos = fs::metadata(runtime::serial_log_path(&self.bundle)).map_or(0, |m| m.len());
-        self.host.cli(["start", &self.name])?;
+        match self.passphrase {
+            Some(p) => self.tpm(&["start", &self.name, "--passphrase-stdin"], p)?,
+            None => self.host.cli(["start", &self.name])?,
+        };
         let info = runtime::load(&self.bundle).context("a started VM has no runtime file")?;
         self.pid = info.pid;
         // The monitor answers before the machine is built or restored; console

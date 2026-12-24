@@ -29,7 +29,7 @@ pub type Target = (&'static str, fn(&[u8]));
 /// Valid inputs of formats a mutator cannot invent.
 pub fn seeds(target: &str) -> Vec<Vec<u8>> {
     match target {
-        "state-file" => vec![files::state_seed()],
+        "state-file" => vec![files::state_seed(false), files::state_seed(true)],
         "vnc" => vec![vnc::seed()],
         "broker" => vec![broker::seed()],
         _ => Vec::new(),

@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use vc_core::control::{AuthError, Channel};
@@ -59,6 +59,7 @@ pub const CASES: &[Case] = &[
     case("control", "monitor, session and console take nobody without the VM's key: host programs, its guest, other guests", control),
     case("snapshot", "live snapshot round trip: RAM, processes, disk", |e| snapshot(e, false)),
     enlightened("snapshot+hv", |e| snapshot(e, true)),
+    case("snapshot-crypt", "encrypted VM: no guest memory readable in its files, conversion, restore, damaged and replaced states", encrypted_snapshot),
     case("cpu-limit", "CPU limit: slower as asked, changed while running, guest healthy, snapshot and power-off stay prompt", cpu_limit),
     case("disk-limit", "disk limits on virtio, NVMe, SATA and IDE; a snapshot does not wait for the queue or lose it", disk_limit),
     case("large-pages", "large pages: visible fallback, require, balloon, free page reporting, snapshot", large_pages),
@@ -405,6 +406,182 @@ fn snapshot(e: &Env, hv: bool) -> Result<Outcome> {
     vm.sh("a=$(cat /tmp/count); sleep 4; test $(cat /tmp/count) -gt $a").context("the background process stopped")?;
     check_hypervisor(&mut vm, hv)?;
     power_off(&mut vm)
+}
+
+/// The files of the VM that contain `text`.
+fn files_with(vm: &Vm, text: &str) -> Result<Vec<PathBuf>> {
+    fn walk(dir: &std::path::Path, text: &[u8], out: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                walk(&entry.path(), text, out)?;
+                continue;
+            }
+            // Empty, and held by the running VM.
+            if entry.path().extension().is_some_and(|e| e == "lock") {
+                continue;
+            }
+            let mut f = std::fs::File::open(entry.path()).with_context(|| format!("read {}", entry.path().display()))?;
+            // Overlapping pieces, so that none cuts the text in two.
+            let mut buf = Vec::new();
+            loop {
+                let n = (&mut f).take(4 << 20).read_to_end(&mut buf)?;
+                if n > 0 && buf.windows(text.len()).any(|w| w == text) {
+                    out.push(entry.path());
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                buf.drain(..buf.len().saturating_sub(text.len()));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(&vm.bundle.root, text.as_bytes(), &mut out)?;
+    Ok(out)
+}
+
+/// A VM with an encrypted TPM state: its live snapshots are too.
+fn encrypted_snapshot(e: &Env) -> Result<Outcome> {
+    const PASS: &str = "fake guest test passphrase";
+    let snapshot = |args: &[&str]| e.host.cli_within(Duration::from_secs(180), ["snapshot"].iter().chain(args));
+    let mut vm = e.host.direct_vm(e.images, "crypt", &["--cpus", "2", "--disk-size", "64M", "--tpm"])?;
+    vm.boot()?;
+    // The guest puts the marker together itself: what goes over the console,
+    // and into its log in the bundle, is something else.
+    let id = vc_core::Uuid::new_v4().simple().to_string();
+    let marker = format!("vcmarker{}", id.replace(|c: char| c.is_ascii_digit(), "x").to_uppercase());
+    let typed = marker.to_lowercase();
+    let make = format!("echo {} | tr a-z A-Z | sed s/VCMARKER/vcmarker/", typed);
+    vm.sh(&format!("m=$({make}); for i in $(seq 1 2000); do echo $m; done > /tmp/marker; dd if=/dev/urandom of=/tmp/ram bs=1M count=64 2>/dev/null"))?;
+    const RAM: &str = "cat /tmp/marker /tmp/ram | sha256sum | cut -c1-64";
+    let ram = vm.sh(RAM)?;
+    vm.sh("(n=0; while :; do n=$((n+1)); echo $n > /tmp/count; sleep 1; done) >/dev/null 2>&1 & true")?;
+    let goes_on = |vm: &mut Vm, what: &str| -> Result<()> {
+        ensure!(vm.process_log().contains("Resumed from snapshot state"), "{what}: the VM did not resume:\n{}", vm.process_log());
+        ensure!(vm.sh(RAM)? == ram, "{what}: guest memory differs");
+        vm.sh("a=$(cat /tmp/count); sleep 3; test $(cat /tmp/count) -gt $a").with_context(|| format!("{what}: the background process stopped"))?;
+        Ok(())
+    };
+
+    // Without encryption the search finds the marker, in the state file.
+    snapshot(&["create", "crypt", "plain"])?;
+    vm.kill()?;
+    let found = files_with(&vm, &marker)?;
+    ensure!(
+        found.len() == 1 && found[0].extension().is_some_and(|e| e == "vmstate"),
+        "the marker was expected in the machine state, but is in {found:?}"
+    );
+
+    // Encryption converts that snapshot.
+    let out = vm.tpm(&["tpm", "encrypt", "crypt", "--no-account", "--passphrase-stdin"], PASS)?;
+    ensure!(!out.contains("Not encrypted"), "not everything was encrypted:\n{out}");
+    vm.passphrase = Some(PASS);
+    ensure!(files_with(&vm, &marker)?.is_empty(), "guest memory is readable after the conversion");
+    snapshot(&["restore", "crypt", "plain"])?;
+    vm.start()?;
+    goes_on(&mut vm, "converted snapshot")?;
+
+    // One made with encryption, by the VM process.
+    snapshot(&["create", "crypt", "sealed"])?;
+    vm.sh("true").context("the VM has to go on after the snapshot")?;
+    let found = files_with(&vm, &marker)?;
+    ensure!(found.is_empty(), "guest memory is readable in {found:?}");
+    vm.kill()?;
+    snapshot(&["restore", "crypt", "sealed"])?;
+    vm.start()?;
+    goes_on(&mut vm, "encrypted snapshot")?;
+    vm.kill()?;
+
+    // Damaged in the middle: the VM does not start, and nothing is lost.
+    snapshot(&["restore", "crypt", "sealed"])?;
+    let pending = vc_core::snapshot::pending_resume_state(&vm.bundle)?.context("nothing to resume")?;
+    let good = std::fs::read(&pending.path)?;
+    let mut bad = good.clone();
+    bad[good.len() / 2] ^= 1;
+    let sealed_tpm = std::fs::read(vm.bundle.tpm_state_path())?;
+    let plain = vc_core::snapshot::load(&vm.bundle)?.find("plain")?.state.clone().map(|p| vm.bundle.resolve(&p)).context("no state")?;
+    for (what, data, says) in [
+        ("changed", bad, "damaged"),
+        ("cut off", good[..good.len() - (1 << 20) - 16].to_vec(), "damaged"),
+        ("of another snapshot", std::fs::read(plain)?, "another snapshot"),
+    ] {
+        std::fs::write(&pending.path, data)?;
+        let error = match vm.start() {
+            Ok(()) => bail!("{what}: the VM started"),
+            Err(e) => format!("{e:#}"),
+        };
+        ensure!(error.contains("cannot be used") && error.contains(says), "{what}: unclear error: {error}");
+        ensure!(vc_core::snapshot::pending_resume_state(&vm.bundle)?.as_ref() == Some(&pending), "{what}: the VM forgot its state");
+        ensure!(std::fs::read(vm.bundle.tpm_state_path())? == sealed_tpm, "{what}: the TPM state changed");
+    }
+    std::fs::write(&pending.path, good)?;
+    vm.start().context("with the good state again")?;
+    goes_on(&mut vm, "after the damage was repaired")?;
+
+    // What a shutdown of the host saves.
+    let info = vc_core::runtime::load(&vm.bundle).context("no runtime file")?;
+    let mut monitor = Monitor::connect(&info, Channel::Monitor, Duration::from_secs(5))?;
+    monitor.set_timeout(Duration::from_secs(120))?;
+    monitor.execute("vc-host-shutdown", Some(serde_json::json!({ "action": "save" })))?;
+    vm.wait_exit()?;
+    ensure!(files_with(&vm, &marker)?.is_empty(), "guest memory is readable after saving at host shutdown");
+
+    // And back: the pending state is a plain one that still works.
+    vm.tpm(&["tpm", "decrypt", "crypt", "--passphrase-stdin"], PASS)?;
+    vm.passphrase = None;
+    ensure!(files_with(&vm, &marker)?.len() == 3, "three states should be plain again");
+    vm.start()?;
+    goes_on(&mut vm, "decrypted state")?;
+    vm.kill()?;
+    Ok(Passed)
+}
+
+/// Times live snapshots and restores of a VM with 2 GiB of random data in
+/// its memory, without and with an encrypted TPM state.
+pub fn snapshot_benchmark(e: &Env, rounds: usize) -> Result<()> {
+    const PASS: &str = "fake guest test passphrase";
+    let slow = Duration::from_secs(600);
+    let snapshot = |action: &str, name: &str| e.host.cli_within(slow, ["snapshot", action, "bench", name]);
+    // A number the VM process logged.
+    let logged = |vm: &Vm, text: &str| -> Result<f64> {
+        let log = vm.process_log();
+        let at = log.rfind(text).with_context(|| format!("no “{text}” in the log:\n{log}"))? + text.len();
+        Ok(log[at..].split_whitespace().next().context("no number")?.parse()?)
+    };
+    let mut vm = e.host.direct_vm(e.images, "bench", &["--cpus", "2", "--memory", "2600M", "--disk-size", "64M", "--tpm"])?;
+    println!("{:<10} {:>8} {:>10} {:>10} {:>10}", "state", "MiB", "pause s", "load s", "start s");
+    for kind in ["plain", "encrypted"] {
+        if kind == "encrypted" {
+            let t = Instant::now();
+            vm.tpm(&["tpm", "encrypt", "bench", "--no-account", "--passphrase-stdin"], PASS)?;
+            println!("encrypting the last state: {:.1} s", t.elapsed().as_secs_f64());
+            vm.passphrase = Some(PASS);
+        }
+        vm.boot()?;
+        vm.sh_within(slow, "mkdir /tmp/big; mount -t tmpfs -o size=2200M x /tmp/big; dd if=/dev/urandom of=/tmp/big/x bs=1M count=2048 2>/dev/null")?;
+        for round in 0..rounds {
+            let name = format!("{kind}{round}");
+            snapshot("create", &name)?;
+            let pause = logged(&vm, &format!("“{name}” taken in "))?;
+            vm.kill()?;
+            snapshot("restore", &name)?;
+            let size = vc_core::snapshot::pending_resume_state(&vm.bundle)?.context("no state")?.path.metadata()?.len();
+            // Everything until the guest runs again; the file is still cached.
+            let t = Instant::now();
+            vm.start()?;
+            let start = t.elapsed().as_secs_f64();
+            let load = logged(&vm, "Resumed from snapshot state in ")?;
+            println!("{kind:<10} {:>8} {pause:>10.1} {load:>10.1} {start:>10.1}", size >> 20);
+        }
+        vm.kill()?;
+        for round in 0..rounds - 1 {
+            snapshot("delete", &format!("{kind}{round}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Kernel messages of a guest that lost time or an I/O request.
