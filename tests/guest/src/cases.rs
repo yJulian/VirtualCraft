@@ -58,6 +58,7 @@ pub const CASES: &[Case] = &[
     case("uefi-iso", "UEFI boot of the ISO, DVD, e1000 NAT, reboot, ACPI shutdown", |e| iso(e, "uefi", false)),
     enlightened("uefi-iso+hv", |e| iso(e, "uefi", true)),
     case("bios-iso", "the same through SeaBIOS", |e| iso(e, "bios", false)),
+    case("sandbox", "what needs the host: shares, CD change, TPM, vsock, VNC, screenshot, saving, VM network", sandbox),
 ];
 
 fn on_off(on: bool) -> &'static str {
@@ -348,6 +349,99 @@ fn iso(e: &Env, firmware: &str, hv: bool) -> Result<Outcome> {
     e.host.cli(["stop", "iso"])?;
     vm.wait_power_off().context("after an ACPI shutdown")?;
     Ok(Passed)
+}
+
+/// Everything for which the VM process needs files and objects of the host
+/// after its start, which the sandbox has to let through.
+fn sandbox(e: &Env) -> Result<Outcome> {
+    let outside = e.host.home.join("outside");
+    let (rw, ro) = (outside.join("rw"), outside.join("ro"));
+    std::fs::create_dir_all(rw.join("sub"))?;
+    std::fs::create_dir_all(&ro)?;
+    std::fs::write(rw.join("sub/hello"), "from the host")?;
+    std::fs::write(ro.join("hello"), "read-only")?;
+    let args = ["--cpus", "2", "--memory", "1G", "--disk-size", "256M", "--tpm", "--network", "internal", "--network-name", "vc-guest-test"];
+    let mut vm = e.host.iso_vm(e.images, "sandbox", &args)?;
+    vm.set(&["--vnc", "true", "--vsock", "true", "--balloon", "true"])?;
+    vm.configure(|c| {
+        let share = |tag: &str, path: &PathBuf, readonly| vc_core::SharedFolder { tag: tag.into(), path: path.clone(), readonly };
+        c.shares = vec![share("rw", &rw, false), share("ro", &ro, true)];
+        c.hardware.audio = true;
+    })?;
+    vm.boot()?;
+    let info = e.host.cli(["info", "sandbox"])?;
+    ensure!(info.contains("Sandbox:     auto: ") && !info.contains("missing: "), "not all of the sandbox is active:\n{info}");
+
+    vm.sh("mkdir /mnt/rw /mnt/ro; modprobe virtiofs; mount -t virtiofs rw /mnt/rw && mount -t virtiofs ro /mnt/ro")?;
+    ensure!(vm.sh("cat /mnt/rw/sub/hello /mnt/ro/hello")? == "from the hostread-only", "the shares hold other files");
+    vm.sh("cd /mnt/rw && mkdir new && echo guest > new/a && cat new/a >> sub/hello && mv new/a sub/b && mv sub/b new/c && rm sub/hello && touch -d 2001-01-01 new/c && df . >/dev/null; cd")?;
+    ensure!(vm.sh("ls -R /mnt/rw | xargs")? == "/mnt/rw: new sub /mnt/rw/new: c /mnt/rw/sub:", "unexpected files in the share");
+    ensure!(std::fs::read_to_string(rw.join("new/c"))? == "guest\n" && !rw.join("sub/hello").exists(), "the host sees other files");
+    vm.sh("rm /mnt/rw/new/c && rmdir /mnt/rw/new /mnt/rw/sub; ! echo x > /mnt/ro/x 2>/dev/null")?;
+    ensure!(std::fs::read_dir(&rw)?.count() == 0 && std::fs::read_dir(&ro)?.count() == 1, "the shares changed otherwise");
+
+    // Alpine's kernel has no TPM driver, but the firmware uses it.
+    vm.sh("test -e /sys/firmware/acpi/tables/TPM2").context("no TPM")?;
+    let state = std::fs::read_to_string(vm.bundle.tpm_state_path()).context("the TPM's state was not saved")?;
+    ensure!(state.len() > 1000 && e.host.home.join("tpm-ca.json").exists(), "the TPM has no certificates:\n{}", vm.process_log());
+    let picture = outside.join("screen.png");
+    e.host.cli([OsStr::new("screenshot"), OsStr::new("sandbox"), OsStr::new("--output"), picture.as_os_str()])?;
+    ensure!(std::fs::read(&picture)?.starts_with(b"\x89PNG"), "the screenshot is no PNG");
+    let vnc = vc_core::runtime::load(&vm.bundle).and_then(|i| i.vnc_port).context("no VNC port")?;
+    let mut greeting = [0; 4];
+    TcpStream::connect(("127.0.0.1", vnc))?.read_exact(&mut greeting)?;
+    ensure!(&greeting == b"RFB ", "VNC says {greeting:?}");
+    // Twice: on Windows the second needs another instance of the pipe.
+    for _ in 0..2 {
+        let answer = vsock_answer(&vc_core::runtime::vsock_endpoint(&vm.bundle)).context("vsock endpoint")?;
+        ensure!(answer.starts_with("ERR "), "the vsock endpoint says {answer:?}");
+    }
+
+    // A second VM on the same network, whose switch is a program of its own.
+    let mut other = e.host.direct_vm(e.images, "sandbox2", &["--network", "internal", "--network-name", "vc-guest-test"])?;
+    other.boot()?;
+    other.sh("ip addr add 10.9.8.2/24 dev eth0; ip link set eth0 up")?;
+    vm.sh("ip addr add 10.9.8.1/24 dev eth0; ip link set eth0 up; ping -c 3 -w 20 10.9.8.2").context("ping the other VM")?;
+    power_off(&mut other)?;
+
+    // What Windows' shutdown does: save and resume, then again by hand.
+    vm.sh("echo saved > /tmp/marker; echo 1 > /mnt/rw/before")?;
+    let info = vc_core::runtime::load(&vm.bundle).context("no runtime file")?;
+    let mut monitor = vc_core::monitor::Monitor::connect(info.monitor_port, Duration::from_secs(5))?;
+    monitor.set_timeout(Duration::from_secs(120))?;
+    monitor.execute("vc-host-shutdown", Some(serde_json::json!({ "action": "save" })))?;
+    vm.wait_exit()?;
+    vm.start()?;
+    ensure!(vm.sh("cat /tmp/marker")? == "saved", "the VM did not resume");
+    let log = vm.process_log();
+    ensure!(log.contains("Resumed from snapshot state"), "the VM did not resume:\n{log}");
+    let list = e.host.cli(["snapshot", "list", "sandbox"])?;
+    ensure!(!list.trim().is_empty(), "the snapshot is not listed");
+
+    // Another CD, from a place the VM did not know at its start. Last, the
+    // system runs from the one it takes out.
+    let cd = image::pattern(3, 4 << 20);
+    let file = outside.join("other.iso");
+    std::fs::write(&file, &cd)?;
+    vc_core::runtime::change_media(&vm.bundle, Some(&file))?;
+    let read = vm.sh("dd if=/dev/sr0 bs=1M count=4 2>/dev/null | sha256sum | cut -c1-64")?;
+    ensure!(read == image::sha256(&cd[..])?, "the new CD holds other data");
+    let missing = vc_core::runtime::change_media(&vm.bundle, Some(&outside.join("missing.iso")));
+    ensure!(missing.is_err(), "a CD that does not exist was inserted");
+    vm.kill()?;
+    Ok(Passed)
+}
+
+/// The answer to a command the vsock endpoint does not know.
+fn vsock_answer(path: &std::path::Path) -> Result<String> {
+    #[cfg(windows)]
+    let mut s = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    #[cfg(unix)]
+    let mut s = std::os::unix::net::UnixStream::connect(path)?;
+    s.write_all(b"HELLO\n")?;
+    let mut answer = Vec::new();
+    let _ = s.read_to_end(&mut answer);
+    Ok(String::from_utf8_lossy(&answer).into_owned())
 }
 
 /// fio on virtio, NVMe and SATA disks. fio comes from the Alpine

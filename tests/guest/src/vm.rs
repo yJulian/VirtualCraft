@@ -389,7 +389,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn wait_exit(&mut self) -> Result<()> {
+    pub fn wait_exit(&mut self) -> Result<()> {
         let limit = self.host.limit(POWER_OFF);
         poll(limit, || Ok((!process::process_alive(self.pid)).then_some(())))?
             .with_context(|| format!("the VM is still running {:.0} s after the power-off", limit.as_secs_f64()))?;
