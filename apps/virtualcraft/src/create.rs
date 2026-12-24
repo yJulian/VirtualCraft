@@ -10,8 +10,10 @@ use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Modifiers, Painter, Pos2, Rect, RichText, Sense,
     Shape, Stroke, StrokeKind, UiBuilder, Vec2,
 };
+use vc_backends::ops::{tpm_encryption_default, TpmEncryption, TpmEncryptionDefault};
 use vc_backends::Backends;
 use vc_core::catalog::{self, Entry, Kind, Resolved};
+use vc_core::tpmkey::{self, Passphrase, MIN_PASSPHRASE, OS_STORE};
 use vc_core::unattend::{self, HostDefaults, UbuntuSetup, WindowsSetup};
 use vc_core::units::format_size;
 use vc_core::{
@@ -69,6 +71,8 @@ pub struct CreateRequest {
     pub location: String,
     /// Unattended installation ("Easy install"); needs an ISO.
     pub unattend: Option<UnattendRequest>,
+    /// Encrypt the TPM state before the guest first starts.
+    pub tpm_encryption: Option<TpmEncryption>,
 }
 
 /// What the generated setup disc should install.
@@ -272,6 +276,37 @@ pub struct CreateDialog {
     /// Side padding of the page (the footer line spans it).
     pad_x: f32,
     easy: Easy,
+    tpm: TpmEncrypt,
+}
+
+/// State of the "Encrypt the TPM" option.
+struct TpmEncrypt {
+    /// `None`: the default of the system (on for Windows 11).
+    choice: Option<bool>,
+    passphrase: Passphrase,
+    repeat: Passphrase,
+    /// Also let this user account start the VM without the passphrase.
+    account: bool,
+}
+
+/// Whether the TPM state is encrypted: what the user chose, else the default.
+fn encrypt_wanted(offer: TpmEncryptionDefault, choice: Option<bool>) -> bool {
+    match offer {
+        TpmEncryptionDefault::Unavailable => false,
+        TpmEncryptionDefault::Offered => choice.unwrap_or(false),
+        TpmEncryptionDefault::Preselected => choice.unwrap_or(true),
+    }
+}
+
+/// Why the passphrase fields cannot be used yet.
+fn passphrase_problem(passphrase: &str, repeat: &str) -> Option<String> {
+    if passphrase.chars().count() < MIN_PASSPHRASE {
+        Some(format!("At least {MIN_PASSPHRASE} characters."))
+    } else if passphrase != repeat {
+        Some("The passphrases do not match.".into())
+    } else {
+        None
+    }
 }
 
 /// State of the "Easy install" card.
@@ -299,7 +334,8 @@ const WEAK: Color32 = Color32::from_gray(140);
 const DISK_IMAGES: &[&str] = &["vhdx", "vhd", "img", "raw"];
 
 impl CreateDialog {
-    pub fn new(vm_dir: &Path, existing_names: Vec<String>, iso_dir: PathBuf) -> Self {
+    /// `portable`: a portable installation does not tie VMs to this computer.
+    pub fn new(vm_dir: &Path, existing_names: Vec<String>, iso_dir: PathBuf, portable: bool) -> Self {
         let host_cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
         CreateDialog {
             req: CreateRequest {
@@ -332,6 +368,7 @@ impl CreateDialog {
                 network_name: String::new(),
                 location: vm_dir.display().to_string(),
                 unattend: None,
+                tpm_encryption: None,
             },
             template: None,
             step: Step::System,
@@ -356,7 +393,34 @@ impl CreateDialog {
                 computer_edited: false,
                 host: HostDefaults::detect(),
             },
+            tpm: TpmEncrypt {
+                choice: None,
+                passphrase: Passphrase::default(),
+                repeat: Passphrase::default(),
+                account: !portable,
+            },
         }
+    }
+
+    /// Whether encryption of the TPM state is offered for the current choices.
+    /// The wizard knows Windows 11 (a template); the VM itself only "Windows".
+    fn tpm_offer(&self) -> TpmEncryptionDefault {
+        let r = &self.req;
+        tpm_encryption_default(r.tpm, r.backend, r.gpu, self.template == Some(Template::Windows11))
+    }
+
+    fn tpm_encrypted(&self) -> bool {
+        encrypt_wanted(self.tpm_offer(), self.tpm.choice)
+    }
+
+    /// The passphrase fields of an encrypting VM are filled in properly.
+    fn validate_tpm(&self) -> Result<(), String> {
+        if self.tpm_encrypted() {
+            if let Some(p) = passphrase_problem(&self.tpm.passphrase, &self.tpm.repeat) {
+                return Err(format!("Encrypt the TPM: {}", p.to_lowercase()));
+            }
+        }
+        Ok(())
     }
 
     /// What "Easy install" would set up for the current template and ISO.
@@ -603,6 +667,7 @@ impl CreateDialog {
             return;
         }
         t.apply(&mut self.req, self.host_cpus);
+        self.tpm.choice = None;
         self.template = Some(t);
         self.reached = 0;
         self.error = None;
@@ -685,6 +750,7 @@ impl CreateDialog {
                 if let Some(problem) = net.name_problem() {
                     return Err(problem);
                 }
+                self.validate_tpm()?;
             }
             Step::Storage => {
                 if r.disk == DiskChoice::Existing {
@@ -730,6 +796,10 @@ impl CreateDialog {
         }
         let mut req = self.req.clone();
         req.unattend = self.unattend_request();
+        req.tpm_encryption = self.tpm_encrypted().then(|| TpmEncryption {
+            passphrase: self.tpm.passphrase.clone(),
+            account_store: self.tpm.account,
+        });
         *outcome = Some(Outcome::Create(Box::new(req)));
     }
 
@@ -1120,6 +1190,8 @@ impl CreateDialog {
 
     fn page_hardware(&mut self, ui: &mut egui::Ui) {
         let host = self.host_cpus;
+        let windows11 = self.template == Some(Template::Windows11);
+        let tpm = &mut self.tpm;
         let r = &mut self.req;
 
         section(ui, "Processors");
@@ -1172,6 +1244,35 @@ impl CreateDialog {
 
         section(ui, "Security");
         ui.checkbox(&mut r.tpm, "TPM 2.0 (state kept in the VM)");
+        let offer = tpm_encryption_default(r.tpm, r.backend, r.gpu, windows11);
+        if offer != TpmEncryptionDefault::Unavailable {
+            ui.indent("create-tpm-encrypt", |ui| {
+                let mut on = encrypt_wanted(offer, tpm.choice);
+                if ui.checkbox(&mut on, "Encrypt the TPM").changed() {
+                    tpm.choice = Some(on);
+                }
+                if !on {
+                    return;
+                }
+                ui.label(
+                    RichText::new(
+                        "The TPM keeps the guest's keys (BitLocker, for example), and the passphrase protects them: it opens \
+                         the TPM on another computer or after reinstalling this system. Nobody can recover it, and without it \
+                         those keys are lost. Keep it safe.",
+                    )
+                    .small()
+                    .color(WEAK),
+                );
+                for (label, value) in [("Passphrase", &mut tpm.passphrase), ("Repeat the passphrase", &mut tpm.repeat)] {
+                    ui.label(label);
+                    ui.add(egui::TextEdit::singleline(&mut **value).password(true).desired_width(f32::INFINITY));
+                }
+                if let Some(p) = passphrase_problem(&tpm.passphrase, &tpm.repeat).filter(|_| !tpm.passphrase.is_empty()) {
+                    ui.label(RichText::new(p).small().color(WEAK));
+                }
+                ui.checkbox(&mut tpm.account, format!("Start without asking: {OS_STORE} also opens it"));
+            });
+        }
         if r.mode == BootMode::Firmware && r.firmware == Firmware::Uefi {
             ui.checkbox(&mut r.secure_boot, "Secure Boot (native backend, Microsoft keys)");
         }
@@ -1331,6 +1432,9 @@ impl CreateDialog {
         let mut hw = format!("{} vCPU · {}", r.cpus, format_size(r.memory_mib << 20));
         if r.tpm {
             hw += " · TPM 2.0";
+            if self.tpm_encrypted() {
+                hw += ", encrypted";
+            }
         }
         let display = if r.headless {
             "Console only".to_string()
@@ -1727,9 +1831,15 @@ fn write_setup_disc(u: &UnattendRequest, req: &CreateRequest, path: &Path) -> Re
 }
 
 /// Creates the VM described by `req` (runs in a background job).
-pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
+pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<(PathBuf, Option<String>)> {
     if req.name.trim().is_empty() {
         bail!("Please enter a name");
+    }
+    if let Some(enc) = &req.tpm_encryption {
+        if tpm_encryption_default(req.tpm, req.backend, req.gpu, false) == TpmEncryptionDefault::Unavailable {
+            bail!("The TPM state can only be encrypted for a VM with a TPM on the native backend");
+        }
+        tpmkey::check_new_passphrase(&enc.passphrase)?;
     }
     let kernel = opt_path(&req.kernel);
     if req.mode == BootMode::Kernel && kernel.is_none() {
@@ -1764,6 +1874,7 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
     }
     let cfg_has_iso = cfg.boot.iso.is_some();
     let mut bundle = VmBundle::create(Path::new(req.location.trim()), cfg)?;
+    let mut note = None;
     let result = (|| -> Result<()> {
         if req.mode == BootMode::Kernel {
             let k = kernel.as_ref().unwrap();
@@ -1804,11 +1915,173 @@ pub fn execute(req: &CreateRequest, backends: &Backends) -> Result<PathBuf> {
                 limit: Default::default(),
             });
         }
-        bundle.save()
+        bundle.save()?;
+        // Before the VM is registered and long before it can start: no plain TPM state is ever written.
+        if let Some(enc) = &req.tpm_encryption {
+            note = vc_backends::ops::encrypt_new_vm(&bundle, enc)?;
+        }
+        Ok(())
     })();
     if let Err(e) = result {
+        if req.tpm_encryption.is_some() {
+            tpmkey::discard_os_entries(&bundle);
+        }
         let _ = std::fs::remove_dir_all(&bundle.root);
         return Err(e);
     }
-    Ok(bundle.root)
+    Ok((bundle.root, note))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TpmEncryptionDefault::{Offered, Preselected, Unavailable};
+
+    const PASS: &str = "fake-wizard-passphrase";
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let dir = std::env::temp_dir().join(format!("vc-wizard-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dialog(tmp: &Temp, t: Template) -> CreateDialog {
+        let mut d = CreateDialog::new(&tmp.0, Vec::new(), tmp.0.join("iso"), false);
+        d.select_template(t);
+        d
+    }
+
+    fn typed(d: &mut CreateDialog, passphrase: &str, repeat: &str) {
+        d.tpm.passphrase = passphrase.to_string().into();
+        d.tpm.repeat = repeat.to_string().into();
+    }
+
+    #[test]
+    fn the_choice_follows_the_system_unless_the_user_decides() {
+        assert!(encrypt_wanted(Preselected, None) && !encrypt_wanted(Preselected, Some(false)));
+        assert!(!encrypt_wanted(Offered, None) && encrypt_wanted(Offered, Some(true)));
+        assert!(!encrypt_wanted(Unavailable, None) && !encrypt_wanted(Unavailable, Some(true)));
+    }
+
+    #[test]
+    fn preselected_for_windows_11_only() {
+        let tmp = Temp::new("preselect");
+        let mut d = dialog(&tmp, Template::Windows11);
+        assert_eq!((d.tpm_offer(), d.tpm_encrypted()), (Preselected, true));
+        // The user turns it off; it stays off while other things change.
+        d.tpm.choice = Some(false);
+        assert!(!d.tpm_encrypted());
+        d.req.cpus = 2;
+        assert!(!d.tpm_encrypted());
+        // Another system starts from its own default again.
+        d.select_template(Template::Windows10);
+        assert_eq!((d.tpm_offer(), d.tpm_encrypted()), (Offered, false));
+        d.tpm.choice = Some(true);
+        assert!(d.tpm_encrypted());
+        d.select_template(Template::Linux);
+        assert_eq!((d.tpm_offer(), d.tpm_encrypted()), (Unavailable, false), "no TPM there");
+        d.req.tpm = true;
+        assert_eq!((d.tpm_offer(), d.tpm_encrypted()), (Offered, false));
+        d.select_template(Template::Windows11);
+        // Not without a TPM or on the Hyper-V backend.
+        d.req.tpm = false;
+        assert!(!d.tpm_encrypted());
+        d.req.tpm = true;
+        d.req.gpu = GpuMode::Partition;
+        assert!(!d.tpm_encrypted());
+        d.req.gpu = GpuMode::None;
+        d.req.backend = BackendKind::HyperV;
+        assert!(!d.tpm_encrypted());
+    }
+
+    #[test]
+    fn the_passphrase_is_checked_before_the_request_is_made() {
+        let tmp = Temp::new("check");
+        let mut d = dialog(&tmp, Template::Windows11);
+        assert!(d.validate(Step::Hardware).unwrap_err().contains("at least"));
+        typed(&mut d, "short", "short");
+        assert!(d.validate(Step::Hardware).is_err());
+        typed(&mut d, PASS, "another-fake-passphrase");
+        assert!(d.validate(Step::Hardware).unwrap_err().contains("do not match"));
+        typed(&mut d, PASS, PASS);
+        assert!(d.validate(Step::Hardware).is_ok());
+        // Off: whatever is typed is not needed.
+        typed(&mut d, "", "");
+        d.tpm.choice = Some(false);
+        assert!(d.validate(Step::Hardware).is_ok());
+        let mut outcome = None;
+        d.reached = 4;
+        d.step = Step::Summary;
+        d.advance(&mut outcome);
+        let Some(Outcome::Create(req)) = outcome else { panic!("no request") };
+        assert!(req.tpm_encryption.is_none() && req.tpm);
+        // On: the request holds the passphrase and the account's store choice.
+        d.tpm.choice = None;
+        typed(&mut d, PASS, PASS);
+        d.tpm.account = false;
+        let mut outcome = None;
+        d.advance(&mut outcome);
+        let Some(Outcome::Create(req)) = outcome else { panic!("no request") };
+        let enc = req.tpm_encryption.unwrap();
+        assert_eq!((enc.passphrase.as_str(), enc.account_store), (PASS, false));
+        assert!(!format!("{enc:?}").contains(PASS));
+    }
+
+    fn request(tmp: &Temp, t: Template, encrypted: bool) -> CreateRequest {
+        let mut d = dialog(tmp, t);
+        d.req.disk = DiskChoice::None;
+        d.req.location = tmp.0.join("vms").display().to_string();
+        d.req.tpm_encryption =
+            encrypted.then(|| TpmEncryption { passphrase: PASS.to_string().into(), account_store: false });
+        d.req
+    }
+
+    #[test]
+    fn created_encrypted_and_never_plain() {
+        let tmp = Temp::new("create");
+        let (root, note) = execute(&request(&tmp, Template::Windows11, true), &Backends::new()).unwrap();
+        assert_eq!(note, None);
+        let vm = VmBundle::open(&root).unwrap();
+        assert_eq!(tpmkey::status(&vm).unwrap(), tpmkey::Status::Encrypted { passphrase: true, os_store: false });
+        let state = std::fs::read(vm.tpm_state_path()).unwrap();
+        assert!(!state.windows(5).any(|w| w == b"\"sps\""), "the state is plain");
+        tpmkey::unlock(&vm, Some(PASS)).unwrap();
+        // Not asked for: as before, no state until the first start.
+        let (root, _) = execute(&request(&tmp, Template::Windows11, false), &Backends::new()).unwrap();
+        let vm = VmBundle::open(&root).unwrap();
+        assert_eq!(tpmkey::status(&vm).unwrap(), tpmkey::Status::Plain);
+        assert!(!vm.tpm_state_path().exists());
+    }
+
+    #[test]
+    fn a_failure_leaves_nothing_behind() {
+        let tmp = Temp::new("fail");
+        let vms = tmp.0.join("vms");
+        // Too short: refused before anything is made.
+        let mut req = request(&tmp, Template::Windows11, true);
+        req.tpm_encryption = Some(TpmEncryption { passphrase: "short".to_string().into(), account_store: false });
+        assert!(execute(&req, &Backends::new()).is_err());
+        // No TPM: nothing to encrypt.
+        let mut req = request(&tmp, Template::Windows11, true);
+        req.tpm = false;
+        assert!(execute(&req, &Backends::new()).is_err());
+        // Failing half way: the disk image to copy is missing.
+        let mut req = request(&tmp, Template::Windows11, true);
+        req.disk = DiskChoice::Existing;
+        req.copy_existing = true;
+        req.existing = tmp.0.join("missing.vhdx").display().to_string();
+        assert!(execute(&req, &Backends::new()).is_err());
+        assert!(std::fs::read_dir(&vms).map_or(true, |mut d| d.next().is_none()), "a VM was left behind");
+    }
 }

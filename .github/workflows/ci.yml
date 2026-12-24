@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
+    # Not for tags: release.yml calls this workflow for them.
+    branches: ["**"]
   pull_request:
+  workflow_call:
 
 # Jobs only read the repository.
 permissions:

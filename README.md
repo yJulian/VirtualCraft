@@ -25,7 +25,8 @@ machine with one command.
   Linux distribution, or a Linux kernel booted directly without firmware.
 - **UEFI or BIOS** – OVMF and SeaBIOS are built in; boot straight from an installation ISO.
 - **Windows 11 ready** – UEFI **Secure Boot** and an emulated **TPM 2.0**, on by default for Windows guests.
-  The TPM's keys can be encrypted, so that a copied VM does not give them away.
+  The TPM's keys can be encrypted, so that a copied VM does not give them away. The wizard preselects it
+  for Windows 11.
 - **Live snapshots** – snapshot a running VM, including its memory, and resume exactly there later.
   Snapshots form a tree; automatic snapshots on a schedule are optional. With a baseline CPU model
   (x86-64-v2/v3/v4) they also continue on other machines with
@@ -109,7 +110,13 @@ Name.vcvm/          one folder = one complete, portable VM
   Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
   ```
 - or **Linux** (experimental) with read/write access to `/dev/kvm` (usually the `kvm` group), kernel 4.11+.
-- A Rust toolchain (1.80 or newer) to build from source.
+- A Rust toolchain (1.80 or newer), only to build from source.
+
+### Download
+
+The [releases](https://github.com/yJulian/VirtualCraft/releases) have an installer and a version that runs without installation: a
+setup and a ZIP file for Windows, a `.deb` and a `.tar.gz` for Linux (glibc 2.35 or newer). The Windows programs are not
+signed, so SmartScreen may warn at the first start.
 
 ### Build
 
@@ -172,7 +179,7 @@ More examples – BIOS guests, direct kernel boot, networks, groups, autostart �
 | [`crates/vc-hyperv`](crates/vc-hyperv) | Deprecated Hyper-V backend (GPU partitioning only) |
 | [`guest/windows`](guest/windows) | Windows Guest Additions (display driver, installer) |
 | [`firmware`](firmware) | Bundled OVMF and SeaBIOS builds |
-| [`installer`](installer) | Inno Setup script for the Windows installer |
+| [`installer`](installer) | Windows installer (Inno Setup) and Linux packages |
 
 ## Documentation
 

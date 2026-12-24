@@ -147,7 +147,9 @@ fn vnc_settings(ui: &mut egui::Ui, vnc: &mut vc_core::Vnc) {
             },
         );
     } else if vnc.password.is_empty() {
-        ui.label(RichText::new("No password: every program on this computer can connect.").weak());
+        if let Some(w) = vnc.no_password_warning() {
+            ui.colored_label(ui.visuals().warn_fg_color, w);
+        }
     }
 }
 

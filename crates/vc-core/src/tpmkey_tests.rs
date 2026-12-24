@@ -663,3 +663,29 @@ fn linked_clones_of_a_template_get_a_tpm_of_their_own() {
     // The template's own state is untouched and still opens with its passphrase.
     unlock(&tpl, Some(PASS)).unwrap();
 }
+
+/// A VM whose creation failed must not leave its key in the account's store.
+#[cfg(not(windows))]
+#[test]
+fn discarding_removes_the_account_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, vm, ..) = vm("discard");
+    let tool = t.0.join("secret-tool");
+    let script = format!(
+        "#!/bin/sh\ncmd=$1; for last; do :; done\ncase $cmd in store) cat > {0}/$last;; lookup) cat {0}/$last 2>/dev/null;; clear) rm {0}/$last;; esac\n",
+        t.0.display()
+    );
+    fs::write(&tool, script).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    SECRET_TOOL.with(|t| *t.borrow_mut() = Some(tool.display().to_string()));
+    assert_eq!(encrypt(&vm, PASS, true).unwrap(), None);
+    let Some(Protector::SecretService { item, .. }) = load(&vm).unwrap().unwrap().protectors.into_iter().find(Protector::is_os) else {
+        panic!("no Secret Service protector")
+    };
+    let entry = t.0.join(item.to_string());
+    assert!(entry.exists());
+    discard_os_entries(&vm);
+    assert!(!entry.exists());
+    // The key file is only read: the passphrase still opens the state.
+    unlock(&vm, Some(PASS)).unwrap();
+}

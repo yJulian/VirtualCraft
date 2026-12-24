@@ -41,6 +41,7 @@ the development tools. For an overview see the [README](../README.md).
   - [Guest tests](#guest-tests)
   - [Fuzzing](#fuzzing)
   - [Continuous integration](#continuous-integration)
+  - [Releases](#releases)
 - [Roadmap](#roadmap)
 
 Related documents: [local API](api.md), [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
@@ -68,7 +69,8 @@ The programs link the C runtime statically (`.cargo\config.toml`), so they run w
 ```powershell
 winget install JRSoftware.InnoSetup     # once
 .\installer\build.ps1                    # -SkipBuild, -GuestAdditions (ships the Guest Additions ISO)
-# Result: target\installer\VirtualCraft-Setup-<version>.exe
+# Result in target\installer: VirtualCraft-Setup-<version>.exe and VirtualCraft-<version>-windows-x86_64.zip
+#   (-ZipOnly: no setup, needs no Inno Setup)
 ```
 
 The setup ([`installer\virtualcraft.iss`](../installer/virtualcraft.iss)) installs for the current user only, without administrator rights,
@@ -76,6 +78,10 @@ into `%LOCALAPPDATA%\Programs\VirtualCraft`: Start menu entry, optional desktop 
 `virtualcraft-cli` on the user's `PATH`, uninstall entry under *Apps*. Updates and uninstallation wait until
 VirtualCraft is closed and no VM of this installation runs (VMs are never killed). VM data in `%APPDATA%` and
 `%USERPROFILE%\VirtualCraft` stays untouched. Silent: `VirtualCraft-Setup-<version>.exe /VERYSILENT`.
+
+**Linux**: `installer/linux/build.sh` builds a `.tar.gz` that runs without installation and a `.deb` (programs in
+`/usr/lib/virtualcraft`, links in `/usr/bin`, menu entry, `.vcraft` association). The programs need at least the
+glibc of the system they were built on; the releases are built on Ubuntu 22.04 (glibc 2.35).
 
 Requirement for the native backend: the Windows feature **“Windows Hypervisor Platform”** (`optionalfeatures.exe` or `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`). The DLL is only loaded at runtime; without the feature VirtualCraft still starts and shows the reason (`virtualcraft-cli host`).
 
@@ -618,7 +624,7 @@ virtualcraft-cli info <vm>                              # running VM: "Sandbox: 
 | `sandbox` in vm.toml | |
 |---|---|
 | `auto` (default) | every layer the system offers; what is missing is named in the log and in `info` |
-| `strict` | the VM does not start if a layer is missing |
+| `strict` | the VM does not start if a layer is missing, or if its control folder is on a file system without permissions (native backend only) |
 | `off` | one process with all rights of the user, as before |
 
 #### What the VM process needs
@@ -741,8 +747,10 @@ was displaced tries again. The first ten refusals per channel are in the log.
 are created: 0700 and 0600 on Linux; user, SYSTEM and administrators without inheritance on Windows. That matters because
 bundles often lie on data drives that every account may read, and with them the confined processes of other VMs. File systems
 without permissions (exFAT, FAT, `/mnt/c` in WSL, network drives of some kinds) are detected: the VM is not kept from
-starting, and `virtualcraft-cli log <vm>` has a line `Control: other accounts may be able to read ...`. (On `/mnt/c` a VM with
-the sandbox does not start anyway, because it is refused access to its own files there.)
+starting with `sandbox = auto` or `off`, and `virtualcraft-cli log <vm>` has a line `Control: other accounts may be able to read ...`.
+With `sandbox = strict` the native backend refuses to start (naming the reason and the folder), leaving no `.control` folder
+and no process: move the VM to a drive with permissions, or use `auto`. (The Hyper-V backend has no sandbox and ignores
+`strict`.) (On `/mnt/c` a VM with the sandbox does not start anyway, because it is refused access to its own files there.)
 
 Packages, clones and snapshots do not contain `.control/`, and an imported package cannot bring one. The key is
 not in logs, error messages, environment variables or command lines.
@@ -775,7 +783,11 @@ always stay closed.
   on the host's loopback address stays reachable through 10.0.2.2, which is a feature. The ports of other VMs are
   part of that: a guest can find them and see that a VirtualCraft VM is there, but no more.
 * **VNC** has its own protocol. *Without a password*, every local program and the guests of other VMs with NAT can see and control
-  the VM, also if it only listens on `127.0.0.1`. Set a password if other users or untrusted guests are around.
+  the VM, also if it only listens on `127.0.0.1` (other loopback addresses such as `::1` are not reachable for guests). Set a
+  password if other users or untrusted guests are around. VirtualCraft warns about it in the settings, in `set`, `info`, the
+  API's `notes` and the start of the VM process log, but does not stop the start. On an address other than loopback, VNC
+  without a password is refused everywhere: `set`, the API, the GUI, a start with a hand-edited `vm.toml` and the VM process
+  itself (an IPv4-mapped IPv6 address such as `::ffff:127.0.0.1` counts as not loopback and needs a password too).
 * **Every local program** can take connections up faster than the VM process handles them and so slow down or lock out
   clients.
 * **VM processes without the token layer** (`sandbox = "off"`, or *reduced* on Windows) have the rights of the user and can read the
@@ -967,8 +979,31 @@ virtualcraft-cli tpm passphrase Win11     # new passphrase
 virtualcraft-cli tpm decrypt Win11        # back to a plain file
 ```
 
-Nothing is encrypted without being asked for: old and new VMs keep plain states until then. Encryption includes the
-machine states of live snapshots, which hold the guest's memory; `tpm status` lists what is still plain.
+Nothing is encrypted without being asked for, except in the wizard for Windows 11 (see below): old VMs keep plain states until then.
+Encryption includes the machine states of live snapshots, which hold the guest's memory; `tpm status` lists what is still plain.
+
+**New VMs.** Encryption is preselected where the guest is known to put keys there: the wizard's Windows 11
+template (with a TPM on the native backend) has *Encrypt the TPM* on, with a passphrase, a repeat and the choice
+to let this user account open it too (as in *Settings > TPM*); it can be switched off. For other systems with a
+TPM the option is there but off. The state is encrypted while the VM is made, before the library knows it and
+long before the guest first starts: `encrypt` writes a new state for a VM that has none, so no plain state is ever on
+disk, and the first start finds an encrypted one. If anything fails, the VM is removed again with what it
+stored in the user account (`tpmkey::discard_os_entries`); where that store is missing, the passphrase alone
+does. Clones, templates and cloud images are unchanged (a clone gets a new, plain TPM).
+
+The system only knows "Windows" (`OsType`, no versions), so outside the wizard "Windows with a TPM" is the Windows 11 case:
+
+```sh
+virtualcraft-cli create Win11 --os windows --iso Win11.iso --tpm-encrypt     # passphrase asked for on the terminal
+virtualcraft-cli create Win11 --os windows --tpm-encrypt --tpm-passphrase-stdin < passphrase.txt
+```
+
+`--tpm-no-account` leaves out the user account (every start asks), `--no-tpm-encrypt` skips the question below.
+Without `--tpm-encrypt`, a Windows VM on a terminal asks "Encrypt it? [Y/n]" (and then for the passphrase);
+without a terminal, as in scripts, nothing is asked, the VM is made as before and a note says how to encrypt it.
+Passphrases are never taken from arguments. The local API takes no passphrases: `vm.create` makes a Windows VM
+with a plain state and returns that note. The start right after creating needs no passphrase while this user
+account opens the state; otherwise the app asks as usual (`start --passphrase-stdin` for scripts).
 
 **Where TPM secrets are**
 
@@ -1266,6 +1301,7 @@ the serial console:
 | `disk-limit` | throughput and data on virtio, NVMe, SATA and IDE; a snapshot and a power-off with a throttled queue |
 | `large-pages` | the state shown, balloon, freed memory and a snapshot with checksums, `require` |
 | `sandbox` | shares, CD change, TPM, vsock, VNC, screenshot, a second VM on an internal network, saving at host shutdown and resuming |
+| `tpm-encrypted` | `create --tpm-encrypt`: the state is encrypted from the creation on and never plain on disk, no start without the passphrase, the firmware's use of the TPM is saved encrypted, a second start and a guest reboot |
 | `uefi-iso`, `bios-iso` | the Alpine ISO through OVMF or SeaBIOS, DVD data, `nat` on the e1000, reboot, ACPI shutdown |
 
 A name with `+hv` is the same case with Hyper-V enlightenments. New cases go into `src/cases.rs`; the harness
@@ -1338,6 +1374,26 @@ and Linux, a short fuzz run (`fuzz-smoke`), and the guest tests on a Linux runne
 “Guest tests skipped”; the logs of failed guest tests are kept as an artifact for a week. GitHub's Windows
 runners are not used for guest tests, so run `cargo guest-tests` on Windows yourself. The workflow
 can only read the repository and uses no secrets; actions are pinned to commits.
+
+### Releases
+
+`.github/workflows/release.yml` builds the packages when a tag `v<version>` is pushed:
+
+```powershell
+# 1. Set version in Cargo.toml ([workspace.package]); "cargo build" updates Cargo.lock. Commit and push.
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The tag has to name the version in `Cargo.toml`, or the run ends at once. The tests of *Continuous integration* run
+alongside; the packages are built without a cache, unpacked or installed, and started once; only if all of it
+succeeds is the release published with the setup, the ZIP file, the `.deb`, the `.tar.gz` and `SHA256SUMS.txt`. A release made on
+GitHub's website works too: it creates the tag, and the files are added to it. A version with a suffix (`v0.2.0-rc.1`)
+becomes a pre-release. Started by hand (*Actions → Release → Run workflow*, on a branch) the workflow only builds
+the packages; they are attached to the run.
+
+The programs are not signed (SmartScreen warns), and the packages come without the Windows Guest Additions,
+whose driver needs the WDK and a certificate.
 
 ## Roadmap
 

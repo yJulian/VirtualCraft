@@ -10,6 +10,8 @@
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
+; Without "-rc.1" and the like: Windows only takes numbers here.
+#define NumVersion Pos("-", AppVersion) > 0 ? Copy(AppVersion, 1, Pos("-", AppVersion) - 1) : AppVersion
 #define Root AddBackslash(SourcePath) + "..\"
 #ifndef BinDir
   #define BinDir Root + "target\release"
@@ -27,7 +29,7 @@ AppId={{4FEB4395-19DD-40A3-99A6-E7790E4985B0}
 AppName=VirtualCraft
 AppVersion={#AppVersion}
 AppVerName=VirtualCraft {#AppVersion}
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#NumVersion}
 PrivilegesRequired=lowest
 DefaultDirName={userpf}\VirtualCraft
 DefaultGroupName=VirtualCraft
@@ -91,6 +93,8 @@ Source: "{#BinDir}\virtualcraft-vmm.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; (Not into {app}\firmware: that folder holds firmware overrides.)
 Source: "{#Root}firmware\README.md"; DestDir: "{app}\licenses"; DestName: "firmware.md"; Flags: ignoreversion
 Source: "{#Root}firmware\LICENSE-edk2.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#Root}LICENSE-MIT"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#Root}LICENSE-APACHE"; DestDir: "{app}\licenses"; Flags: ignoreversion
 #if FileExists(GuestIso)
 Source: "{#GuestIso}"; DestDir: "{app}\guest"; Flags: ignoreversion
 #endif
