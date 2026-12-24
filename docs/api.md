@@ -217,7 +217,9 @@ reset a running or paused one (`invalid_state` otherwise).
 snapshot is live and includes memory; otherwise the VM must be stopped.
 
 ### `snapshot.restore`, `snapshot.delete` (jobs)
-`{vm, snapshot, wait?}` → `{snapshot: id}`. The VM must be stopped.
+`{vm, snapshot, wait?}` → `{snapshot: id}`. The VM must be stopped. A live snapshot whose
+machine state cannot belong to a VM with an encrypted TPM state (replaced, of another VM) is
+not restored; one that is damaged fails `vm.start`, which then changes nothing.
 
 ### `events.subscribe`, `events.unsubscribe`
 See below. `job.get`, `job.list`, `job.cancel`: see [Jobs](#jobs).
