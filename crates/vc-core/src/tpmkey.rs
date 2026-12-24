@@ -1,6 +1,7 @@
-//! Optional encryption at rest of a VM's TPM state, and the protectors of
-//! its key. The boxes themselves are in [`vc_tpm::seal`]; the threat model
-//! is in `docs/technical.md`.
+//! Optional encryption at rest of a VM's TPM state and of the machine
+//! states in its live snapshots, and the protectors of their key. The boxes
+//! themselves are in [`vc_tpm::seal`] and [`vc_tpm::statefile`]; the threat
+//! model is in `docs/technical.md`.
 //!
 //! Every encrypted VM has a random data key. It lies in
 //! `nvram/tpm-key.json`, wrapped by one or more protectors:
@@ -22,9 +23,15 @@
 //!   interruption the VM does not start until `encrypt` or `decrypt` is
 //!   run again, which both accept a mix of plain and encrypted files;
 //! * nothing here or in the VM process replaces a state it cannot read.
+//!
+//! The same goes for the machine states. A key file of version 2 also says
+//! that none of them is plain: a plain one is refused, because whoever puts
+//! it there could give the guest any memory and the TPM any PCR values. The
+//! version is authenticated with every wrapped key, so it cannot be turned
+//! back without the key.
 
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -32,15 +39,18 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use vc_tpm::seal::{aead_open, aead_seal, is_sealed, random_bytes, write_atomic, write_atomic_verified};
+use vc_tpm::statefile::{self, SealedReader, Unusable};
 pub use vc_tpm::{Purpose, StateKey};
 
 use crate::bundle::VmBundle;
-use crate::{runtime, snapshot};
+use crate::snapshot::{self, ResumeState};
+use crate::{disktools, runtime};
 
 pub const KEY_FILE: &str = "tpm-key.json";
 const LOCK_FILE: &str = "tpm.lock";
 const FORMAT: &str = "virtualcraft-tpm-key";
-const VERSION: u32 = 1;
+/// 1: from before machine states were encrypted, there may be plain ones.
+const VERSION: u32 = 2;
 /// Shortest passphrase accepted for new protectors.
 pub const MIN_PASSPHRASE: usize = 8;
 
@@ -77,7 +87,7 @@ enum Mode {
     /// A conversion runs or was interrupted: plain and encrypted files.
     Converting,
     /// All states are plain again; the key only remains (unprotected) for
-    /// the encrypted volatile TPM state in live snapshots.
+    /// the volatile TPM state in live snapshots, which is a box of its own.
     Decrypted,
 }
 
@@ -272,7 +282,7 @@ impl KeyFile {
         if head.format != FORMAT {
             bail!("not a TPM key file");
         }
-        if head.version != VERSION {
+        if !(1..=VERSION).contains(&head.version) {
             bail!("needs a newer VirtualCraft version (format {})", head.version);
         }
         serde_json::from_slice(data).context("the file is damaged or incomplete")
@@ -486,6 +496,160 @@ pub fn keys_in_process(vm: &VmBundle, given: Option<&StateKey>) -> Result<Proces
     Ok(ProcessKeys { state: Some(key.clone()), volatile: Some(key.clone()) })
 }
 
+/// What opens the machine state of a live snapshot, and what is accepted.
+pub struct StateAccess {
+    key: Option<StateKey>,
+    snapshot: Uuid,
+    refuse_plain: bool,
+}
+
+/// How to open the machine state of `snapshot` with the key the VM starts
+/// with (`given`, from [`key_for_start`]).
+pub fn state_access(vm: &VmBundle, snapshot: Uuid, given: Option<&StateKey>) -> Result<StateAccess> {
+    Ok(match load(vm)? {
+        Some(f) if f.mode == Mode::Decrypted => StateAccess { key: f.unlock(None).ok(), snapshot, refuse_plain: false },
+        Some(f) => StateAccess { key: given.cloned(), snapshot, refuse_plain: given.is_some() && f.version >= 2 },
+        None => StateAccess { key: None, snapshot, refuse_plain: false },
+    })
+}
+
+impl StateAccess {
+    /// For plain states (tests).
+    pub fn plain() -> StateAccess {
+        StateAccess { key: None, snapshot: Uuid::nil(), refuse_plain: false }
+    }
+
+    /// For states of `snapshot` encrypted with `key` (tests).
+    pub fn sealed(key: StateKey, snapshot: Uuid) -> StateAccess {
+        StateAccess { key: Some(key), snapshot, refuse_plain: true }
+    }
+
+    /// Opens the state at `path` if it is encrypted; `None` is a plain one
+    /// that may be used.
+    pub fn open(&self, path: &Path) -> Result<Option<SealedReader>> {
+        match statefile::probe(path) {
+            Ok(None) if self.refuse_plain => Err(plain_refused().context(path.display().to_string())),
+            Ok(None) => Ok(None),
+            Ok(Some(_)) => {
+                let key = self.key.as_ref().ok_or_else(|| {
+                    Unusable("the machine state is encrypted, but the VM has no key for it (was its TPM turned off?)".into())
+                })?;
+                SealedReader::open(path, key, *self.snapshot.as_bytes()).map(Some)
+            }
+            Err(e) if self.key.is_some() => Err(Unusable(format!("{e:#}")).into()),
+            // VMs without encryption boot without a damaged state.
+            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+        }
+    }
+
+    /// Whether the VM has a key for its machine states.
+    pub fn encrypted(&self) -> bool {
+        self.key.is_some()
+    }
+}
+
+fn plain_refused() -> anyhow::Error {
+    let why = "the machine state is not encrypted, but all states of this VM should be: the file was replaced, or \
+               saved while the TPM was turned off. Delete the snapshot, or, if you know where it comes from, run \
+               “virtualcraft-cli tpm encrypt” again, which accepts and encrypts it";
+    Unusable(why.into()).into()
+}
+
+/// Whether the state of a live snapshot can belong to this VM, as far as
+/// that shows without the key: before anything is given up for it.
+pub fn check_machine_state(vm: &VmBundle, state: &ResumeState) -> Result<()> {
+    let Some(file) = load(vm)?.filter(|f| f.mode == Mode::Encrypted && vm.config.hardware.tpm) else { return Ok(()) };
+    match statefile::probe(&state.path)? {
+        None if file.version >= 2 => Err(plain_refused()),
+        None => Ok(()),
+        Some(h) => Ok(h.check(file.key_id.as_bytes(), file.vm.as_bytes(), state.id.as_bytes())?),
+    }
+}
+
+/// The machine state of a live snapshot.
+struct MachineState {
+    /// Name of the snapshot.
+    name: String,
+    id: Uuid,
+    path: PathBuf,
+    len: u64,
+    sealed: bool,
+}
+
+/// The machine states that exist (a missing one cannot be converted, and
+/// must not keep the others from it).
+fn machine_states(vm: &VmBundle) -> Result<Vec<MachineState>> {
+    let mut states = Vec::new();
+    for s in snapshot::load(vm)?.snapshots {
+        let Some(path) = s.state.as_ref().map(|p| vm.resolve(p)).filter(|p| p.is_file()) else { continue };
+        let sealed = statefile::probe(&path)
+            .with_context(|| format!("Snapshot “{}” is damaged; delete it to go on without it", s.name))?
+            .is_some();
+        states.push(MachineState { name: s.name, id: s.id, len: fs::metadata(&path)?.len(), path, sealed });
+    }
+    Ok(states)
+}
+
+/// What still holds guest memory in plain although the VM is encrypted:
+/// live snapshots by name, and state files that belong to no snapshot.
+pub fn plain_machine_states(vm: &VmBundle) -> Result<Vec<String>> {
+    if !matches!(status(vm)?, Status::Encrypted { .. }) {
+        return Ok(Vec::new());
+    }
+    let states = machine_states(vm)?;
+    let mut plain: Vec<String> = states.iter().filter(|s| !s.sealed).map(|s| format!("snapshot “{}”", s.name)).collect();
+    let Ok(dir) = fs::read_dir(vm.snapshots_dir()) else { return Ok(plain) };
+    for path in dir.flatten().map(|e| e.path()) {
+        let known = states.iter().any(|s| s.path.file_name() == path.file_name());
+        let state = path.extension().is_some_and(|e| e == "vmstate");
+        if state && !known && !matches!(statefile::probe(&path), Ok(Some(_))) {
+            plain.push(format!("{} (belongs to no snapshot, can be deleted)", path.display()));
+        }
+    }
+    Ok(plain)
+}
+
+/// Room for the largest state a second time, and a reserve.
+fn check_space(vm: &VmBundle, states: &[&MachineState]) -> Result<()> {
+    let Some(largest) = states.iter().map(|s| s.len).max() else { return Ok(()) };
+    // Encrypted files are a little longer (16 bytes per MiB).
+    let grown: u64 = states.iter().map(|s| (s.len >> 16) + 4096).sum();
+    let need = largest + grown + (64 << 20);
+    let mib = |n: u64| n.div_ceil(1 << 20);
+    #[cfg(not(test))]
+    let free = disktools::free_space(&vm.snapshots_dir());
+    #[cfg(test)]
+    let free = tests::FREE_SPACE.with(|f| f.get()).or_else(|| disktools::free_space(&vm.snapshots_dir()));
+    match free {
+        Some(free) if free < need => bail!(
+            "Not enough free disk space to convert the live snapshots: {} MiB are needed, {} MiB are free. Nothing was changed",
+            mib(need),
+            mib(free)
+        ),
+        // Unknown: running out of space only stops the conversion.
+        _ => Ok(()),
+    }
+}
+
+/// Replaces each state with what `convert` (from, to, snapshot) makes of it
+/// and has verified. The old file is there until the new one is complete.
+fn convert_machine_states(
+    states: &[&MachineState],
+    convert: impl Fn(&Path, &Path, [u8; 16]) -> Result<()>,
+) -> Result<()> {
+    for s in states {
+        let tmp = snapshot::state_tmp(&s.path);
+        checkpoint()?;
+        if let Err(e) = convert(&s.path, &tmp, s.id.into_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.context(format!("convert the machine state of snapshot “{}”", s.name)));
+        }
+        checkpoint()?;
+        vc_tpm::seal::rename(&tmp, &s.path).with_context(|| format!("replace {}", s.path.display()))?;
+    }
+    Ok(())
+}
+
 /// The state file and its snapshot copies.
 fn state_files(vm: &VmBundle) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
@@ -528,6 +692,7 @@ fn read_states(vm: &VmBundle) -> Result<Vec<StateFile>> {
 
 /// Removes what interrupted writes left behind (plain states among it).
 fn remove_leftovers(vm: &VmBundle) -> Result<()> {
+    snapshot::remove_state_leftovers(vm)?;
     for entry in fs::read_dir(vm.nvram_dir())? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -552,18 +717,21 @@ pub fn check_new_passphrase(passphrase: &str) -> Result<()> {
     Ok(())
 }
 
-/// Encrypts the TPM state of a powered-off VM and its snapshot copies. The
-/// passphrase is mandatory (recovery and moving to other computers);
-/// `os_store` also lets this user account start the VM without it. Returns
-/// why the account's store could not be used, if it was asked for.
+/// Encrypts the TPM state of a powered-off VM, its snapshot copies and the
+/// machine states of its live snapshots. The passphrase is mandatory
+/// (recovery and moving to other computers); `os_store` also lets this user
+/// account start the VM without it. Returns why the account's store could
+/// not be used, if it was asked for.
 ///
-/// Also finishes an interrupted conversion (with the passphrase it has).
+/// Also finishes an interrupted conversion, and what was encrypted before
+/// machine states were (both with the passphrase it has).
 pub fn encrypt(vm: &VmBundle, passphrase: &str, os_store: bool) -> Result<Option<String>> {
     crate::template::refuse_if_template(vm, "change the TPM state of")?;
     ensure_stopped(vm)?;
     let _lock = TpmLock::acquire(vm)?;
     let existing = load(vm)?;
     let mut states = read_states(vm)?;
+    let machine = machine_states(vm)?;
     let main_missing = !states.iter().any(|s| s.path == vm.tpm_state_path());
     if !vm.config.hardware.tpm && states.is_empty() {
         bail!("“{}” has no TPM", vm.config.name);
@@ -576,7 +744,7 @@ pub fn encrypt(vm: &VmBundle, passphrase: &str, os_store: bool) -> Result<Option
                 if main_missing {
                     bail!("The encrypted TPM state {} is missing", vm.tpm_state_path().display());
                 }
-                if states.iter().all(|s| s.sealed) {
+                if file.version == VERSION && states.iter().all(|s| s.sealed) && machine.iter().all(|s| s.sealed) {
                     bail!("The TPM state of “{}” is already encrypted", vm.config.name);
                 }
             }
@@ -604,13 +772,29 @@ pub fn encrypt(vm: &VmBundle, passphrase: &str, os_store: bool) -> Result<Option
     for s in states.iter().filter(|s| s.sealed) {
         key.open(Purpose::State, &s.data).with_context(|| s.path.display().to_string())?;
     }
+    for s in machine.iter().filter(|s| s.sealed) {
+        SealedReader::open(&s.path, &key, s.id.into_bytes()).with_context(|| format!("snapshot “{}”", s.name))?;
+    }
+    let plain: Vec<&MachineState> = machine.iter().filter(|s| !s.sealed).collect();
+    // What interrupted conversions left takes the room they need.
+    snapshot::remove_state_leftovers(vm)?;
+    check_space(vm, &plain)?;
 
     file.mode = Mode::Converting;
+    let mut store_error = None;
+    if file.version < VERSION {
+        // The version is authenticated with the wrapped keys: new ones.
+        let account = file.protectors.iter().any(|p| os_store::usable(&file, p));
+        file.version = VERSION;
+        file.protectors.clear();
+        if account {
+            store_error = file.set_os_store(&key, &vm.config.name).err().map(|e| format!("{e:#}"));
+        }
+    }
     if !file.has_passphrase() {
         file.set_passphrase(&key, passphrase)?;
     }
-    let mut store_error = None;
-    if os_store && !file.has_os_store() {
+    if os_store && !file.has_os_store() && store_error.is_none() {
         store_error = file.set_os_store(&key, &vm.config.name).err().map(|e| format!("{e:#}"));
     }
     file.save(vm)?;
@@ -634,6 +818,7 @@ pub fn encrypt(vm: &VmBundle, passphrase: &str, os_store: bool) -> Result<Option
             Ok(())
         })?;
     }
+    convert_machine_states(&plain, |from, to, id| statefile::seal_file(from, to, &key, id))?;
     checkpoint()?;
     remove_leftovers(vm)?;
     file.mode = Mode::Encrypted;
@@ -641,7 +826,8 @@ pub fn encrypt(vm: &VmBundle, passphrase: &str, os_store: bool) -> Result<Option
     Ok(store_error)
 }
 
-/// Turns the encryption off again (state file and snapshot copies).
+/// Turns the encryption off again (state file, snapshot copies and machine
+/// states).
 pub fn decrypt(vm: &VmBundle, passphrase: Option<&str>) -> Result<()> {
     crate::template::refuse_if_template(vm, "change the TPM state of")?;
     ensure_stopped(vm)?;
@@ -671,6 +857,15 @@ pub fn decrypt(vm: &VmBundle, passphrase: Option<&str>) -> Result<()> {
             .with_context(|| s.path.display().to_string())?;
         plain.push((&s.path, data));
     }
+    let machine = machine_states(vm)?;
+    let sealed: Vec<&MachineState> = machine.iter().filter(|s| s.sealed).collect();
+    for s in &sealed {
+        SealedReader::open(&s.path, &key, s.id.into_bytes())
+            .and_then(|mut r| r.verify(0..r.len()))
+            .with_context(|| format!("Snapshot “{}” cannot be decrypted; delete it to go on without it", s.name))?;
+    }
+    snapshot::remove_state_leftovers(vm)?;
+    check_space(vm, &sealed)?;
 
     file.mode = Mode::Converting;
     file.save(vm)?;
@@ -678,6 +873,7 @@ pub fn decrypt(vm: &VmBundle, passphrase: Option<&str>) -> Result<()> {
         checkpoint()?;
         write_atomic(path, data)?;
     }
+    convert_machine_states(&sealed, |from, to, id| statefile::unseal_file(from, to, &key, id))?;
     if live {
         file.mode = Mode::Decrypted;
         file.protectors.clear();

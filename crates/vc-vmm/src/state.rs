@@ -9,6 +9,9 @@
 //!
 //! Sparse memory sections hold `(page index: u64, 4 KiB page)` pairs for
 //! every page that is not all zeros.
+//!
+//! The states of a VM with an encrypted TPM state are encrypted: the same
+//! bytes, in the chunks of [`vc_tpm::statefile`].
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -19,9 +22,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-
-const MAGIC: &[u8; 16] = b"VCRAFT-VMSTATE\0\0";
-const VERSION: u32 = 1;
+use vc_core::tpmkey::{StateAccess, StateKey};
+use vc_tpm::statefile::{self, SealedReader, SealedWriter, MAGIC, PLAIN as VERSION};
 const KIND_JSON: u8 = 0;
 const KIND_BYTES: u8 = 1;
 const KIND_PAGES: u8 = 2;
@@ -76,15 +78,39 @@ pub fn instant_aged(nanos: u64) -> Instant {
     now.checked_sub(Duration::from_nanos(nanos)).unwrap_or(now)
 }
 
+enum Sink {
+    Plain(BufWriter<File>),
+    Sealed(Box<SealedWriter>),
+}
+
+impl Sink {
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Sink::Plain(w) => w.write_all(data),
+            Sink::Sealed(w) => w.write_all(data),
+        }
+    }
+}
+
 /// Writes a state file section by section.
 pub struct StateWriter {
-    w: BufWriter<File>,
+    w: Sink,
 }
 
 impl StateWriter {
     pub fn create(path: &Path) -> Result<Self> {
         let f = File::create(path).with_context(|| format!("create {}", path.display()))?;
-        let mut w = BufWriter::with_capacity(1 << 20, f);
+        Self::start(Sink::Plain(BufWriter::with_capacity(1 << 20, f)))
+    }
+
+    /// An encrypted state for the snapshot with this ID. Of `machine`, the
+    /// first section, the processor stays readable (see `SavedCpu::read`).
+    pub fn create_sealed(path: &Path, key: &StateKey, snapshot: [u8; 16], machine: &Value) -> Result<Self> {
+        let w = SealedWriter::create(path, key, snapshot, &statefile::info_of(machine))?;
+        Self::start(Sink::Sealed(Box::new(w)))
+    }
+
+    fn start(mut w: Sink) -> Result<Self> {
         w.write_all(MAGIC)?;
         w.write_all(&VERSION.to_le_bytes())?;
         Ok(StateWriter { w })
@@ -116,8 +142,13 @@ impl StateWriter {
     pub fn pages(&mut self, name: &str, size: u64, mut read: impl FnMut(u64, &mut [u8]) -> Result<()>) -> Result<()> {
         // The length is only known afterwards: write a placeholder.
         self.header(name, KIND_PAGES, 0)?;
-        self.w.flush()?;
-        let len_pos = self.w.get_mut().stream_position()? - 8;
+        let len_pos = match &mut self.w {
+            Sink::Plain(w) => {
+                w.flush()?;
+                w.get_mut().stream_position()? - 8
+            }
+            Sink::Sealed(w) => w.position() - 8,
+        };
         let mut page = vec![0u8; PAGE];
         let mut len = 0u64;
         for index in 0..size / PAGE as u64 {
@@ -129,34 +160,110 @@ impl StateWriter {
             self.w.write_all(&page)?;
             len += 8 + PAGE as u64;
         }
-        self.w.flush()?;
-        let f = self.w.get_mut();
-        let end = f.stream_position()?;
-        f.seek(SeekFrom::Start(len_pos))?;
-        f.write_all(&len.to_le_bytes())?;
-        f.seek(SeekFrom::Start(end))?;
+        match &mut self.w {
+            Sink::Plain(w) => {
+                w.flush()?;
+                let f = w.get_mut();
+                let end = f.stream_position()?;
+                f.seek(SeekFrom::Start(len_pos))?;
+                f.write_all(&len.to_le_bytes())?;
+                f.seek(SeekFrom::Start(end))?;
+            }
+            Sink::Sealed(w) => w.patch(len_pos, len),
+        }
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<()> {
-        self.w.flush()?;
-        self.w.get_ref().sync_all()?;
-        Ok(())
+    pub fn finish(self) -> Result<()> {
+        match self.w {
+            Sink::Plain(mut w) => {
+                w.flush()?;
+                w.get_ref().sync_all()?;
+                Ok(())
+            }
+            Sink::Sealed(w) => w.finish(),
+        }
+    }
+}
+
+enum Source {
+    Plain(BufReader<File>),
+    Sealed(Box<SealedReader>),
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Source::Plain(r) => r.read(buf),
+            Source::Sealed(r) => r.read(buf),
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Source::Plain(r) => r.read_exact(buf),
+            Source::Sealed(r) => r.read_exact(buf),
+        }
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Source::Plain(r) => r.seek(pos),
+            Source::Sealed(r) => r.seek(pos),
+        }
     }
 }
 
 /// A state file opened for reading: section headers are indexed, data is
 /// read on demand.
 pub struct StateReader {
-    f: BufReader<File>,
+    f: Source,
     sections: HashMap<String, (u8, u64, u64)>,
 }
 
 impl StateReader {
+    /// Opens a plain state file.
     pub fn open(path: &Path) -> Result<Self> {
         let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let total = f.metadata()?.len();
-        let mut f = BufReader::with_capacity(1 << 20, f);
+        Self::index(Source::Plain(BufReader::with_capacity(1 << 20, f)), total, path)
+    }
+
+    /// Opens a state file, encrypted or not, as far as `access` allows.
+    pub fn open_with(path: &Path, access: &StateAccess) -> Result<Self> {
+        match access.open(path)? {
+            Some(r) => {
+                let total = r.len();
+                Self::index(Source::Sealed(Box::new(r)), total, path)
+            }
+            None => Self::open(path),
+        }
+    }
+
+    /// Checks everything of an encrypted state but the guest's memory (with
+    /// `memory`: also that) before any of it is used.
+    pub fn verify(&mut self, memory: bool) -> Result<()> {
+        let Source::Sealed(r) = &mut self.f else { return Ok(()) };
+        if memory {
+            return r.verify(0..r.len());
+        }
+        let mut parts: Vec<_> =
+            self.sections.values().filter(|s| s.0 != KIND_PAGES).map(|&(_, pos, len)| pos..pos + len).collect();
+        parts.sort_by_key(|p| p.start);
+        for i in 0..parts.len() {
+            // Small neighbours share a chunk: check it once.
+            let part = parts[i].clone();
+            match parts.get_mut(i + 1) {
+                Some(next) if next.start - part.end < statefile::CHUNK as u64 => next.start = part.start,
+                _ => r.verify(part)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn index(mut f: Source, total: u64, path: &Path) -> Result<Self> {
         let mut magic = [0u8; 16];
         f.read_exact(&mut magic)?;
         let mut version = [0u8; 4];
@@ -326,5 +433,99 @@ mod hostile_file_tests {
         let err = StateReader::open(&path).err().expect("must be refused");
         std::fs::remove_file(&path).unwrap();
         assert!(err.to_string().contains("truncated"));
+    }
+}
+
+#[cfg(test)]
+mod sealed_tests {
+    use super::*;
+    use serde_json::json;
+    use vc_core::Uuid;
+    use vc_tpm::statefile::{Unusable, CHUNK};
+
+    fn key() -> StateKey {
+        StateKey::generate([1; 16])
+    }
+
+    /// Devices, `memory` and something behind it.
+    fn write(mut w: StateWriter, memory: &[u8]) {
+        w.json("machine", &json!({ "cpu": { "model": "host" }, "cpus": 3 })).unwrap();
+        w.bytes("blob", b"device memory").unwrap();
+        w.pages("ram:0", memory.len() as u64, |off, buf| {
+            buf.copy_from_slice(&memory[off as usize..][..buf.len()]);
+            Ok(())
+        })
+        .unwrap();
+        w.json("last", &json!(7)).unwrap();
+        w.finish().unwrap();
+    }
+
+    fn read_memory(r: &mut StateReader, len: usize) -> Result<Vec<u8>> {
+        let mem = std::cell::RefCell::new(vec![9u8; len]);
+        r.pages(
+            "ram:0",
+            len as u64,
+            |off, buf| {
+                buf.copy_from_slice(&mem.borrow()[off as usize..][..buf.len()]);
+                Ok(())
+            },
+            |off, data| {
+                mem.borrow_mut()[off as usize..][..data.len()].copy_from_slice(data);
+                Ok(())
+            },
+        )?;
+        Ok(mem.into_inner())
+    }
+
+    #[test]
+    fn encrypted_states_hold_the_same_bytes() {
+        let dir = std::env::temp_dir().join(format!("vc-state-sealed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sealed, plain, back) = (dir.join("sealed"), dir.join("plain"), dir.join("back"));
+        let (key, id) = (key(), Uuid::from_bytes([5; 16]));
+        let access = StateAccess::sealed(key.clone(), id);
+        let machine = json!({ "cpu": { "model": "host" }, "ram": [[0, 1]] });
+        // None, only zeros, and more than fits into one round of chunks.
+        for (pages, filled) in [(0, false), (300, false), (300, true), (2600, true)] {
+            let memory: Vec<u8> =
+                (0..pages * PAGE).map(|i| if filled && i / PAGE % 7 != 0 { (i / 5) as u8 | 1 } else { 0 }).collect();
+            write(StateWriter::create(&plain).unwrap(), &memory);
+            write(StateWriter::create_sealed(&sealed, &key, id.into_bytes(), &machine).unwrap(), &memory);
+            statefile::unseal_file(&sealed, &back, &key, id.into_bytes()).unwrap();
+            assert!(std::fs::read(&back).unwrap() == std::fs::read(&plain).unwrap(), "{pages} pages");
+
+            let mut r = StateReader::open_with(&sealed, &access).unwrap();
+            r.verify(true).unwrap();
+            r.verify(false).unwrap();
+            assert_eq!(r.json("machine").unwrap()["cpus"], 3);
+            assert!(read_memory(&mut r, memory.len()).unwrap() == memory);
+            assert_eq!((r.bytes("blob").unwrap(), r.json("last").unwrap()), (b"device memory".to_vec(), json!(7)));
+        }
+        // The processor can be read without the key, nothing else.
+        assert_eq!(statefile::probe(&sealed).unwrap().unwrap().info, json!({ "cpu": { "model": "host" } }));
+        assert!(crate::vmstate::SavedCpu::read(&sealed).unwrap().model.is_host());
+        assert!(StateReader::open(&sealed).is_err());
+        assert!(StateReader::open_with(&sealed, &StateAccess::plain()).is_err());
+        // A plain state is no answer where an encrypted one is expected.
+        let e = StateReader::open_with(&plain, &access).err().unwrap();
+        assert!(Unusable::caused(&e), "{e:#}");
+        assert!(StateReader::open_with(&plain, &StateAccess::plain()).is_ok());
+
+        // Damage in the memory shows when it is read; the devices are checked before.
+        let good = std::fs::read(&sealed).unwrap();
+        for (at, devices_fine) in [(good.len() / 2, true), (good.len() - 40, false)] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            std::fs::write(&sealed, bad).unwrap();
+            assert!(Unusable::caused(&crate::vmstate::verify(&sealed, &access).unwrap_err()));
+            let Ok(mut r) = StateReader::open_with(&sealed, &access) else {
+                assert!(!devices_fine);
+                continue;
+            };
+            assert_eq!(r.verify(false).is_ok(), devices_fine);
+            assert!(Unusable::caused(&read_memory(&mut r, 2600 * PAGE).unwrap_err()));
+        }
+        assert!(good.len() > 8 * CHUNK);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

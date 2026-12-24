@@ -17,8 +17,10 @@ use vc_core::control::{self, Access, Channel, ControlKey};
 use vc_core::framebuffer::{CursorState, FramebufferWriter, GpuFrame};
 use vc_core::tpmkey::{self, StateKey, TpmLock};
 use vc_core::{guestcrash, runtime, Library, VmBundle};
+use vc_tpm::statefile::Unusable;
 
 use crate::screen::Screen;
+use crate::state::StateReader;
 use crate::virtio::vsock::Hub;
 use crate::vm::{BootSpec, DiskBus, DiskLimits, DiskSpec, GuestCrashSpec, NetBackend, NetSpec, NicModel, RunState, ShareSpec, StopReason, TpmSpec, VideoModel, Vm, VmSpec};
 use crate::{firmware, keymap, native_disk_format, png, secureboot, usb_host};
@@ -460,7 +462,8 @@ pub fn run(args: VmmArgs) -> Result<()> {
 
     // A restored live snapshot: continue where it was taken. The marker is
     // cleared once the state is loaded (or found unusable), but stays when
-    // this host's processor cannot continue it: a cold boot would lose it.
+    // this host's processor cannot continue it, or when it is encrypted and
+    // damaged or replaced: a cold boot would lose it.
     let mut resume = vc_core::snapshot::pending_resume_state(&bundle).unwrap_or_else(|e| {
         eprintln!("Snapshot state unreadable, cold boot: {e:#}");
         None
@@ -472,9 +475,23 @@ pub fn run(args: VmmArgs) -> Result<()> {
         let bundle = VmBundle::open(&args.bundle).unwrap_or(bundle.clone());
         let mut spec = build_spec(&bundle, sink.clone(), args.tpm_key.as_ref())?;
         spec.vsock = vsock.hub(&bundle);
-        if let Some(path) = &resume {
+        let mut saved = match resume.take() {
+            Some(r) => {
+                let access = tpmkey::state_access(&bundle, r.id, args.tpm_key.as_ref())?;
+                let state = StateReader::open_with(&r.path, &access);
+                if let Err(e) = &state {
+                    // Also a damaged plain one, from before states were encrypted.
+                    if access.encrypted() || Unusable::caused(e) {
+                        bail!("{}", refused(e));
+                    }
+                }
+                Some(state)
+            }
+            None => None,
+        };
+        if let Some(Ok(state)) = &mut saved {
             // The guest continues on the processor it was saved with.
-            if let Ok(cpu) = crate::vmstate::SavedCpu::read(path) {
+            if let Ok(cpu) = crate::vmstate::SavedCpu::from_state(state) {
                 if cpu.model != spec.cpu_model {
                     eprintln!(
                         "CPU model {} of the saved state (the VM is set to {} for its next boot)",
@@ -495,12 +512,15 @@ pub fn run(args: VmmArgs) -> Result<()> {
             }
         }
         let mut vm = Vm::new(&spec)?;
-        if let Some(path) = resume.take() {
+        if let Some(state) = saved {
             let t = Instant::now();
-            let result = vm.restore_state(&path);
+            let result = state.and_then(|mut state| vm.restore_state(&mut state));
             if let Err(e) = &result {
                 if e.downcast_ref::<crate::vmstate::CpuMismatch>().is_some() {
                     bail!("the live snapshot cannot continue on this host: {e:#}");
+                }
+                if Unusable::caused(e) {
+                    bail!("{}", refused(e));
                 }
             }
             let _ = vc_core::snapshot::take_resume_state(&bundle);
@@ -543,6 +563,15 @@ pub fn run(args: VmmArgs) -> Result<()> {
     }
     let _ = log.lock().unwrap().flush();
     Ok(())
+}
+
+/// Why the VM does not start from its encrypted live snapshot.
+pub(crate) fn refused(e: &anyhow::Error) -> String {
+    format!(
+        "The machine state of the restored live snapshot cannot be used: {e:#}. The VM is not started, because it \
+         would lose that state; nothing was changed. Bring the file back from a copy, restore another snapshot, or \
+         delete this one to boot from the disks"
+    )
 }
 
 /// Waits for the guest's "installation done" signal and then removes the
@@ -675,8 +704,8 @@ fn handle_monitor_client(stream: TcpStream, current: &CurrentVm, quit: &AtomicBo
 pub(crate) struct LiveVm<'a>(pub(crate) &'a Vm);
 
 impl vc_core::snapshot::LiveVm for LiveVm<'_> {
-    fn save_state(&mut self, path: &Path) -> Result<()> {
-        self.0.save_state(path)
+    fn save_state(&mut self, path: &Path, id: vc_core::Uuid) -> Result<()> {
+        self.0.save_state(path, id)
     }
 
     fn release_disks(&mut self) -> Result<()> {
