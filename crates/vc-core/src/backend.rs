@@ -157,5 +157,7 @@ pub trait Backend: Send + Sync {
     fn check(&self, vm: &VmBundle) -> Vec<String>;
 
     /// Launches the VM process and waits until its monitor is reachable.
-    fn start(&self, vm: &VmBundle) -> Result<()>;
+    /// `tpm_key` is the key of an encrypted TPM state (native VMM only, from
+    /// [`crate::tpmkey::key_for_start`]).
+    fn start(&self, vm: &VmBundle, tpm_key: Option<&crate::tpmkey::StateKey>) -> Result<()>;
 }

@@ -841,3 +841,70 @@ fn volatile_state_survives_save_and_restore() {
     assert_eq!(rc_of(&t.execute(&cmd(0x144, &[], false, &[0, 0]), 0)), rc::INITIALIZE, "still started");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn encrypted_state_file() {
+    let dir = std::env::temp_dir().join(format!("vc-tpm-sealed-{}", std::process::id()));
+    let path = dir.join("tpm2.json");
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = StateKey::generate([7; 16]);
+    // No state yet: that is not a reason to make up a new TPM.
+    assert!(Tpm::open_with(Some(&path), Some(&key)).is_err());
+    assert!(!path.exists());
+    seal::write_atomic(&path, &key.seal(Purpose::State, &new_state())).unwrap();
+
+    let (srk_name, sps) = {
+        let mut t = Tpm::open_with(Some(&path), Some(&key)).unwrap();
+        t.execute(&cmd(0x144, &[], false, &[0, 0]), 0);
+        let srk = srk(&mut t);
+        // EvictControl: the storage key becomes persistent.
+        call(&mut t, 0x120, &[RH_OWNER, srk], &[Auth::Pw(b"")], &0x8100_0001u32.to_be_bytes()).unwrap();
+        (t.entity_name(0x8100_0001), t.state.sps.clone())
+    };
+    let data = std::fs::read(&path).unwrap();
+    assert!(seal::is_sealed(&data).unwrap());
+    let text = String::from_utf8(data.clone()).unwrap();
+    assert!(!text.contains(&hex_text(&sps)), "seed in the encrypted file");
+
+    // A write that was cut off left its temporary file: the state is intact.
+    std::fs::write(path.with_extension("tmp"), &data[..data.len() / 3]).unwrap();
+    let t = Tpm::open_with(Some(&path), Some(&key)).unwrap();
+    assert_eq!(t.entity_name(0x8100_0001), srk_name);
+    assert_eq!(t.state.sps, sps);
+    drop(t);
+
+    // Without the key, or with another one, nothing opens and nothing changes.
+    let data = std::fs::read(&path).unwrap();
+    assert!(Tpm::open(Some(&path)).is_err());
+    assert!(Tpm::open_with(Some(&path), Some(&StateKey::generate([7; 16]))).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn hex_text(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn sealed_boxes() {
+    let key = StateKey::generate([1; 16]);
+    let a = key.seal(Purpose::State, b"secret");
+    assert_ne!(a, key.seal(Purpose::State, b"secret"), "a fresh nonce every time");
+    assert_eq!(&key.open(Purpose::State, &a).unwrap()[..], b"secret");
+    assert!(key.open(Purpose::Volatile, &a).is_err(), "the purpose is authenticated");
+    for i in 0..a.len() {
+        // Every byte matters (or, in the white space, changes nothing).
+        let mut t = a.clone();
+        t[i] ^= 1;
+        if let Ok(p) = key.open(Purpose::State, &t) {
+            assert_eq!(&p[..], b"secret");
+        }
+        assert!(key.open(Purpose::State, &a[..i]).is_err());
+    }
+    let line = key.to_line();
+    assert_eq!(StateKey::from_line(&line).unwrap().secret(), key.secret());
+    assert!(StateKey::from_line(&line[..line.len() - 2]).is_err());
+    assert!(!format!("{key:?}").contains(&hex_text(&key.secret()[..])));
+    let newer = String::from_utf8(a).unwrap().replace("\"version\": 1", "\"version\": 2");
+    assert!(format!("{:#}", key.open(Purpose::State, newer.as_bytes()).unwrap_err()).contains("newer"));
+}

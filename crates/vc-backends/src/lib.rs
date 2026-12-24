@@ -64,14 +64,21 @@ impl Backends {
     /// Starts the VM on the backend [`Self::select`] picks; also returns a
     /// warning if the automatic "before start" snapshot (see
     /// `vc_core::autosnap`) could not be taken (the VM is started anyway).
-    pub fn start_noted(&self, vm: &VmBundle) -> Result<(BackendKind, Option<String>)> {
+    ///
+    /// `tpm_passphrase` opens an encrypted TPM state where the user account
+    /// does not; a [`vc_core::tpmkey::UnlockError`] asks for it.
+    pub fn start_noted(&self, vm: &VmBundle, tpm_passphrase: Option<&str>) -> Result<(BackendKind, Option<String>)> {
         let problems = vm.validate();
         if !problems.is_empty() {
             bail!("{}", problems.join("\n"));
         }
         let backend = self.select(vm)?;
+        let tpm_key = match backend.kind() {
+            BackendKind::Native => vc_core::tpmkey::key_for_start(vm, tpm_passphrase)?,
+            _ => None,
+        };
         let warning = vc_core::autosnap::before_start(vm);
-        backend.start(vm)?;
+        backend.start(vm, tpm_key.as_ref())?;
         Ok((backend.kind(), warning))
     }
 
