@@ -60,16 +60,6 @@ pub const CLOUD_IMAGES: &[Entry] = &[
         size: 607 * MB,
         checksum: Checksum::File("Fedora-Cloud-45-1.4-x86_64-CHECKSUM"),
     },
-    Entry {
-        id: "alpine-cloud",
-        name: "Alpine Linux cloud image (tiny-cloud)",
-        version: "3.25.1",
-        kind: Kind::Linux,
-        base: "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/",
-        file: "alpine-3.25.1-x86_64-cloudinit-r0.qcow2",
-        size: 172 * MB,
-        checksum: Checksum::File("alpine-3.25.1-x86_64-cloudinit-r0.qcow2.sha512"),
-    },
 ];
 
 pub fn find(id: &str) -> Option<&'static Entry> {
@@ -443,6 +433,12 @@ mod tests {
         reseed(&other, &saved).unwrap();
         assert_eq!(params(&other).unwrap().hostname, "Second-VM");
         assert_eq!(params(&other).unwrap().password_hash, saved.password_hash);
+        // An imported copy (new ID, new MAC) gets a new instance ID too.
+        let pkg = dir.join("c.vcraft");
+        crate::package::pack(&b, &pkg, &crate::package::PackOptions::default(), &mut |_, _| {}).unwrap();
+        let copy = crate::package::unpack(&pkg, &dir.join("copy"), true, &mut |_, _| {}).unwrap().bundle;
+        assert_ne!(fs::read(copy.root.join(SEED_FILE)).unwrap(), fs::read(b.root.join(SEED_FILE)).unwrap());
+        assert_eq!(params(&copy).unwrap().password_hash, saved.password_hash);
         fs::remove_dir_all(dir).unwrap();
     }
 }

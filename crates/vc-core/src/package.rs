@@ -404,6 +404,11 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
         // A copy of a template is a normal VM; its clones belong to the original.
         bundle.config.template = false;
         let _ = fs::remove_file(bundle.root.join(crate::template::TEMPLATE_FILE));
+        // New ID, new MAC address: a cloud-init guest must configure itself again (its
+        // network config matches the old MAC), so the seed gets a new instance ID.
+        if let Some(c) = crate::cloudimg::params(&bundle) {
+            crate::cloudimg::reseed(&bundle, &c)?;
+        }
         bundle.save()?;
     }
     Ok(UnpackResult { manifest, bundle })

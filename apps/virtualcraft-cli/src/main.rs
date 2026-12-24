@@ -207,7 +207,7 @@ enum Command {
     /// Catalog of installation images (Fedora, Ubuntu, Debian, ...)
     #[command(subcommand)]
     Iso(IsoCommand),
-    /// Official cloud images (Ubuntu, Debian, Fedora, Alpine): download and create VMs with cloud-init
+    /// Official cloud images: download and create VMs with cloud-init
     #[command(subcommand)]
     Cloud(CloudCommand),
     /// Templates and linked clones: mark a stopped VM as a template, create clones that share its disks

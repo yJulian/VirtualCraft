@@ -544,7 +544,7 @@ impl App {
                         self.open_create();
                         ui.close_menu();
                     }
-                    if ui.button("New VM from cloud image …").on_hover_text("Official Ubuntu, Debian, Fedora or Alpine image, set up by cloud-init").clicked() {
+                    if ui.button("New VM from cloud image …").on_hover_text("Official Ubuntu, Debian or Fedora image, set up by cloud-init").clicked() {
                         self.open_cloud();
                         ui.close_menu();
                     }

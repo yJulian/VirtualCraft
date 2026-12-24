@@ -479,7 +479,7 @@ reported as unsupported (no zstd crate in the tree). Internal snapshots are igno
 ### Cloud images (`vc_core::cloudimg`)
 
 `virtualcraft-cli cloud list|download <id>|create <name> --image <id|file> …` and *File → New VM from cloud
-image …* in the GUI. The catalog (`CLOUD_IMAGES`: Ubuntu 24.04, Debian 13, Fedora 45, Alpine 3.25) points at the
+image …* in the GUI. The catalog (`CLOUD_IMAGES`: Ubuntu 24.04, Debian 13, Fedora 45) points at the
 distributions' own HTTPS servers; each image is verified against the SHA-256/512 checksum file the distribution
 publishes next to it (over the same TLS connection, no GPG check) before it is used. The file is cached in
 `<library>/CloudImages/` under a name that contains the start of the hash, so a changed upstream image is fetched
@@ -517,6 +517,22 @@ path. `template full <vm>` (*Make independent …*) copies the shared data into 
 of the clone stay valid) and releases the template. Packing a linked clone flattens its disks into the package
 (the clone stays as it is); a linked clone *with snapshots* is refused with a hint to make it independent first.
 Unpacking a package of a template with a new identity yields a normal VM.
+
+Fail-closed bookkeeping: `template.json` is changed under a lock file (`template.lock`), a new clone is recorded
+before it is usable (a crash leaves a record too many, never one too few), and the removal guard lives in
+`Library::remove` / `Library::remove_vm`, which the CLI, GUI and API all use. A clone counts as gone only when
+that is certain (its parent folder is readable and the bundle folder is missing, or the bundle opens and is another
+VM or no longer linked). A clone on an unplugged drive or offline share, or with a damaged `vm.toml`, is
+*unreachable* and keeps blocking; `template clones` marks it, and `template forget-clone <template> <id>` is the
+deliberate way to drop its record. A missing or damaged `template.json` is an error (nothing is deleted); `template
+rescan` rebuilds it from the disks and the clones registered in the library. A clone moved to another place is found
+through the library (it is registered there) and updates its record when it is started; one that was moved
+and never opened from the library cannot be known. Snapshots, disk tools, TPM conversion and every start refuse on a
+template; `start_noted` checks this before the automatic snapshot. Imported copies of a cloud-init VM (new ID, new
+MAC) get a new seed instance ID, as clones do, so the guest configures its network again.
+Cloud images: Alpine's `cloudinit` image (tiny-cloud) does not apply this seed (user, keys, disk growth), so it
+is not in the catalog.
+
 
 ### Encrypted TPM state
 

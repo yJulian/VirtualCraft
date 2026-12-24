@@ -68,20 +68,20 @@ impl CloneRef {
     fn presence(&self, template_id: Uuid) -> Presence {
         match fs::metadata(&self.root) {
             Ok(m) if m.is_dir() => {}
-            Ok(_) => return Presence::Gone("the bundle path is no longer a directory".into()),
+            Ok(_) => return Presence::Gone,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Missing is only certain if the parent can be listed.
                 return match self.root.parent().map(fs::read_dir) {
-                    Some(Ok(_)) => Presence::Gone("the bundle folder does not exist".into()),
+                    Some(Ok(_)) => Presence::Gone,
                     _ => Presence::Unreachable("its location cannot be read (drive or share not connected?)".into()),
                 };
             }
             Err(e) => return Presence::Unreachable(format!("cannot be read: {e}")),
         }
         match VmBundle::open(&self.root) {
-            Ok(b) if b.config.id != self.vm => Presence::Gone("the folder now holds a different VM".into()),
+            Ok(b) if b.config.id != self.vm => Presence::Gone,
             Ok(b) if b.config.linked_base.as_ref().is_none_or(|l| l.template_id != template_id) => {
-                Presence::Gone("it no longer depends on this template".into())
+                Presence::Gone
             }
             Ok(_) => Presence::Alive,
             Err(e) => Presence::Unreachable(format!("its vm.toml cannot be read: {e:#}")),
@@ -92,7 +92,7 @@ impl CloneRef {
 enum Presence {
     Alive,
     /// Certainly deleted, replaced or independent.
-    Gone(String),
+    Gone,
     Unreachable(String),
 }
 
@@ -130,13 +130,15 @@ fn store(vm: &VmBundle, s: &State) -> Result<()> {
 }
 
 /// Holds the template's state lock (several processes may create clones).
-struct StateLock(#[allow(dead_code)] fs::File);
+struct StateLock {
+    _file: fs::File,
+}
 
 fn lock_state(vm: &VmBundle) -> Result<StateLock> {
     let path = vm.root.join("template.lock");
     for _ in 0..100 {
         match crate::tpmkey::try_lock(&path) {
-            Ok(Some(f)) => return Ok(StateLock(f)),
+            Ok(Some(f)) => return Ok(StateLock { _file: f }),
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(e) => return Err(e).with_context(|| format!("lock {}", path.display())),
         }
@@ -244,7 +246,7 @@ pub fn clones(vm: &VmBundle) -> Result<Vec<CloneStatus>> {
         .filter_map(|c| match c.presence(vm.config.id) {
             Presence::Alive => Some(CloneStatus { clone: c, unreachable: None }),
             Presence::Unreachable(why) => Some(CloneStatus { clone: c, unreachable: Some(why) }),
-            Presence::Gone(_) => None,
+            Presence::Gone => None,
         })
         .collect())
 }
@@ -509,7 +511,7 @@ pub fn create_linked(tpl: &VmBundle, name: &str, dest_dir: &Path, progress: Prog
     let dst = VmBundle::create(dest_dir, config)?;
     // Recorded before it is usable: a crash leaves a record too many, never one too few.
     let recorded = update(tpl, |s| {
-        s.clones.retain(|c| c.vm != dst.config.id && !matches!(c.presence(tpl.config.id), Presence::Gone(_)));
+        s.clones.retain(|c| c.vm != dst.config.id && !matches!(c.presence(tpl.config.id), Presence::Gone));
         s.clones.push(CloneRef { vm: dst.config.id, name: dst.config.name.clone(), root: dst.root.clone() });
         Ok(())
     })
