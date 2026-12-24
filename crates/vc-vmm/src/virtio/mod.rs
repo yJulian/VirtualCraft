@@ -28,6 +28,12 @@ const VENDOR_VIRTIO: u16 = 0x1AF4;
 const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
 
+/// Most bytes of one request a device holds in host memory (data to write,
+/// data to read, a command). The guest picks the lengths of its buffers, so
+/// a device checks them against this before it allocates; real drivers stay
+/// far below (Linux: about 1 MiB per request, 4 MiB at most).
+pub const MAX_REQUEST: usize = 64 << 20;
+
 const STATUS_DRIVER_OK: u8 = 4;
 const STATUS_FEATURES_OK: u8 = 8;
 
@@ -78,13 +84,15 @@ impl Virtqueue {
         if !self.ready || self.size == 0 {
             return None;
         }
-        let avail_idx = mem.read_u16(self.avail + 2).ok()?;
+        // The ring addresses are the guest's: sums that leave the address
+        // space name no memory.
+        let avail_idx = mem.read_u16(self.avail.checked_add(2)?).ok()?;
         if avail_idx == self.last_avail {
             return None;
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         let slot = self.last_avail % self.size;
-        let head = mem.read_u16(self.avail + 4 + slot as u64 * 2).ok()?;
+        let head = mem.read_u16(self.avail.checked_add(4 + slot as u64 * 2)?).ok()?;
         self.last_avail = self.last_avail.wrapping_add(1);
 
         let mut descs = Vec::new();
@@ -94,7 +102,8 @@ impl Virtqueue {
                 break;
             }
             let mut raw = [0u8; 16];
-            if mem.read(self.desc + idx as u64 * 16, &mut raw).is_err() {
+            let Some(at) = self.desc.checked_add(idx as u64 * 16) else { break };
+            if mem.read(at, &mut raw).is_err() {
                 break;
             }
             let flags = u16::from_le_bytes([raw[12], raw[13]]);
@@ -113,12 +122,18 @@ impl Virtqueue {
 
     /// Returns a chain to the driver.
     pub fn push_used(&mut self, mem: &GuestMemory, head: u16, len: u32) {
-        let Ok(used_idx) = mem.read_u16(self.used + 2) else { return };
-        let elem = self.used + 4 + (used_idx % self.size) as u64 * 8;
+        // A device finishes requests on its own schedule: the driver may have
+        // disabled the queue or set its size to 0 in the meantime.
+        if !self.ready || self.size == 0 {
+            return;
+        }
+        let Some(idx_at) = self.used.checked_add(2) else { return };
+        let Ok(used_idx) = mem.read_u16(idx_at) else { return };
+        let Some(elem) = self.used.checked_add(4 + (used_idx % self.size) as u64 * 8).filter(|e| e.checked_add(4).is_some()) else { return };
         let _ = mem.write_u32(elem, head as u32);
         let _ = mem.write_u32(elem + 4, len);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        let _ = mem.write_u16(self.used + 2, used_idx.wrapping_add(1));
+        let _ = mem.write_u16(idx_at, used_idx.wrapping_add(1));
     }
 }
 
@@ -136,10 +151,25 @@ pub struct Chain {
 }
 
 impl Chain {
-    /// All device-readable bytes, concatenated.
+    /// Size of all device-readable buffers (what [`Chain::read_all`] reads,
+    /// unless a buffer lies outside guest memory).
+    pub fn readable_len(&self) -> usize {
+        self.descs.iter().filter(|d| !d.write).map(|d| d.len as usize).sum()
+    }
+
+    /// All device-readable bytes, concatenated. Buffers outside guest memory
+    /// are skipped; reading stops before [`MAX_REQUEST`] bytes are exceeded,
+    /// because the guest chooses the lengths.
     pub fn read_all(&self, mem: &GuestMemory) -> Vec<u8> {
         let mut out = Vec::new();
         for d in self.descs.iter().filter(|d| !d.write) {
+            if d.len as usize > MAX_REQUEST - out.len() {
+                break;
+            }
+            // Checked first: a length is only trusted once it names real memory.
+            if !mem.is_ram(d.addr, d.len as usize) {
+                continue;
+            }
             let start = out.len();
             out.resize(start + d.len as usize, 0);
             if mem.read(d.addr, &mut out[start..]).is_err() {
@@ -285,6 +315,12 @@ impl VirtioPci {
             msix: vec![MsixEntry { masked: true, ..Default::default() }; vectors],
             msix_pending: 0,
         }
+    }
+
+    /// Number of queues (fuzz harness).
+    #[cfg(feature = "fuzzing")]
+    pub fn queue_count(&self) -> usize {
+        self.queues.len()
     }
 
     fn device_features(&self) -> u64 {
@@ -592,5 +628,65 @@ impl PciDevice for VirtioPci {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_queue::TestQueue;
+    use super::*;
+
+    #[test]
+    fn rings_at_the_end_of_the_address_space_name_no_memory() {
+        let mem = GuestMemory::new(&[(0, 1 << 20)]).unwrap();
+        let mut t = TestQueue::new(&mem, 0x1000);
+        t.add(&mem, &[(0x8000, 16, false)]);
+        for (avail, desc, used) in [(u64::MAX - 1, 0x1000, 0x1800), (0x1400, u64::MAX - 8, 0x1800), (0x1400, 0x1000, u64::MAX - 3)] {
+            let mut q = t.queue.clone();
+            (q.avail, q.desc, q.used) = (avail, desc, used);
+            // Nothing overflows; a ring in the wrong place yields nothing.
+            if let Some(c) = q.pop(&mem) {
+                assert!(!c.descs.is_empty() || desc != 0x1000);
+            }
+            q.push_used(&mem, 0, 16);
+            let mut low = [0u8; 16];
+            mem.read(0, &mut low).unwrap();
+            assert_eq!(low, [0; 16], "sums must not wrap around to low memory");
+        }
+    }
+
+    #[test]
+    fn a_disabled_queue_takes_no_completions() {
+        // A request finishes after the driver set the queue size to 0 or
+        // disabled the queue: nothing is written, nothing divides by zero.
+        let mem = GuestMemory::new(&[(0, 1 << 20)]).unwrap();
+        let mut t = TestQueue::new(&mem, 0x1000);
+        t.queue.size = 0;
+        t.queue.push_used(&mem, 0, 16);
+        t.queue.size = 64;
+        t.queue.ready = false;
+        t.queue.push_used(&mem, 0, 16);
+        assert_eq!(mem.read_u16(t.queue.used + 2).unwrap(), 0);
+        t.queue.ready = true;
+        t.queue.push_used(&mem, 0, 16);
+        assert_eq!(mem.read_u16(t.queue.used + 2).unwrap(), 1);
+    }
+
+    #[test]
+    fn chains_longer_than_the_limit_are_not_read() {
+        let mem = GuestMemory::new(&[(0, 1 << 20)]).unwrap();
+        let chain = Chain {
+            head: 0,
+            descs: vec![
+                Desc { addr: 0x1000, len: 16, write: false },
+                Desc { addr: 0x1000, len: u32::MAX, write: false },
+                Desc { addr: 0x1000, len: u32::MAX, write: false },
+            ],
+        };
+        assert_eq!(chain.readable_len(), 16 + 2 * u32::MAX as usize);
+        assert_eq!(chain.read_all(&mem).len(), 16);
+        // Buffers outside memory are skipped without being allocated.
+        let outside = Chain { head: 0, descs: vec![Desc { addr: 2 << 20, len: 60 << 20, write: false }] };
+        assert!(outside.read_all(&mem).is_empty());
     }
 }
