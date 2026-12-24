@@ -4242,14 +4242,14 @@ dependencies = [
 
 [[package]]
 name = "vc-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "png",
 ]
 
 [[package]]
 name = "vc-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4263,7 +4263,7 @@ dependencies = [
 
 [[package]]
 name = "vc-backends"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -4276,7 +4276,7 @@ dependencies = [
 
 [[package]]
 name = "vc-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4300,7 +4300,7 @@ dependencies = [
 
 [[package]]
 name = "vc-disk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4310,7 +4310,7 @@ dependencies = [
 
 [[package]]
 name = "vc-guest-tests"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "vc-hyperv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -4334,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "vc-svga3d"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4343,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "vc-tpm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -4364,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "vc-vmm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4391,7 +4391,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "virtualcraft"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4410,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "virtualcraft-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4428,7 +4428,7 @@ dependencies = [
 
 [[package]]
 name = "virtualcraft-vmm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
