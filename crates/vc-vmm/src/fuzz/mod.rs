@@ -15,6 +15,7 @@ mod files;
 mod fs;
 mod pci;
 mod platform;
+mod vnc;
 mod virtio;
 
 use std::sync::Arc;
@@ -27,6 +28,7 @@ pub type Target = (&'static str, fn(&[u8]));
 pub fn seeds(target: &str) -> Vec<Vec<u8>> {
     match target {
         "state-file" => vec![files::state_seed()],
+        "vnc" => vec![vnc::seed()],
         _ => Vec::new(),
     }
 }
@@ -54,6 +56,7 @@ pub fn targets() -> &'static [Target] {
         ("netswitch", files::netswitch),
         ("guest-rpc", files::guest_rpc),
         ("state-file", files::state_file),
+        ("vnc", vnc::vnc),
         ("platform", platform::platform),
         ("device-state", platform::device_state),
     ]

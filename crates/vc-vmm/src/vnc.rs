@@ -2232,3 +2232,16 @@ mod tests {
         assert_eq!(read_n(&mut c, len).unwrap(), b"Too many connections");
     }
 }
+
+/// Serves one connection on the calling thread (fuzzing and tests).
+#[cfg(feature = "fuzzing")]
+pub(crate) fn serve_one(stream: TcpStream, host: Arc<dyn VncHost>, password: Option<String>) -> Result<()> {
+    let ctx = Arc::new(Ctx {
+        host,
+        name: "fuzz".into(),
+        password,
+        cache: Mutex::new(Cache { at: Instant::now(), base: None, drawn: None }),
+        clients: AtomicUsize::new(0),
+    });
+    client(stream, &ctx)
+}
