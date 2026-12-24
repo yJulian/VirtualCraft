@@ -369,7 +369,8 @@ in through `KVM_SIGNAL_MSI` (level-triggered vectors also get a GSI route so KVM
 reaches vCPU 0 through `KVM_INTERRUPT` and interrupt-window exits, unknown MSRs read as zero
 (`KVM_CAP_X86_USER_SPACE_MSR`), and each vCPU gets its APIC ID and a flat core topology in CPUID. Live
 snapshots save KVM's own vCPU state (registers, XSAVE, local APIC, events, MSRs). A `CLI; HLT` never leaves
-`KVM_RUN` with the in-kernel local APIC, so vCPU 0 is kicked once a second to notice it and power the VM off as on WHPX.
+`KVM_RUN` with the in-kernel local APIC (nor WHPX's run call), so both backends kick vCPU 0 once a second to notice
+it and power the VM off.
 
 Tested (December 2026, WSL2 with nested KVM, kernel 6.18, Intel; `virtualcraft-cli`/`virtualcraft-vmm`, no GUI):
 
@@ -643,7 +644,6 @@ other than 0) and `Vm::wait_for`.
 * **Logs** of all VMs are in `target/guest-tests/<case>/`; a failure also prints the end of the serial and process log.
 * **Exit code**: 0 passed, 1 failed, 77 nothing tested. Without a usable hypervisor all cases are reported as
   skipped (77), never as passed. Single cases are skipped if the host lacks a CPU model or the enlightenments.
-* **Known failure** (WHPX, December 2026): `halt` (a `CLI; HLT` does not leave the hypervisor). It passes on KVM.
 * **Guest image**: one Alpine `virt` ISO, version and SHA-256 pinned in `src/image.rs`, downloaded once into the
   user's cache directory and verified on every run. Kernel and initramfs of the direct boot cases come out of
   the same ISO. `--bench` installs fio in the guest from Alpine's (signed) package repository.

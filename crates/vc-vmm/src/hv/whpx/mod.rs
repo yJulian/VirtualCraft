@@ -69,6 +69,7 @@ impl Hypervisor for Whpx {
             partition.create_vcpu(vp)?;
         }
         cpuid.push(super::x2apic_cpuid(x2apic));
+        spawn_halt_watch(Arc::downgrade(&partition));
         Ok(Arc::new(WhpxVm {
             partition,
             cpuid: cpuid.into(),
@@ -459,6 +460,33 @@ const SAVED_REGISTERS: &[u32] = &[
     0x8000_0000, 0x8000_0001, 0x8000_0002, 0x8000_0005,
 ];
 
+/// How often vCPU 0 is kicked to look for a final halt.
+const HALT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// With the hypervisor's local APIC, a `CLI; HLT` stays inside
+/// `WHvRunVirtualProcessor` for good (no `X64_HALT` exit). vCPU 0 is
+/// therefore kicked once a second; [`HvVcpu::run`] then checks whether it
+/// sits halted with interrupts off. Ends with the VM.
+fn spawn_halt_watch(partition: std::sync::Weak<Partition>) {
+    let _ = std::thread::Builder::new().name("whpx-halt-watch".into()).spawn(move || loop {
+        std::thread::sleep(HALT_WATCH_INTERVAL);
+        let Some(partition) = partition.upgrade() else { return };
+        // A running guest only loses one exit's worth of time; for a paused
+        // one the next run returns at once.
+        partition.cancel_run(0);
+    });
+}
+
+/// HLT with interrupts disabled: only an NMI or INIT could wake the vCPU,
+/// which the device model never sends to the boot CPU. A halted nested guest
+/// is different: interrupts wake its hypervisor whatever its own RFLAGS say.
+fn halted_for_good(p: &Partition, vp: u32, nested: bool, rflags: u64) -> bool {
+    const RFLAGS_IF: u64 = 1 << 9;
+    rflags & RFLAGS_IF == 0
+        && p.get_register(vp, INTERNAL_ACTIVITY_STATE).is_ok_and(|a| a.low & HALT_SUSPEND != 0)
+        && !(nested && in_nested_guest(p, vp))
+}
+
 /// Registers of nested virtualization besides the nested state (Intel and
 /// AMD; the host has one or the other).
 const NESTED_REGISTERS: &[u32] = &[reg::FEATURE_CONTROL, reg::AMD_VM_HSAVE_PA, reg::AMD_VM_CR];
@@ -792,17 +820,20 @@ impl HvVcpu for WhpxVcpu {
                 advance_rip(p, vp, exit)?;
             }
             exit_reason::X64_HALT => {
-                // With the emulated LAPIC, HLT only exits when the guest can
-                // never be woken up again (interrupts disabled).
-                // A nested guest's hypervisor can still be, whatever the
-                // nested guest's own RFLAGS say.
+                // Only without the hypervisor's local APIC, which the VMM
+                // always uses; kept for completeness.
                 if exit.vp_context.rflags & (1 << 9) == 0 && !(self.nested && in_nested_guest(p, vp)) {
                     return Ok(VcpuExit::Halted);
                 }
             }
             exit_reason::X64_APIC_EOI => exits.eoi(exit.first_u32() as u8),
             exit_reason::X64_INTERRUPT_WINDOW => self.pic.window_requested = false,
-            exit_reason::CANCELED => {}
+            // The kick of `spawn_halt_watch` (or any other).
+            exit_reason::CANCELED => {
+                if vp == 0 && halted_for_good(p, vp, self.nested, exit.vp_context.rflags) {
+                    return Ok(VcpuExit::Halted);
+                }
+            }
             exit_reason::UNRECOVERABLE_EXCEPTION => return Ok(VcpuExit::Shutdown),
             exit_reason::INVALID_VP_REGISTER_VALUE => {
                 anyhow::bail!("invalid register state (RIP {:#x})", exit.vp_context.rip)

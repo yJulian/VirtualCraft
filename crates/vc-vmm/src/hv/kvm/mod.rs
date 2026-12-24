@@ -22,7 +22,7 @@
 //!   [`HvVcpu::run`] re-enters right away after one; a kick then makes that
 //!   KVM_RUN finish the instruction and return before running the guest.
 //! * `CLI; HLT` never leaves KVM_RUN (in-kernel local APIC); a once-a-second
-//!   kick of vCPU 0 finds it and reports [`VcpuExit::Halted`] like WHPX.
+//!   kick of vCPU 0 finds it and reports [`VcpuExit::Halted`] (as on WHPX).
 //! * Hyper-V enlightenments ([`hyperv`]) are KVM's own emulation: the
 //!   leaves of `KVM_GET_SUPPORTED_HV_CPUID` (filtered) replace KVM's
 //!   kvmclock leaves, SynIC v2 is enabled on every vCPU, and snapshots
@@ -97,9 +97,9 @@ impl Hypervisor for Kvm {
 const HALT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// With the in-kernel local APIC, a `CLI; HLT` blocks inside `KVM_RUN` for
-/// good (no exit). WHPX reports it, and the VM loop powers off. To match,
-/// vCPU 0 is kicked once a second; [`HvVcpu::run`] then checks whether it
-/// sits halted with interrupts off. Ends with the VM.
+/// good (no exit). To let the VM loop power off, vCPU 0 is kicked once a
+/// second; [`HvVcpu::run`] then checks whether it sits halted with
+/// interrupts off. Ends with the VM. WHPX needs the same.
 fn spawn_halt_watch(inner: std::sync::Weak<Inner>) {
     let _ = std::thread::Builder::new().name("kvm-halt-watch".into()).spawn(move || loop {
         std::thread::sleep(HALT_WATCH_INTERVAL);
