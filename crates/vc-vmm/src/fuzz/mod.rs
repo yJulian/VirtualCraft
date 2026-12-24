@@ -10,6 +10,7 @@
 //! The list [`targets`] is the registry; `cargo-fuzz` could call the same
 //! functions from `fuzz_target!`.
 
+mod broker;
 mod display;
 mod files;
 mod fs;
@@ -29,6 +30,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
     match target {
         "state-file" => vec![files::state_seed()],
         "vnc" => vec![vnc::seed()],
+        "broker" => vec![broker::seed()],
         _ => Vec::new(),
     }
 }
@@ -57,6 +59,7 @@ pub fn targets() -> &'static [Target] {
         ("guest-rpc", files::guest_rpc),
         ("state-file", files::state_file),
         ("vnc", vnc::vnc),
+        ("broker", broker::broker),
         ("platform", platform::platform),
         ("device-state", platform::device_state),
     ]
