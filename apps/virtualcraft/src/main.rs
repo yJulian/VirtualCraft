@@ -6,6 +6,7 @@ mod bridge_ui;
 mod chrome;
 mod clipboard;
 mod clone_dialog;
+mod cloud_dialog;
 mod console;
 mod create;
 mod display;
@@ -36,6 +37,7 @@ use vc_core::units::format_size;
 use vc_core::{runtime, Library, VmBundle, VmState};
 
 use clone_dialog::CloneDialog;
+use cloud_dialog::CloudDialog;
 use console::ConsoleView;
 use create::CreateDialog;
 use display::DisplayView;
@@ -145,6 +147,7 @@ struct App {
     poller: StatusPoller,
     create: Option<CreateDialog>,
     clone: Option<CloneDialog>,
+    cloud: Option<CloudDialog>,
     /// Settings editors by bundle; an unsaved one survives switching VMs.
     settings: HashMap<PathBuf, SettingsEditor>,
     display: Option<DisplayView>,
@@ -184,6 +187,7 @@ impl App {
             poller: StatusPoller::new(&cc.egui_ctx),
             create: None,
             clone: None,
+            cloud: None,
             settings: HashMap::new(),
             display: None,
             consoles: HashMap::new(),
@@ -261,6 +265,17 @@ impl App {
     fn open_create(&mut self) {
         let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
         self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names, vc_core::catalog::iso_dir(self.lib.base_dir())));
+    }
+
+    fn open_cloud(&mut self) {
+        let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
+        let ports: Vec<u16> = self
+            .vms
+            .iter()
+            .filter_map(|v| v.bundle.as_ref().ok())
+            .flat_map(|b| b.config.network.forwards.iter().map(|f| f.host_port))
+            .collect();
+        self.cloud = Some(CloudDialog::new(self.lib.vm_dir(), vc_core::cloudimg::cache_dir(self.lib.base_dir()), names, &ports));
     }
 
     fn open_clone(&mut self, vm: VmBundle) {
@@ -508,6 +523,10 @@ impl App {
                 ui.menu_button("File", |ui| {
                     if ui.add(egui::Button::new("New VM …").shortcut_text("Ctrl+N")).clicked() {
                         self.open_create();
+                        ui.close_menu();
+                    }
+                    if ui.button("New VM from cloud image …").on_hover_text("Official Ubuntu, Debian, Fedora or Alpine image, set up by cloud-init").clicked() {
+                        self.open_cloud();
                         ui.close_menu();
                     }
                     if ui.button("Open VM bundle (.vcvm) …").clicked() {
@@ -1407,6 +1426,27 @@ impl App {
                     }));
                 }
                 Some(create::Outcome::Cancel) => self.create = None,
+                None => {}
+            }
+        }
+
+        if let Some(dialog) = &mut self.cloud {
+            match dialog.show(ctx) {
+                Some(cloud_dialog::Outcome::Create(req)) => {
+                    self.cloud = None;
+                    let req = *req;
+                    let name = req.vm.name.clone();
+                    let cancel = jobs::CancelFlag::default();
+                    let flag = cancel.clone();
+                    let progress = jobs::Progress::default();
+                    self.jobs.push(Job::spawn_with(ctx, format!("Create “{name}” from a cloud image"), progress, Some(cancel), None, move |p| {
+                        let image = vc_core::cloudimg::fetch(req.entry, &req.cache, flag.as_atomic(), &mut |d, t| p.set(d, t))?;
+                        p.set(0, 0);
+                        let bundle = vc_core::cloudimg::create_vm(&req.vm, &image, &mut |d, t| p.set(d, t))?;
+                        Ok(JobDone::Register { root: bundle.root.clone(), message: format!("VM “{name}” created; the first boot configures it") })
+                    }));
+                }
+                Some(cloud_dialog::Outcome::Cancel) => self.cloud = None,
                 None => {}
             }
         }
