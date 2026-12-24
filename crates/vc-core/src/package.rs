@@ -112,9 +112,21 @@ fn embed_name(dir: &str, path: &Path, taken: &[Source]) -> String {
 pub fn pack(bundle: &VmBundle, output: &Path, opts: &PackOptions, progress: Progress) -> Result<PackageManifest> {
     let mut sources = Vec::new();
     walk(&bundle.root, &bundle.root, &mut sources)?;
+    // A linked clone is packed as a standalone VM: its disks are flattened.
+    let mut temp = crate::template::TempFiles::default();
+    let flattened = crate::template::flatten_for_pack(bundle, output, &mut temp, &mut |_, _| {})?;
+    for (rel, flat) in &flattened {
+        if let Some(s) = sources.iter_mut().find(|s| &s.rel == rel) {
+            s.size = fs::metadata(flat)?.len();
+            s.abs = flat.clone();
+        }
+    }
 
     // Embed external files and rewrite the config to bundle-relative paths.
     let mut config = bundle.config.clone();
+    if !flattened.is_empty() {
+        config.linked_base = None;
+    }
     let embed = |path: &mut PathBuf, dir: &str, sources: &mut Vec<Source>| -> Result<()> {
         if bundle.contains(path) {
             *path = bundle.relativize(&bundle.resolve(path));
@@ -386,6 +398,9 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
     let mut bundle = VmBundle::open(&target)?;
     if new_identity {
         bundle.config.id = Uuid::new_v4();
+        // A copy of a template is a normal VM; its clones belong to the original.
+        bundle.config.template = false;
+        let _ = fs::remove_file(bundle.root.join(crate::template::TEMPLATE_FILE));
         bundle.save()?;
     }
     Ok(UnpackResult { manifest, bundle })

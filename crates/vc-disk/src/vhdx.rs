@@ -1035,6 +1035,13 @@ pub fn parent_of(path: &Path) -> Result<Option<PathBuf>> {
     Ok(VhdxDisk::open(path, true)?.parent.map(|p| p.path))
 }
 
+/// Identity of a disk's current contents (its DataWriteGuid as Windows writes
+/// it into `parent_linkage`); differencing children refer to it, so a change
+/// shows up as a different value.
+pub fn data_write_id(path: &Path) -> Result<String> {
+    Ok(linkage_string(&VhdxDisk::open(path, true)?.data_write_guid()))
+}
+
 /// Merges the parent of the differencing disk at `path` into it and links it
 /// to the grandparent instead (or makes it a standalone dynamic disk). The
 /// parent itself is not modified; afterwards nothing on this chain needs it.

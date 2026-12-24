@@ -73,6 +73,7 @@ impl VmBundle {
 
     /// Writes `vm.toml` atomically.
     pub fn save(&self) -> Result<()> {
+        crate::template::check_save_allowed(self)?;
         let text = toml::to_string_pretty(&self.config)?;
         let tmp = self.root.join(format!("{CONFIG_FILE}.tmp"));
         fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;

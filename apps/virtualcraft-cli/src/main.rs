@@ -197,6 +197,9 @@ enum Command {
     /// Official cloud images (Ubuntu, Debian, Fedora, Alpine): download and create VMs with cloud-init
     #[command(subcommand)]
     Cloud(CloudCommand),
+    /// Templates and linked clones: mark a stopped VM as a template, create clones that share its disks
+    #[command(subcommand)]
+    Template(TemplateCommand),
     /// Removes a VM from the library
     Remove {
         vm: String,
@@ -471,6 +474,25 @@ enum IsoCommand {
         /// Catalog id (see `iso list`)
         id: String,
     },
+}
+
+#[derive(Subcommand)]
+enum TemplateCommand {
+    /// Marks a stopped VM as a template (it cannot be started or changed; its disks are write-protected)
+    Mark { vm: String },
+    /// Turns a template without clones back into a normal VM
+    Unmark { vm: String },
+    /// Creates a linked clone: differencing disks on the template's disks, with its own ID, MAC address, EFI variables and TPM
+    Clone {
+        template: String,
+        name: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Lists the linked clones of a template
+    Clones { template: String },
+    /// Turns a linked clone into an independent VM (copies the shared data into its disks)
+    Full { vm: String },
 }
 
 #[derive(Subcommand)]
@@ -1049,6 +1071,12 @@ fn run(cli: Cli) -> Result<()> {
             println!("ID:          {}", c.id);
             println!("Bundle:      {}", b.root.display());
             println!("Status:      {}", runtime::state(&b).label());
+            if c.template {
+                println!("Template:    yes ({} linked clone(s))", vc_core::template::clones(&b).len());
+            }
+            if let Some(l) = &c.linked_base {
+                println!("Linked to:   template “{}” ({})", l.template_name, l.template_root.display());
+            }
             if let Some(s) = runtime::summary(&b) {
                 println!("Backend:     {} ({}), PID {}", s.backend.label(), s.accelerator, s.pid);
                 println!("Console:     {}", s.serial);
@@ -1727,9 +1755,53 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
+        Command::Template(cmd) => match cmd {
+            TemplateCommand::Mark { vm } => {
+                let mut b = lib.find(&vm)?;
+                vc_core::template::mark(&mut b)?;
+                println!("“{}” is now a template. Create clones with `virtualcraft-cli template clone \"{}\" <name>`.", b.config.name, b.config.name);
+            }
+            TemplateCommand::Unmark { vm } => {
+                let mut b = lib.find(&vm)?;
+                vc_core::template::unmark(&mut b)?;
+                println!("“{}” is a normal VM again.", b.config.name);
+            }
+            TemplateCommand::Clone { template, name, dir } => {
+                let t = lib.find(&template)?;
+                let dest = dir.unwrap_or_else(|| lib.vm_dir());
+                let c = vc_core::template::create_linked(&t, &name, &dest, &mut |_, _| {})?;
+                lib.add(&c.root)?;
+                println!("Linked clone “{}” created: {}", c.config.name, c.root.display());
+            }
+            TemplateCommand::Clones { template } => {
+                let t = lib.find(&template)?;
+                if !t.config.template {
+                    bail!("“{}” is not a template", t.config.name);
+                }
+                let list = vc_core::template::clones(&t);
+                if list.is_empty() {
+                    println!("No linked clones.");
+                }
+                for c in list {
+                    println!("{}  {}  {}", &c.vm.to_string()[..8], c.name, c.root.display());
+                }
+            }
+            TemplateCommand::Full { vm } => {
+                let mut b = lib.find(&vm)?;
+                vc_core::template::make_full(&mut b, &mut progress_printer("Copying"))?;
+                eprintln!();
+                println!("“{}” is an independent VM now.", b.config.name);
+            }
+        },
+
         Command::Remove { vm, delete_files } => {
             let b = lib.find(&vm)?;
             ensure_stopped(&b)?;
+            if delete_files {
+                vc_core::template::release_for_removal(&b)?;
+            } else {
+                vc_core::template::guard_removal(&b)?;
+            }
             lib.remove(&b.root)?;
             if delete_files {
                 std::fs::remove_dir_all(&b.root)?;

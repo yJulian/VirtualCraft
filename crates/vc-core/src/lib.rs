@@ -26,6 +26,7 @@ pub mod monitor;
 pub mod runtime;
 pub mod snapshot;
 pub mod stats;
+pub mod template;
 pub mod unattend;
 pub mod units;
 mod util;
