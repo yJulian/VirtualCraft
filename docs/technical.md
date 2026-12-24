@@ -906,10 +906,55 @@ the disk – flatten with `qemu-img convert` first), **encryption**, extended L2
 and unknown incompatible feature bits. Compressed clusters (zlib/deflate) are supported; **zstd** clusters are
 reported as unsupported (no zstd crate in the tree). Internal snapshots are ignored (the active state is read).
 
+### Image lists (`vc_core::imagelist`)
+
+Which ISOs and cloud images are offered for download is in **image lists**. VirtualCraft's own list is a file in a
+repository of its own, <https://github.com/yJulian/virtualcraft-images> (`images.toml`), so that a new release of a
+distribution needs no new VirtualCraft. More lists can be added: *File → Image lists …* or
+
+```sh
+virtualcraft-cli images lists                              # numbers, content, problems
+virtualcraft-cli images add https://example.org/images.toml   # or the full path of a file
+virtualcraft-cli images disable 1                          # 1 is VirtualCraft's own list
+virtualcraft-cli images update                             # now; otherwise once a day when needed
+virtualcraft-cli images check my-images.toml --online      # for authors: format, checksums, images
+```
+
+Lists are fetched when the wizard, the cloud image dialog, `iso` or `cloud` needs them and the last copy is older than a
+day (after a failure not again for an hour); VirtualCraft does not ask for them in the background otherwise. Copies are
+in `<library>/ImageLists/`. A list that cannot be fetched or read never replaces the last good one. `crates/vc-core/images.toml`
+is built into the program and serves until a list with the same or a newer date in `updated` was fetched; take over the
+current list there before a release.
+
+```toml
+format = 1                       # a higher number: needs a newer VirtualCraft
+name = "My images"
+updated = "2026-12-24"
+
+[[iso]]                          # or [[cloud]]: qcow2 image with cloud-init (.qcow2, .img)
+id = "alpine"                    # a-z, 0-9, "-" and "."; for the command line
+name = "Alpine Linux"
+version = "3.25.0"
+kind = "linux"                   # or "bsd"; may be left out
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/"   # folder, ends with "/"
+file = "alpine-standard-3.25.0-x86_64.iso"   # one "*" stands for the newest that fits in the checksum file
+size = 396_361_728               # shown before the download, roughly
+checksums = "alpine-standard-3.25.0-x86_64.iso.sha256"   # file in the folder, or a full https:// address
+# sha256 = "…"                   # instead of checksums, for a fixed file
+```
+
+An entry that is no good (or that an older VirtualCraft does not know) is left out and named in `images lists`; the others
+are used. If two lists have the same ID, the first list keeps it and the other image is called `id@<number of the list>`.
+
+**Trust.** A list says where images come from and which checksum counts: whoever writes it decides what is
+downloaded. Lists and checksum files are only loaded over HTTPS; there is no signature on them. File names
+from lists and checksum files may not be paths, devices or streams, only `.iso`, `.qcow2` and `.img` are downloaded, and the
+ISOs of added lists have a folder of their own (`ISOs/list-<hash>/`), so that they cannot pass for those of another list.
+
 ### Cloud images (`vc_core::cloudimg`)
 
 `virtualcraft-cli cloud list|download <id>|create <name> --image <id|file> …` and *File → New VM from cloud
-image …* in the GUI. The catalog (`CLOUD_IMAGES`: Ubuntu 24.04, Debian 13, Fedora 45) points at the
+image …* in the GUI. The image lists (see above; Ubuntu 24.04, Debian 13, Fedora 45) point at the
 distributions' own HTTPS servers; each image is verified against the SHA-256/512 checksum file the distribution
 publishes next to it (over the same TLS connection, no GPG check) before it is used. The file is cached in
 `<library>/CloudImages/` under a name that contains the start of the hash, so a changed upstream image is fetched
@@ -961,7 +1006,7 @@ and never opened from the library cannot be known. Snapshots, disk tools, TPM co
 template; `start_noted` checks this before the automatic snapshot. Imported copies of a cloud-init VM (new ID, new
 MAC) get a new seed instance ID, as clones do, so the guest configures its network again.
 Cloud images: Alpine's `cloudinit` image (tiny-cloud) does not apply this seed (user, keys, disk growth), so it
-is not in the catalog.
+is not in the list.
 
 
 ### Encrypted TPM state

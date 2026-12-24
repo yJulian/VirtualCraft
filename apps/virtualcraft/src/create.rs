@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -13,6 +14,7 @@ use eframe::egui::{
 use vc_backends::ops::{tpm_encryption_default, TpmEncryption, TpmEncryptionDefault};
 use vc_backends::Backends;
 use vc_core::catalog::{self, Entry, Kind, Resolved};
+use vc_core::imagelist::ImageLists;
 use vc_core::tpmkey::{self, Passphrase, MIN_PASSPHRASE, OS_STORE};
 use vc_core::unattend::{self, HostDefaults, UbuntuSetup, WindowsSetup};
 use vc_core::units::format_size;
@@ -231,7 +233,7 @@ pub enum Outcome {
 }
 
 pub struct DownloadRequest {
-    pub entry: &'static Entry,
+    pub entry: Arc<Entry>,
     pub resolved: Resolved,
     pub dir: PathBuf,
     /// Shared with the wizard, which shows them and offers "Cancel".
@@ -241,8 +243,8 @@ pub struct DownloadRequest {
 
 /// A catalog image being downloaded by an app job.
 struct ActiveDownload {
-    id: &'static str,
-    name: &'static str,
+    id: String,
+    name: String,
     path: PathBuf,
     progress: Progress,
     cancel: CancelFlag,
@@ -268,9 +270,10 @@ pub struct CreateDialog {
     error: Option<String>,
     iso_dir: PathBuf,
     iso_source: IsoSource,
-    catalog: Vec<(&'static Entry, Option<PathBuf>)>,
+    lists: Arc<ImageLists>,
+    catalog: Vec<(Arc<Entry>, Option<PathBuf>)>,
     catalog_checked: Instant,
-    resolving: Option<(&'static Entry, Receiver<Result<Resolved, String>>)>,
+    resolving: Option<(Arc<Entry>, Receiver<Result<Resolved, String>>)>,
     /// Images whose download was started from this dialog (id, final path).
     downloading: Vec<ActiveDownload>,
     /// Side padding of the page (the footer line spans it).
@@ -335,7 +338,7 @@ const DISK_IMAGES: &[&str] = &["vhdx", "vhd", "img", "raw"];
 
 impl CreateDialog {
     /// `portable`: a portable installation does not tie VMs to this computer.
-    pub fn new(vm_dir: &Path, existing_names: Vec<String>, iso_dir: PathBuf, portable: bool) -> Self {
+    pub fn new(vm_dir: &Path, existing_names: Vec<String>, iso_dir: PathBuf, lists: Arc<ImageLists>, portable: bool) -> Self {
         let host_cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
         CreateDialog {
             req: CreateRequest {
@@ -377,7 +380,8 @@ impl CreateDialog {
             existing_names,
             host_cpus,
             error: None,
-            catalog: catalog::list(&iso_dir),
+            catalog: catalog::list(lists.iso(), &iso_dir),
+            lists,
             iso_dir,
             iso_source: IsoSource::Download,
             catalog_checked: Instant::now(),
@@ -539,8 +543,14 @@ impl CreateDialog {
         }
     }
 
+    /// Newer image lists have arrived.
+    pub fn set_lists(&mut self, lists: Arc<ImageLists>) {
+        self.lists = lists;
+        self.refresh_catalog();
+    }
+
     fn refresh_catalog(&mut self) {
-        self.catalog = catalog::list(&self.iso_dir);
+        self.catalog = catalog::list(self.lists.iso(), &self.iso_dir);
         self.catalog_checked = Instant::now();
     }
 
@@ -551,17 +561,17 @@ impl CreateDialog {
             self.req.os = if entry.kind == Kind::Bsd { OsType::Bsd } else { OsType::Linux };
         }
         if !self.name_edited {
-            self.req.name = self.unique_name(entry.name);
+            self.req.name = self.unique_name(&entry.name);
         }
         self.error = None;
     }
 
     /// Looks up file name and checksum in the background (one small request).
-    fn start_resolve(&mut self, ctx: &egui::Context, entry: &'static Entry) {
+    fn start_resolve(&mut self, ctx: &egui::Context, entry: Arc<Entry>) {
         let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
+        let (ctx, wanted) = (ctx.clone(), entry.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(catalog::resolve(entry).map_err(|e| format!("{e:#}")));
+            let _ = tx.send(catalog::resolve(&wanted).map_err(|e| format!("{e:#}")));
             ctx.request_repaint();
         });
         self.resolving = Some((entry, rx));
@@ -570,7 +580,7 @@ impl CreateDialog {
     /// Picks up the answer of the background lookup; a missing image becomes a download.
     fn poll_resolve(&mut self) -> Option<Outcome> {
         let (entry, rx) = self.resolving.as_ref()?;
-        let entry: &'static Entry = entry;
+        let entry = entry.clone();
         let res = match rx.try_recv() {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("The lookup failed".to_string()),
@@ -583,21 +593,22 @@ impl CreateDialog {
                 None
             }
             Ok(resolved) => {
-                let path = self.iso_dir.join(&resolved.file);
-                self.use_image(entry, &path);
+                let dir = entry.dir(&self.iso_dir);
+                let path = dir.join(&resolved.file);
+                self.use_image(&entry, &path);
                 if path.is_file() {
                     self.refresh_catalog();
                     return None;
                 }
                 let (progress, cancel) = (Progress::default(), CancelFlag::default());
                 self.downloading.push(ActiveDownload {
-                    id: entry.id,
-                    name: entry.name,
+                    id: entry.id.clone(),
+                    name: entry.name.clone(),
                     path,
                     progress: progress.clone(),
                     cancel: cancel.clone(),
                 });
-                Some(Outcome::Download(Box::new(DownloadRequest { entry, resolved, dir: self.iso_dir.clone(), progress, cancel })))
+                Some(Outcome::Download(Box::new(DownloadRequest { entry, resolved, dir, progress, cancel })))
             }
         }
     }
@@ -610,7 +621,7 @@ impl CreateDialog {
         ui.add_space(6.0);
         for d in &self.downloading {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(d.name).strong());
+                ui.label(RichText::new(&d.name).strong());
                 let cancelling = d.cancel.is_cancelled();
                 let button = ui.add_enabled(!cancelling, egui::Button::new(if cancelling { "Cancelling …" } else { "Cancel" }));
                 if button.on_hover_text("Stop the download (it can be resumed later)").clicked() {
@@ -1137,11 +1148,11 @@ impl CreateDialog {
         if self.iso_source != IsoSource::Download {
             return;
         }
-        let mut entries: Vec<(&'static Entry, Option<PathBuf>)> =
+        let mut entries: Vec<(Arc<Entry>, Option<PathBuf>)> =
             self.catalog.iter().filter(|(e, _)| t == Template::Other || e.kind == Kind::Linux).cloned().collect();
         entries.sort_by_key(|(e, _)| (t == Template::Other && e.kind == Kind::Linux) as u8);
         let current = opt_path(&self.req.iso);
-        let busy = self.resolving.as_ref().map(|(e, _)| e.id);
+        let busy = self.resolving.as_ref().map(|(e, _)| e.id.clone());
         ui.add_space(8.0);
         let w = tile_width(ui, 2, 240.0);
         let mut picked = None;
@@ -1151,7 +1162,7 @@ impl CreateDialog {
                 for (e, have) in &entries {
                     let active = self.downloading.iter().find(|d| d.id == e.id);
                     let downloading = active.map(|d| &d.path);
-                    let status = if busy == Some(e.id) {
+                    let status = if busy.as_ref() == Some(&e.id) {
                         "Looking up …".to_string()
                     } else if have.is_some() {
                         format!("✔ Downloaded · {}", format_size(e.size))
@@ -1164,22 +1175,28 @@ impl CreateDialog {
                     } else {
                         format!("{} · {}", e.version, format_size(e.size))
                     };
-                    let subtitle = if have.is_some() { format!("{} · {status}", e.version) } else { status };
+                    let mut subtitle = if have.is_some() { format!("{} · {status}", e.version) } else { status };
+                    if let Some(list) = &e.list {
+                        subtitle += &format!(" · {list}");
+                    }
                     let selected = current.is_some() && (current.as_ref() == have.as_ref() || current.as_ref() == downloading);
                     let icon = if e.kind == Kind::Bsd { Icon::Disc } else { Icon::Penguin };
-                    if tile(ui, Vec2::new(w, 62.0), selected, icon, e.name, &subtitle).clicked() {
-                        picked = Some((*e, have.clone(), downloading.cloned()));
+                    if tile(ui, Vec2::new(w, 62.0), selected, icon, &e.name, &subtitle).clicked() {
+                        picked = Some((e.clone(), have.clone(), downloading.cloned()));
                     }
                 }
             });
         }
         if let Some((e, have, downloading)) = picked {
             if let Some(p) = have.or(downloading) {
-                self.use_image(e, &p);
+                self.use_image(&e, &p);
             } else if self.resolving.is_none() {
                 let ctx = ui.ctx().clone();
                 self.start_resolve(&ctx, e);
             }
+        }
+        if entries.is_empty() {
+            note(ui, "The image lists have nothing for this system. See File > Image lists, or use an ISO file.");
         }
         self.download_rows(ui);
         note(
@@ -1957,7 +1974,7 @@ mod tests {
     }
 
     fn dialog(tmp: &Temp, t: Template) -> CreateDialog {
-        let mut d = CreateDialog::new(&tmp.0, Vec::new(), tmp.0.join("iso"), false);
+        let mut d = CreateDialog::new(&tmp.0, Vec::new(), tmp.0.join("iso"), Arc::default(), false);
         d.select_template(t);
         d
     }

@@ -17,6 +17,7 @@ mod gpu_view;
 #[path = "gpu_view_stub.rs"]
 mod gpu_view;
 mod host_info;
+mod image_lists;
 mod jobs;
 mod keymap;
 mod mic;
@@ -167,6 +168,8 @@ struct App {
     create: Option<CreateDialog>,
     clone: Option<CloneDialog>,
     cloud: Option<CloudDialog>,
+    images: image_lists::Lists,
+    images_dialog: Option<image_lists::ListsDialog>,
 
     tpm: Option<Box<tpm_dialog::TpmDialog>>,
     /// Settings editors by bundle; an unsaved one survives switching VMs.
@@ -209,6 +212,8 @@ impl App {
             create: None,
             clone: None,
             cloud: None,
+            images: Default::default(),
+            images_dialog: None,
 
             tpm: None,
             settings: HashMap::new(),
@@ -285,12 +290,14 @@ impl App {
             .set_bundles(self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().cloned()).collect());
     }
 
-    fn open_create(&mut self) {
+    fn open_create(&mut self, ctx: &egui::Context) {
+        self.images.update(ctx, &self.lib, false);
         let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
-        self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names, vc_core::catalog::iso_dir(self.lib.base_dir()), self.lib.is_portable()));
+        self.create = Some(CreateDialog::new(&self.lib.vm_dir(), names, vc_core::catalog::iso_dir(self.lib.base_dir()), self.images.current.clone(), self.lib.is_portable()));
     }
 
-    fn open_cloud(&mut self) {
+    fn open_cloud(&mut self, ctx: &egui::Context) {
+        self.images.update(ctx, &self.lib, false);
         let names = self.vms.iter().filter_map(|v| v.bundle.as_ref().ok().map(|b| b.config.name.clone())).collect();
         let ports: Vec<u16> = self
             .vms
@@ -298,7 +305,7 @@ impl App {
             .filter_map(|v| v.bundle.as_ref().ok())
             .flat_map(|b| b.config.network.forwards.iter().map(|f| f.host_port))
             .collect();
-        self.cloud = Some(CloudDialog::new(self.lib.vm_dir(), vc_core::cloudimg::cache_dir(self.lib.base_dir()), names, &ports));
+        self.cloud = Some(CloudDialog::new(self.lib.vm_dir(), vc_core::cloudimg::cache_dir(self.lib.base_dir()), names, &ports, &self.images.current));
     }
 
     fn open_clone(&mut self, vm: VmBundle) {
@@ -562,11 +569,16 @@ impl App {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.add(egui::Button::new("New VM …").shortcut_text("Ctrl+N")).clicked() {
-                        self.open_create();
+                        self.open_create(ctx);
                         ui.close_menu();
                     }
                     if ui.button("New VM from cloud image …").on_hover_text("Official Ubuntu, Debian or Fedora image, set up by cloud-init").clicked() {
-                        self.open_cloud();
+                        self.open_cloud(ctx);
+                        ui.close_menu();
+                    }
+                    if ui.button("Image lists …").on_hover_text("Which systems are offered for download").clicked() {
+                        self.images.update(ctx, &self.lib, false);
+                        self.images_dialog = Some(Default::default());
                         ui.close_menu();
                     }
                     if ui.button("Open VM bundle (.vcvm) …").clicked() {
@@ -845,7 +857,7 @@ impl App {
 
     fn list_action(&mut self, ctx: &egui::Context, action: ListAction) {
         match action {
-            ListAction::New => self.open_create(),
+            ListAction::New => self.open_create(ctx),
             ListAction::Select(p) => self.select(p),
             ListAction::Tab(p, tab) => {
                 self.select(p);
@@ -1451,7 +1463,7 @@ impl App {
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.clicked() {
                     if primary {
-                        self.open_create();
+                        self.open_create(ctx);
                     } else {
                         self.pick_package(ctx);
                     }
@@ -1524,6 +1536,21 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.images.poll(&self.lib) {
+            if let Some(d) = &mut self.create {
+                d.set_lists(self.images.current.clone());
+            }
+            if let Some(d) = &mut self.cloud {
+                d.set_lists(&self.images.current);
+            }
+            // Lists that were added meanwhile.
+            self.images.update(ctx, &self.lib, false);
+        }
+        if let Some(dialog) = &mut self.images_dialog {
+            if !dialog.show(ctx, &mut self.lib, &mut self.images) {
+                self.images_dialog = None;
+            }
+        }
         if let Some(dialog) = &mut self.create {
             match dialog.show(ctx) {
                 Some(create::Outcome::Create(req)) => {
@@ -1540,7 +1567,7 @@ impl App {
                     });
                 }
                 Some(create::Outcome::Download(d)) => {
-                    let name = d.entry.name;
+                    let name = d.entry.name.clone();
                     let target = d.dir.join(&d.resolved.file);
                     let (progress, cancel) = (d.progress.clone(), d.cancel.clone());
                     let flag = cancel.clone();
@@ -1564,7 +1591,7 @@ impl App {
                     let flag = cancel.clone();
                     let progress = jobs::Progress::default();
                     self.jobs.push(Job::spawn_with(ctx, format!("Create “{name}” from a cloud image"), progress, Some(cancel), None, move |p| {
-                        let image = vc_core::cloudimg::fetch(req.entry, &req.cache, flag.as_atomic(), &mut |d, t| p.set(d, t))?;
+                        let image = vc_core::cloudimg::fetch(&req.entry, &req.cache, flag.as_atomic(), &mut |d, t| p.set(d, t))?;
                         p.set(0, 0);
                         let bundle = vc_core::cloudimg::create_vm(&req.vm, &image, &mut |d, t| p.set(d, t))?;
                         Ok(JobDone::Register { root: bundle.root.clone(), message: format!("VM “{name}” created; the first boot configures it") })
@@ -1843,7 +1870,7 @@ impl eframe::App for App {
         // Shortcuts, unless a dialog is open or the VM display has the keyboard.
         if self.create.is_none() && self.confirm.is_none() && !matches!(self.tab, Tab::Display | Tab::Console) {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
-                self.open_create();
+                self.open_create(ctx);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
                 self.pick_package(ctx);
             }

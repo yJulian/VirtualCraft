@@ -20,6 +20,7 @@ pub mod control;
 pub mod disktools;
 pub mod framebuffer;
 pub mod guestcrash;
+pub mod imagelist;
 pub mod iso9660;
 pub mod library;
 pub mod lock;

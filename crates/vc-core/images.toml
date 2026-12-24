@@ -1,0 +1,134 @@
+# Images VirtualCraft offers for download.
+#
+# This is the copy built into the program. The program looks for a newer one
+# at the address in `imagelist::OFFICIAL_URL`; the format is described in
+# docs/technical.md ("Image lists").
+
+format = 1
+name = "VirtualCraft"
+updated = "2026-12-24"
+
+# ------------------------------------------------------ installation images
+
+[[iso]]
+id = "fedora"
+name = "Fedora Workstation"
+version = "45"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Workstation/x86_64/iso/"
+file = "Fedora-Workstation-Live-45-1.4.x86_64.iso"
+size = 2_925_092_864
+checksums = "Fedora-Workstation-45-1.4-x86_64-CHECKSUM"
+
+[[iso]]
+id = "ubuntu"
+name = "Ubuntu Desktop"
+version = "24.04 LTS"
+url = "https://releases.ubuntu.com/24.04/"
+file = "ubuntu-24.04*-desktop-amd64.iso"
+size = 6_000_000_000
+checksums = "SHA256SUMS"
+
+[[iso]]
+id = "ubuntu-server"
+name = "Ubuntu Server"
+version = "24.04 LTS"
+url = "https://releases.ubuntu.com/24.04/"
+file = "ubuntu-24.04*-live-server-amd64.iso"
+size = 4_080_000_000
+checksums = "SHA256SUMS"
+
+# "current" moves on to the next Debian; the file name then no longer fits,
+# so that nobody gets Debian 14 as "13".
+[[iso]]
+id = "debian"
+name = "Debian (netinst)"
+version = "13"
+url = "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/"
+file = "debian-13*-amd64-netinst.iso"
+size = 790_000_000
+checksums = "SHA256SUMS"
+
+[[iso]]
+id = "mint"
+name = "Linux Mint Cinnamon"
+version = "22.3"
+url = "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/"
+file = "linuxmint-22.3-cinnamon-64bit.iso"
+size = 3_000_000_000
+checksums = "sha256sum.txt"
+
+[[iso]]
+id = "opensuse-leap"
+name = "openSUSE Leap"
+version = "16.0"
+url = "https://download.opensuse.org/distribution/leap/16.0/offline/"
+file = "Leap-16.0-offline-installer-x86_64.install.iso"
+size = 4_200_000_000
+checksums = "Leap-16.0-offline-installer-x86_64.install.iso.sha512"
+
+[[iso]]
+id = "opensuse-tumbleweed"
+name = "openSUSE Tumbleweed"
+version = "rolling"
+url = "https://download.opensuse.org/tumbleweed/iso/"
+file = "openSUSE-Tumbleweed-DVD-x86_64-Current.iso"
+size = 4_700_000_000
+checksums = "openSUSE-Tumbleweed-DVD-x86_64-Current.iso.sha256"
+
+[[iso]]
+id = "alpine"
+name = "Alpine Linux (standard)"
+version = "3.25.0"
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/"
+file = "alpine-standard-3.25.0-x86_64.iso"
+size = 396_361_728
+checksums = "alpine-standard-3.25.0-x86_64.iso.sha256"
+
+[[iso]]
+id = "freebsd"
+name = "FreeBSD"
+version = "15.1"
+kind = "bsd"
+url = "https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/15.1/"
+file = "FreeBSD-15.1-RELEASE-amd64-disc1.iso"
+size = 1_352_255_488
+checksums = "CHECKSUM.SHA256-FreeBSD-15.1-RELEASE-amd64"
+
+[[iso]]
+id = "freebsd-14"
+name = "FreeBSD"
+version = "14.5"
+kind = "bsd"
+url = "https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/14.5/"
+file = "FreeBSD-14.5-RELEASE-amd64-disc1.iso"
+size = 1_323_923_456
+checksums = "CHECKSUM.SHA256-FreeBSD-14.5-RELEASE-amd64"
+
+# ------------------------------------------- cloud images (with cloud-init)
+
+[[cloud]]
+id = "ubuntu-cloud"
+name = "Ubuntu Server cloud image"
+version = "24.04 LTS"
+url = "https://cloud-images.ubuntu.com/noble/current/"
+file = "noble-server-cloudimg-amd64.img"
+size = 608_000_000
+checksums = "SHA256SUMS"
+
+[[cloud]]
+id = "debian-cloud"
+name = "Debian cloud image (genericcloud)"
+version = "13"
+url = "https://cloud.debian.org/images/cloud/trixie/latest/"
+file = "debian-13-genericcloud-amd64.qcow2"
+size = 342_000_000
+checksums = "SHA512SUMS"
+
+[[cloud]]
+id = "fedora-cloud"
+name = "Fedora Cloud Base"
+version = "45"
+url = "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/"
+file = "Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
+size = 607_000_000
+checksums = "Fedora-Cloud-45-1.4-x86_64-CHECKSUM"

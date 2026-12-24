@@ -2,6 +2,7 @@
 
 mod api;
 mod console;
+mod images;
 mod service;
 mod tpm;
 
@@ -207,7 +208,10 @@ enum Command {
     /// Shows the CA certificate that signs the EK certificates of native
     /// TPMs (for attestation verifiers that should trust them)
     TpmCa,
-    /// Catalog of installation images (Fedora, Ubuntu, Debian, ...)
+    /// Lists of downloadable images: show, add your own, update
+    #[command(subcommand)]
+    Images(images::ImagesCommand),
+    /// Installation images to download (Fedora, Ubuntu, Debian, ...)
     #[command(subcommand)]
     Iso(IsoCommand),
     /// Official cloud images: download and create VMs with cloud-init
@@ -1582,22 +1586,27 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", ca.certificate_pem());
         }
 
+        Command::Images(cmd) => images::run(&mut lib, cmd)?,
+
         Command::Iso(cmd) => {
             let dir = vc_core::catalog::iso_dir(lib.base_dir());
             match cmd {
                 IsoCommand::List => {
                     println!("{:<20} {:<26} {:<10} {:>9}  Status", "ID", "Name", "Version", "Size");
-                    for (e, have) in vc_core::catalog::list(&dir) {
+                    let lists = images::current(&lib);
+                    for (e, have) in vc_core::catalog::list(lists.iso(), &dir) {
                         let status = have.map_or_else(|| "-".to_string(), |p| format!("downloaded: {}", p.display()));
                         println!("{:<20} {:<26} {:<10} {:>9}  {status}", e.id, e.name, e.version, format_size(e.size));
                     }
                 }
                 IsoCommand::Download { id } => {
-                    let entry = vc_core::catalog::find(&id)
+                    let lists = images::current(&lib);
+                    let entry = lists
+                        .find_iso(&id)
                         .with_context(|| format!("unknown image “{id}” – see `virtualcraft-cli iso list`"))?;
                     let cancel = std::sync::atomic::AtomicBool::new(false);
-                    let mut print = progress_printer(entry.name);
-                    let path = vc_core::catalog::download(entry, &dir, &cancel, &mut print)?;
+                    let mut print = progress_printer(&entry.name);
+                    let path = vc_core::catalog::download(entry, &entry.dir(&dir), &cancel, &mut print)?;
                     eprintln!();
                     println!("{}", path.display());
                 }
@@ -1609,22 +1618,25 @@ fn run(cli: Cli) -> Result<()> {
             match cmd {
                 CloudCommand::List => {
                     println!("{:<14} {:<38} {:<10} {:>9}", "ID", "Name", "Version", "Size");
-                    for e in vc_core::cloudimg::CLOUD_IMAGES {
+                    for e in images::current(&lib).cloud() {
                         println!("{:<14} {:<38} {:<10} {:>9}", e.id, e.name, e.version, format_size(e.size));
                     }
                 }
                 CloudCommand::Download { id } => {
-                    let entry = vc_core::cloudimg::find(&id).with_context(|| format!("unknown image “{id}” – see `virtualcraft-cli cloud list`"))?;
+                    let lists = images::current(&lib);
+                    let entry = lists.find_cloud(&id).with_context(|| format!("unknown image “{id}” – see `virtualcraft-cli cloud list`"))?;
                     let cancel = std::sync::atomic::AtomicBool::new(false);
-                    let path = vc_core::cloudimg::fetch(entry, &cache, &cancel, &mut progress_printer(entry.name))?;
+                    let path = vc_core::cloudimg::fetch(entry, &cache, &cancel, &mut progress_printer(&entry.name))?;
                     eprintln!();
                     println!("{}", path.display());
                 }
                 CloudCommand::Create { name, image, disk_size, cpus, memory, user, password, password_hash, ssh_keys, hostname, locale, time_zone, ssh_port, graphical, dir } => {
-                    let source = match vc_core::cloudimg::find(&image) {
+                    let lists = images::current(&lib);
+                    let known = lists.find_cloud(&image);
+                    let source = match known {
                         Some(entry) => {
                             let cancel = std::sync::atomic::AtomicBool::new(false);
-                            let p = vc_core::cloudimg::fetch(entry, &cache, &cancel, &mut progress_printer(entry.name))?;
+                            let p = vc_core::cloudimg::fetch(entry, &cache, &cancel, &mut progress_printer(&entry.name))?;
                             eprintln!();
                             p
                         }
@@ -1653,7 +1665,7 @@ fn run(cli: Cli) -> Result<()> {
                         disk_bytes: parse_size(&disk_size).map_err(anyhow::Error::msg)?,
                         cloud,
                         ssh_host_port: ssh_port,
-                        image_label: vc_core::cloudimg::find(&image).map_or_else(|| image.clone(), |e| format!("{} {}", e.name, e.version)),
+                        image_label: known.map_or_else(|| image.clone(), |e| format!("{} {}", e.name, e.version)),
                         headless: !graphical,
                     };
                     let bundle = vc_core::cloudimg::create_vm(&req, &source, &mut progress_printer("Importing"))?;

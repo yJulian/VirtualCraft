@@ -37,7 +37,7 @@ machine with one command.
   drag & drop of files into the guest, sound and microphone, USB passthrough, VNC access.
 - **Shared folders** – host directories inside the guest via virtio-fs.
 - **Unattended installation** – Windows 10/11 and Ubuntu install themselves from the New-VM wizard;
-  a built-in ISO catalog downloads common Linux distributions and FreeBSD.
+  common Linux distributions and FreeBSD can be downloaded right in the wizard, and you can add your own image lists.
 - **Fast paravirtual devices** – virtio-blk, NVMe and virtio-net (multiqueue) next to SATA, IDE and e1000,
   so stock installers work without extra drivers.
 - **Scales up** – up to 256 vCPUs with x2APIC; Hyper-V enlightenments for Windows guests; memory ballooning.
@@ -134,13 +134,13 @@ usual X11/Wayland development packages.
 ### Your first VM – in the GUI
 
 Start `virtualcraft`, click **+ New**, pick a template (Windows, Linux, …), choose an ISO or download one
-from the catalog, and start the VM. Its screen appears in the **Display** tab; click into it to send
+from the list, and start the VM. Its screen appears in the **Display** tab; click into it to send
 keyboard and mouse to the guest.
 
 ### Your first VM – on the command line
 
 ```powershell
-# Download an installer from the built-in catalog
+# Download an installer (see: virtualcraft-cli iso list)
 virtualcraft-cli iso list
 virtualcraft-cli iso download alpine
 

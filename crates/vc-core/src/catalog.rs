@@ -1,17 +1,17 @@
-//! Catalog of well-known installation images and a resumable, verified
+//! Images on the distributions' own servers, and a resumable, verified
 //! downloader for them.
 //!
-//! The table [`CATALOG`] is the only place to edit when a distribution
-//! publishes a new release. Entries prefer the distribution's checksum file
-//! over hard-coded hashes, and a file name may contain one `*` that is
-//! resolved against that checksum file (so "the newest Ubuntu 24.04 point
-//! release" needs no edit).
+//! Which images there are is in the image lists ([`crate::imagelist`]).
+//! Entries prefer the distribution's checksum file over hard-coded hashes,
+//! and a file name may contain one `*` that is resolved against that checksum
+//! file (so "the newest Ubuntu 24.04 point release" needs no edit).
 
 use std::cmp::Ordering;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -25,139 +25,53 @@ pub enum Kind {
 }
 
 /// Where the expected hash comes from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Checksum {
-    /// A fixed SHA-256 (hex).
-    Sha256(&'static str),
+    /// A fixed SHA-256 (lowercase hex).
+    Sha256(String),
     /// A checksum file next to the image (file name relative to `base`, or a
     /// full URL); the hash is looked up by the image's file name.
-    File(&'static str),
+    File(String),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// Short stable identifier for the CLI (`iso download fedora`).
-    pub id: &'static str,
-    pub name: &'static str,
-    pub version: &'static str,
+    pub id: String,
+    pub name: String,
+    pub version: String,
     pub kind: Kind,
     /// Directory URL (ends with `/`) that contains the image.
-    pub base: &'static str,
+    pub base: String,
     /// File name in `base`; may contain one `*` (see [`resolve`]).
-    pub file: &'static str,
+    pub file: String,
     /// Approximate size in bytes (only for display before the download).
     pub size: u64,
     pub checksum: Checksum,
+    /// Name of the list it is from, if that is not VirtualCraft's own.
+    pub list: Option<String>,
+    /// Folder for the ISOs of that list, so that they cannot pass for others.
+    pub folder: Option<String>,
 }
 
-const GB: u64 = 1_000_000_000;
+impl Entry {
+    /// Where its ISO is kept, below [`iso_dir`].
+    pub fn dir(&self, iso_dir: &Path) -> PathBuf {
+        self.folder.as_ref().map_or_else(|| iso_dir.to_path_buf(), |f| iso_dir.join(f))
+    }
+}
 
-/// All known images. Edit here when a release changes.
-pub const CATALOG: &[Entry] = &[
-    Entry {
-        id: "fedora",
-        name: "Fedora Workstation",
-        version: "45",
-        kind: Kind::Linux,
-        base: "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Workstation/x86_64/iso/",
-        file: "Fedora-Workstation-Live-45-1.4.x86_64.iso",
-        size: 2_925_092_864,
-        checksum: Checksum::File("Fedora-Workstation-45-1.4-x86_64-CHECKSUM"),
-    },
-    Entry {
-        id: "ubuntu",
-        name: "Ubuntu Desktop",
-        version: "24.04 LTS",
-        kind: Kind::Linux,
-        base: "https://releases.ubuntu.com/24.04/",
-        file: "ubuntu-24.04*-desktop-amd64.iso",
-        size: 6 * GB,
-        checksum: Checksum::File("SHA256SUMS"),
-    },
-    Entry {
-        id: "ubuntu-server",
-        name: "Ubuntu Server",
-        version: "24.04 LTS",
-        kind: Kind::Linux,
-        base: "https://releases.ubuntu.com/24.04/",
-        file: "ubuntu-24.04*-live-server-amd64.iso",
-        size: 3 * GB,
-        checksum: Checksum::File("SHA256SUMS"),
-    },
-    Entry {
-        id: "debian",
-        name: "Debian (netinst)",
-        version: "13",
-        kind: Kind::Linux,
-        base: "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/",
-        file: "debian-1*-amd64-netinst.iso",
-        size: 790_000_000,
-        checksum: Checksum::File("SHA256SUMS"),
-    },
-    Entry {
-        id: "mint",
-        name: "Linux Mint Cinnamon",
-        version: "22.3",
-        kind: Kind::Linux,
-        base: "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/",
-        file: "linuxmint-22.3-cinnamon-64bit.iso",
-        size: 3 * GB,
-        checksum: Checksum::File("sha256sum.txt"),
-    },
-    Entry {
-        id: "opensuse-leap",
-        name: "openSUSE Leap",
-        version: "16.0",
-        kind: Kind::Linux,
-        base: "https://download.opensuse.org/distribution/leap/16.0/offline/",
-        file: "Leap-16.0-offline-installer-x86_64.install.iso",
-        size: 4_200_000_000,
-        checksum: Checksum::File("Leap-16.0-offline-installer-x86_64.install.iso.sha512"),
-    },
-    Entry {
-        id: "opensuse-tumbleweed",
-        name: "openSUSE Tumbleweed",
-        version: "rolling",
-        kind: Kind::Linux,
-        base: "https://download.opensuse.org/tumbleweed/iso/",
-        file: "openSUSE-Tumbleweed-DVD-x86_64-Current.iso",
-        size: 4_700_000_000,
-        checksum: Checksum::File("openSUSE-Tumbleweed-DVD-x86_64-Current.iso.sha256"),
-    },
-    Entry {
-        id: "alpine",
-        name: "Alpine Linux (standard)",
-        version: "3.25.0",
-        kind: Kind::Linux,
-        base: "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/",
-        file: "alpine-standard-3.25.0-x86_64.iso",
-        size: 396_361_728,
-        checksum: Checksum::File("alpine-standard-3.25.0-x86_64.iso.sha256"),
-    },
-    Entry {
-        id: "freebsd",
-        name: "FreeBSD",
-        version: "15.1",
-        kind: Kind::Bsd,
-        base: "https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/15.1/",
-        file: "FreeBSD-15.1-RELEASE-amd64-disc1.iso",
-        size: 1_352_255_488,
-        checksum: Checksum::File("CHECKSUM.SHA256-FreeBSD-15.1-RELEASE-amd64"),
-    },
-    Entry {
-        id: "freebsd-14",
-        name: "FreeBSD",
-        version: "14.5",
-        kind: Kind::Bsd,
-        base: "https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/14.5/",
-        file: "FreeBSD-14.5-RELEASE-amd64-disc1.iso",
-        size: 1_323_923_456,
-        checksum: Checksum::File("CHECKSUM.SHA256-FreeBSD-14.5-RELEASE-amd64"),
-    },
-];
-
-pub fn find(id: &str) -> Option<&'static Entry> {
-    CATALOG.iter().find(|e| e.id.eq_ignore_ascii_case(id))
+/// Refuses names from a list or checksum file that are more than the name of
+/// a file (paths, devices, streams, hidden files).
+pub fn check_file_name(name: &str) -> Result<()> {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"._-+~()".contains(&b);
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT");
+    if name.is_empty() || name.len() > 180 || name.starts_with('.') || name.ends_with('.') || !name.bytes().all(ok) || device {
+        bail!("“{}” is not a usable file name", name.escape_default());
+    }
+    Ok(())
 }
 
 /// `<library>/ISOs`.
@@ -284,25 +198,26 @@ pub struct Resolved {
 /// Looks up the current file name and hash of `entry` (one small request).
 pub fn resolve(entry: &Entry) -> Result<Resolved> {
     let ag = agent();
-    let sums = match entry.checksum {
+    let sums = match &entry.checksum {
         Checksum::Sha256(h) => {
             if entry.file.contains('*') {
                 bail!("{}: a fixed hash needs a fixed file name", entry.id);
             }
-            return Ok(Resolved { file: entry.file.into(), url: format!("{}{}", entry.base, entry.file), hash: h.to_ascii_lowercase() });
+            return Ok(Resolved { file: entry.file.clone(), url: format!("{}{}", entry.base, entry.file), hash: h.to_ascii_lowercase() });
         }
         Checksum::File(f) => {
-            let url = if f.starts_with("http") { f.to_string() } else { format!("{}{}", entry.base, f) };
+            let url = if f.starts_with("http") { f.clone() } else { format!("{}{}", entry.base, f) };
             parse_checksums(&fetch_text(&ag, &url)?)
         }
     };
     let file = if entry.file.contains('*') {
-        best_match(entry.file, sums.iter().map(|(n, _)| n.as_str()))
+        best_match(&entry.file, sums.iter().map(|(n, _)| n.as_str()))
             .with_context(|| format!("{}: no image matching {} in the checksum file", entry.name, entry.file))?
             .to_string()
     } else {
-        entry.file.to_string()
+        entry.file.clone()
     };
+    check_file_name(&file).with_context(|| format!("{}: checksum file", entry.name))?;
     let hash = lookup_hash(&sums, &file).with_context(|| format!("{}: no checksum for {file}", entry.name))?;
     Ok(Resolved { url: format!("{}{}", entry.base, file), file, hash })
 }
@@ -436,21 +351,31 @@ pub fn download_resolved(r: &Resolved, dir: &Path, cancel: &AtomicBool, progress
     }
 }
 
-/// The downloaded image of `entry` in `dir`, if any (the newest file that
-/// matches the entry's name; `.part` files do not count).
-pub fn downloaded(entry: &Entry, dir: &Path) -> Option<PathBuf> {
-    let names: Vec<String> = fs::read_dir(dir)
+/// Resolves `entry` and asks the server for the image itself. Returns its
+/// size, if the server says it (to check a list).
+pub fn check_online(entry: &Entry) -> Result<(Resolved, Option<u64>)> {
+    let r = resolve(entry)?;
+    let resp = agent().head(&r.url).call().with_context(|| format!("ask for {}", r.url))?;
+    let size = resp.header("Content-Length").and_then(|v| v.parse().ok());
+    Ok((r, size))
+}
+
+/// The downloaded image of `entry` below [`iso_dir`], if any (the newest file
+/// that matches the entry's name; `.part` files do not count).
+pub fn downloaded(entry: &Entry, iso_dir: &Path) -> Option<PathBuf> {
+    let dir = entry.dir(iso_dir);
+    let names: Vec<String> = fs::read_dir(&dir)
         .ok()?
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
-    best_match(entry.file, names.iter().map(String::as_str)).map(|n| dir.join(n))
+    best_match(&entry.file, names.iter().map(String::as_str)).map(|n| dir.join(n))
 }
 
-/// Entries of the catalog with their downloaded image, if present.
-pub fn list(dir: &Path) -> Vec<(&'static Entry, Option<PathBuf>)> {
-    CATALOG.iter().map(|e| (e, downloaded(e, dir))).collect()
+/// The entries with their downloaded image, if present.
+pub fn list<'a>(entries: impl IntoIterator<Item = &'a Arc<Entry>>, iso_dir: &Path) -> Vec<(Arc<Entry>, Option<PathBuf>)> {
+    entries.into_iter().map(|e| (e.clone(), downloaded(e, iso_dir))).collect()
 }
 
 #[cfg(test)]
@@ -508,13 +433,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vc-catalog-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let ubuntu = find("ubuntu").unwrap();
+        let isos = crate::imagelist::built_in().iso;
+        let find = |id: &str| isos.iter().find(|e| e.id == id).unwrap();
+        let ubuntu = find("ubuntu");
         assert!(downloaded(ubuntu, &dir).is_none());
         fs::write(dir.join("ubuntu-24.04.5.1-desktop-amd64.iso.part"), b"x").unwrap();
         assert!(downloaded(ubuntu, &dir).is_none());
         fs::write(dir.join("ubuntu-24.04.5.1-desktop-amd64.iso"), b"x").unwrap();
         assert!(downloaded(ubuntu, &dir).is_some());
-        assert!(downloaded(find("ubuntu-server").unwrap(), &dir).is_none());
+        assert!(downloaded(find("ubuntu-server"), &dir).is_none());
+        // Another list's image of the same name is another file.
+        let other = Entry { list: Some("Other".into()), folder: Some("list-1".into()), ..ubuntu.clone() };
+        assert!(downloaded(&other, &dir).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -522,17 +452,21 @@ mod tests {
     #[test]
     #[ignore]
     fn every_entry_resolves() {
-        for e in CATALOG {
-            let r = resolve(e).unwrap_or_else(|err| panic!("{}: {err:#}", e.id));
-            println!("{}: {} {}", e.id, r.file, r.hash);
+        let own = crate::imagelist::built_in();
+        for e in own.iso.iter().chain(&own.cloud) {
+            let (r, size) = check_online(e).unwrap_or_else(|err| panic!("{}: {err:#}", e.id));
+            println!("{}: {} {} {size:?}", e.id, r.file, r.hash);
         }
     }
 
     #[test]
-    fn catalog_ids_are_unique() {
-        for (i, a) in CATALOG.iter().enumerate() {
-            assert!(a.base.ends_with('/'));
-            assert!(CATALOG[i + 1..].iter().all(|b| b.id != a.id));
+    fn file_names_stay_in_their_folder() {
+        for good in ["SHA256SUMS", "Leap-16.0.install.iso", "CHECKSUM.SHA256-FreeBSD-15.1", "a+b~1_(2).iso", "console.iso"] {
+            check_file_name(good).unwrap();
+        }
+        let bad = ["", ".", "..", "../a.iso", "a/b.iso", "a\\b.iso", "C:a.iso", "a.iso:s", ".hidden", "a.iso.", "a b.iso"];
+        for name in bad.into_iter().chain(["a\n.iso", "nul.iso", "COM1.iso", "\u{fc}.iso"]) {
+            assert!(check_file_name(name).is_err(), "{name:?}");
         }
     }
 }

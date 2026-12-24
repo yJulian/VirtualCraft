@@ -35,6 +35,12 @@ pub struct AppConfig {
     /// Groups that are folded in the VM list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collapsed_groups: Vec<String>,
+    /// VirtualCraft's own list of downloadable images is not used.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub official_images_off: bool,
+    /// More lists of downloadable images (see [`crate::imagelist`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_lists: Vec<crate::imagelist::ListSetting>,
 }
 
 /// Order of the groups in the VM list: the stored order, then groups only

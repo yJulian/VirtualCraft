@@ -2,16 +2,18 @@
 //! password (stored only as a hash), host name, locale and disk size.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::{self, RichText};
-use vc_core::cloudimg::{self, CloudInit, CloudVmRequest};
+use vc_core::cloudimg::{CloudInit, CloudVmRequest};
 use vc_core::catalog::Entry;
+use vc_core::imagelist::ImageLists;
 use vc_core::unattend::{sanitize_computer_name, validate_linux_user, HostDefaults, UbuntuSetup};
 
 use crate::chrome;
 
 pub struct CloudRequest {
-    pub entry: &'static Entry,
+    pub entry: Arc<Entry>,
     pub vm: CloudVmRequest,
     /// Where downloaded images are kept.
     pub cache: PathBuf,
@@ -23,6 +25,7 @@ pub enum Outcome {
 }
 
 pub struct CloudDialog {
+    images: Vec<Arc<Entry>>,
     image: usize,
     name: String,
     user: String,
@@ -45,11 +48,12 @@ pub struct CloudDialog {
 }
 
 impl CloudDialog {
-    pub fn new(dest_dir: PathBuf, cache: PathBuf, taken: Vec<String>, used_ports: &[u16]) -> Self {
+    pub fn new(dest_dir: PathBuf, cache: PathBuf, taken: Vec<String>, used_ports: &[u16], lists: &ImageLists) -> Self {
         let (locale, _, time_zone) = UbuntuSetup::from_host(&HostDefaults::detect());
         let ssh_port = (2222..2300).find(|p| !used_ports.contains(p)).unwrap_or(2222);
         let name = (1..).map(|i| if i == 1 { "Cloud VM".to_string() } else { format!("Cloud VM {i}") }).find(|n| !taken.contains(n)).unwrap();
         CloudDialog {
+            images: lists.cloud().cloned().collect(),
             image: 0,
             hostname: sanitize_computer_name(&name, 63),
             name,
@@ -72,6 +76,13 @@ impl CloudDialog {
         }
     }
 
+    /// Newer image lists have arrived; the choice stays, if it is still there.
+    pub fn set_lists(&mut self, lists: &ImageLists) {
+        let id = self.images.get(self.image).map(|e| e.id.clone());
+        self.images = lists.cloud().cloned().collect();
+        self.image = self.images.iter().position(|e| Some(&e.id) == id.as_ref()).unwrap_or(0);
+    }
+
     fn build(&self) -> Result<CloudRequest, String> {
         let name = self.name.trim();
         if name.is_empty() {
@@ -86,13 +97,13 @@ impl CloudDialog {
         cloud.locale = self.locale.trim().to_string();
         cloud.time_zone = Some(self.time_zone.trim().to_string()).filter(|t| !t.is_empty());
         cloud.validate().map_err(|e| e.to_string())?;
-        let entry = &cloudimg::CLOUD_IMAGES[self.image];
+        let entry = self.images.get(self.image).ok_or("The image lists have no cloud images (see File > Image lists)")?;
         let min_gib = entry.size.div_ceil(1 << 30).max(4);
         if self.disk_gib < min_gib {
             return Err(format!("The disk needs at least {min_gib} GiB for this image"));
         }
         Ok(CloudRequest {
-            entry,
+            entry: entry.clone(),
             cache: self.cache.clone(),
             vm: CloudVmRequest {
                 name: name.to_string(),
@@ -115,19 +126,22 @@ impl CloudDialog {
             ui.set_width(520.0);
             ui.label(RichText::new("New VM from a cloud image").size(17.0).strong());
             ui.label(
-                RichText::new("Official image from the distribution's server, verified against its published checksum. cloud-init sets the VM up at the first boot.")
+                RichText::new("Image from the distribution's server, verified against its published checksum. cloud-init sets the VM up at the first boot.")
                     .weak(),
             );
             ui.add_space(8.0);
             egui::Grid::new("cloud-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Image");
-                let cur = &cloudimg::CLOUD_IMAGES[self.image];
+                let label = |e: &Entry| {
+                    let list = e.list.as_ref().map(|l| format!(" · {l}")).unwrap_or_default();
+                    format!("{} {} (~{} MB){list}", e.name, e.version, e.size / 1_000_000)
+                };
                 egui::ComboBox::from_id_salt("cloud-image")
-                    .selected_text(format!("{} {}", cur.name, cur.version))
+                    .selected_text(self.images.get(self.image).map_or_else(|| "none".to_string(), |e| label(e)))
                     .width(360.0)
                     .show_ui(ui, |ui| {
-                        for (i, e) in cloudimg::CLOUD_IMAGES.iter().enumerate() {
-                            ui.selectable_value(&mut self.image, i, format!("{} {} (~{} MB)", e.name, e.version, e.size / 1_000_000));
+                        for (i, e) in self.images.iter().enumerate() {
+                            ui.selectable_value(&mut self.image, i, label(e));
                         }
                     });
                 ui.end_row();

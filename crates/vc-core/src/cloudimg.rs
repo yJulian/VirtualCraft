@@ -1,7 +1,7 @@
 //! Cloud images: official qcow2 images of Linux distributions, imported into
 //! a new VM together with a cloud-init NoCloud seed disc.
 //!
-//! * [`CLOUD_IMAGES`] lists images on the distributions' own HTTPS servers.
+//! * The images are in the image lists ([`crate::imagelist`]).
 //!   They are downloaded with the machinery of [`crate::catalog`] and verified
 //!   against the checksum file the distribution publishes (SHA-256 or SHA-512)
 //!   before they are used. The cache file name contains the hash, so a newer
@@ -21,50 +21,10 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{self, Checksum, Entry, Kind};
+use crate::catalog::{self, Entry};
 use crate::config::{Disk, DiskFormat, DisplayMode, OsType, PortForward, Protocol, VmConfig};
 use crate::unattend::{self, sanitize_computer_name, validate_computer_name, validate_linux_user, yaml};
 use crate::VmBundle;
-
-const MB: u64 = 1_000_000;
-
-/// Official cloud images (x86-64, qcow2). Edit here when a release changes.
-pub const CLOUD_IMAGES: &[Entry] = &[
-    Entry {
-        id: "ubuntu-cloud",
-        name: "Ubuntu Server cloud image",
-        version: "24.04 LTS",
-        kind: Kind::Linux,
-        base: "https://cloud-images.ubuntu.com/noble/current/",
-        file: "noble-server-cloudimg-amd64.img",
-        size: 608 * MB,
-        checksum: Checksum::File("SHA256SUMS"),
-    },
-    Entry {
-        id: "debian-cloud",
-        name: "Debian cloud image (genericcloud)",
-        version: "13",
-        kind: Kind::Linux,
-        base: "https://cloud.debian.org/images/cloud/trixie/latest/",
-        file: "debian-13-genericcloud-amd64.qcow2",
-        size: 342 * MB,
-        checksum: Checksum::File("SHA512SUMS"),
-    },
-    Entry {
-        id: "fedora-cloud",
-        name: "Fedora Cloud Base",
-        version: "45",
-        kind: Kind::Linux,
-        base: "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/",
-        file: "Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2",
-        size: 607 * MB,
-        checksum: Checksum::File("Fedora-Cloud-45-1.4-x86_64-CHECKSUM"),
-    },
-];
-
-pub fn find(id: &str) -> Option<&'static Entry> {
-    CLOUD_IMAGES.iter().find(|e| e.id.eq_ignore_ascii_case(id))
-}
 
 /// `<library>/CloudImages`.
 pub fn cache_dir(base_dir: &Path) -> PathBuf {
@@ -89,9 +49,8 @@ pub fn cached(entry: &Entry, dir: &Path) -> Option<PathBuf> {
 /// whose checksum matches the one the distribution publishes right now.
 pub fn fetch(entry: &Entry, dir: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf> {
     let mut r = catalog::resolve(entry)?;
-    r.file = cache_name(&r.hash, &r.file);
     // The URL keeps the distribution's name; only the local name changes.
-    r.url = format!("{}{}", entry.base, entry.file);
+    r.file = cache_name(&r.hash, &r.file);
     catalog::download_resolved(&r, dir, cancel, progress)
 }
 
@@ -389,15 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_entries_are_wellformed() {
-        let mut ids = std::collections::HashSet::new();
-        for e in CLOUD_IMAGES {
-            assert!(ids.insert(e.id));
-            assert!(e.base.starts_with("https://") && e.base.ends_with('/'), "{}", e.id);
-            assert!(!e.file.contains('*'));
-            assert!(matches!(e.checksum, Checksum::File(_)), "{} must be verified against the published checksums", e.id);
-        }
-        assert!(find("UBUNTU-CLOUD").is_some() && find("nope").is_none());
+    fn cache_names_hold_the_hash() {
         assert!(cache_name("0123456789abcdef0123", "x.img").starts_with("0123456789abcdef-"));
     }
 
