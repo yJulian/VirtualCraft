@@ -24,6 +24,7 @@ the development tools. For an overview see the [README](../README.md).
   - [Package (`*.vcraft`)](#package-vcraft)
   - [Encrypted TPM state](#encrypted-tpm-state)
   - [Library / portable mode](#library--portable-mode)
+- [Headless service](#headless-service)
 - [Development](#development)
   - [Guest tests](#guest-tests)
   - [Continuous integration](#continuous-integration)
@@ -544,6 +545,123 @@ The VM list lives in `%APPDATA%\VirtualCraft\library.toml`. New VMs end up in
 `%USERPROFILE%\VirtualCraft\VMs`. If a file `virtualcraft.portable` sits next to the programs, everything is
 stored there (`library.toml`, `VMs\`), to carry around on a USB stick. Alternatively:
 the environment variable `VIRTUALCRAFT_HOME`.
+
+## Headless service
+
+VMs that run without anybody signed in: they start with the host, are shut down cleanly with it, and stay manageable
+through the [local API](api.md). `virtualcraft-cli service ...` does all of it:
+
+| Command | What it does |
+|---|---|
+| `service run` | what the service manager starts: serves the local API, starts the autostart VMs of its library, and on stop applies each VM's “when the host stops” policy. `--console` runs it in the foreground (Ctrl+C or SIGTERM stops it), for tests. `--shutdown-timeout <s>` (default 240) bounds the wait for the VMs |
+| `service install [--print] [--now] [--account <DOMAIN\user>] [--name <n>]` | registers a systemd **user** unit (Linux) or a Windows service. `--print` only shows what would be registered and changes nothing |
+| `service uninstall [--print]` | removes the registration; a running service is not stopped (that would shut the VMs down) |
+| `service status` | state in the service manager, and what the service did with each VM (started, already running, skipped with the reason, failed; after a stop: stopped / still running) |
+
+### What the service does
+
+* **Start**: the API is up first, then the VMs with “Start when I sign in” (`startup.autostart`) are started in the usual
+  order (`startup.order`, then name) with their `startup.delay_secs`. The plan is the code of the sign-in entry
+  (`virtualcraft-cli autostart`): both use `service/startplan.rs`. A VM that fails does not keep the others from
+  starting; one that already runs is left alone.
+* **Stop** (`systemctl --user stop`, `sc stop`, Ctrl+C, SIGTERM) and **host shutdown**: the policy `startup.on_host_shutdown`
+  of the running VMs is applied at the same time for all of them, inside the VM process (monitor command
+  `vc-host-shutdown`, the code that serves a Windows sign-out): `save` takes a live snapshot the next start resumes,
+  `shutdown` presses the ACPI power button and waits for the guest (the VM process powers a stuck guest off after 90 s),
+  `nothing` leaves the VM alone. On a host shutdown *all* running VMs of the library are treated; after a plain stop
+  only the autostart VMs (those the service looks after), so a VM started in the GUI keeps running. The wait is bounded
+  (240 s); VMs still running then are reported in `service status` and not killed from here. Then the API stops.
+* **Progress for the service manager**: systemd gets `READY=1`, `STOPPING=1` and `EXTEND_TIMEOUT_USEC` every second
+  while the VMs shut down (written by hand to `$NOTIFY_SOCKET`, no libsystemd); the Windows service reports
+  `START_PENDING`/`STOP_PENDING` with checkpoints and wait hints and accepts `PRESHUTDOWN` (timeout 300 s, set at install).
+* **No network port**: the API is a Unix socket or a named pipe of the user; VMs are separate processes as always.
+
+### Several starters, one VM
+
+The service, the sign-in entry, the GUI, the CLI and the API may all start the same VM. `runtime::launch` holds a per-VM
+lock (`.runtime/start.lock`, an OS file lock that vanishes with the process) from the check “is it running?” until the VM
+process answers; the second starter finds it running. So a VM is never started twice. Further rules:
+
+* **One service per library**: `service.lock` in the library directory is held by the service; a second `service run` on
+  the same library (also with another `--endpoint`) refuses to start. `service.json` there holds what `service status` shows.
+* **Sign-in entry and service**: `virtualcraft-cli autostart` does nothing while a service holds the library (and says so).
+* **GUI on the same library**: no conflict; states are read from disk and from the VM processes.
+* A long-running launcher is the parent of the VM processes it starts, so `runtime::launch` now collects their exit status
+  (a reaper thread per VM); otherwise an ended VM stays a zombie that `process_alive` reports as alive.
+
+### Encrypted TPM state
+
+Nobody can type a passphrase at boot. A VM whose encrypted TPM state only a passphrase opens (no account protector, see
+[Encrypted TPM state](#encrypted-tpm-state)) is **skipped** with a log entry and a line in `service status`; it is never
+started, certainly not with a fresh TPM, which would lose the guest's keys. Let the service account open the state
+(`virtualcraft-cli tpm remember <vm>` as that account) or start the VM by hand. If the account's store cannot open it
+(e.g. a locked keyring), the start fails with `tpmkey`'s error, again without creating a TPM.
+
+### Linux: systemd user unit
+
+`service install` writes `~/.config/systemd/user/virtualcraft.service` (`--print` shows it), then runs
+`systemctl --user daemon-reload` and `enable`. It does **not** enable lingering: without it the user manager, and so the
+service, only exists while somebody is logged in. For a start at boot run once, as the user, `loginctl enable-linger $USER`
+(`service status` shows it). A *user* unit, because the service needs the user's library, keyring and `/dev/kvm` access and
+no root rights.
+
+`Type=notify`, `NotifyAccess=main`; `KillMode=process` with `KillSignal=SIGTERM`: systemd signals only the service, which
+shuts the VM processes down itself. (When the whole user manager goes down systemd's cgroup cleanup still ends what is left,
+after the service had its SIGTERM and its budget.) `TimeoutStopSec=300` (above the 240 s budget; the service extends it);
+`Restart=on-failure` (VMs keep running if only the service dies, the new one finds them). Hardening is limited to what cannot
+break `/dev/kvm`, the library or the network: `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictRealtime`, `LockPersonality`,
+`SystemCallArchitectures=native`, `UMask=0077`. Left out on purpose: `PrivateDevices`/`DeviceAllow` (`/dev/kvm`),
+`ProtectHome`/`ProtectSystem` (library under `$HOME`), `PrivateNetwork`, `RestrictAddressFamilies`,
+`RestrictNamespaces`/`PrivateUsers` (the VM process may build a sandbox). With `NoNewPrivileges` a setuid helper would not
+gain rights. A host shutdown is told from a plain stop by `systemctl is-system-running` saying `stopping`.
+
+### Windows: the service and its account
+
+`service install` (elevated prompt) registers `VirtualCraft` with the service control manager: automatic start,
+`PRESHUTDOWN` accepted (300 s), restart 10 s after a crash. It runs `"<path>\virtualcraft-cli.exe" [--home "<dir>"] service run`;
+its output goes to `service.log` in the library directory.
+
+**Decision: the service runs as the user's own account (password handed to the SCM) – not as `LocalSystem`, not as a virtual
+account, not as a per-user service.**
+
+| Option | Library | DPAPI TPM keys | WHPX | API pipe | Verdict |
+|---|---|---|---|---|---|
+| `LocalSystem` | another profile | cannot open the user's keys | works | `vc-api` refuses to serve elevated (SYSTEM is); allowing it would give SYSTEM rights to every program of the user | rejected |
+| Virtual account `NT SERVICE\VirtualCraft` | its own empty profile | cannot unwrap the user's DPAPI keys | works | the pipe is named after, and admits only, the service's SID: the user's GUI and CLI cannot reach it | rejected |
+| Per-user service | the user's | the user's | works | the user's | exists only after that user signs in (not headless); third parties cannot register such services | rejected |
+| **The user's own standard account** | the user's `%APPDATA%` / `VIRTUALCRAFT_HOME` | the user's DPAPI master key (a service logon with the password loads the profile) | works without administrator rights | named after the account's SID, admits that SID only: the user's own programs, as with `api serve` | **chosen** |
+
+The elevation check of `vc-api` is not touched. A service logon of an *administrator* is not filtered by UAC, so the token
+is elevated and the API would refuse: **the service account must be a standard user**. `install` refuses if the account it
+would use (the one running the command) is an administrator, and says so; with `--account` for another account that cannot
+be checked and the service ends with the API's error at its start. (Consequence: an administrator account cannot use this
+feature for itself; a dedicated standard account works, but its pipe is not the one of the administrator's programs.)
+
+The password is asked for on the console **without echo**, handed to `CreateServiceW` only and overwritten in memory; it is
+never written to disk, a log, a command line or the output of `--print`. Before creating the service the account is granted
+“Log on as a service” (`SeServiceLogonRight`, as the services console does; `uninstall` leaves it) and a test logon of that
+type is done, so a wrong password (or a Microsoft account without local password) shows at install and not at the next boot.
+
+The program is registered **quoted** (no `C:\Program.exe` ambiguity), and `install` refuses if the program or a directory
+above it can be changed by anybody except the account, SYSTEM, administrators and TrustedInstaller (the DACL is evaluated;
+e.g. a drive root where “Authenticated Users” may write) – whoever can replace it gets the account's rights at the next boot.
+`--allow-writable-binary` installs anyway with a warning. On Linux the same check looks at owner and mode.
+
+### Testing without installing
+
+`service run --console` is the whole service in the foreground, no registration needed:
+
+```powershell
+$env:VIRTUALCRAFT_HOME = "$env:TEMP\vc-service-test"             # an isolated library
+virtualcraft-cli service install --print                          # what would be registered
+virtualcraft-cli service run --console --endpoint vc-test         # serves, starts the autostart VMs; Ctrl+C stops
+virtualcraft-cli api call vm.list --endpoint vc-test              # from another console
+virtualcraft-cli service status
+```
+
+The unit and registration data are unit-tested (`cargo test -p virtualcraft-cli`); `systemd-analyze verify --user <file>`
+checks a printed unit. `virtualcraft-cli set <vm> --autostart` also writes the Windows sign-in entry (`HKCU\...\Run`); for a
+test VM edit `[startup]` in its `vm.toml` instead if that entry must stay as it is.
 
 ## Development
 
