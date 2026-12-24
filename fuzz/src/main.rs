@@ -193,6 +193,8 @@ fn run(t: Target, o: &Opts) -> bool {
     let started = Instant::now();
     let mut rng = Rng(o.seed ^ hash(t.name));
     let mut corpus: Vec<Vec<u8>> = vec![Vec::new()];
+    corpus.extend(crate::extra::seeds(t.name));
+    corpus.extend(vc_vmm::fuzz::seeds(t.name));
     corpus.extend(read_dir_files(&o.regressions.join(t.name)));
     corpus.extend(read_dir_files(&o.corpus.join(t.name)));
     for _ in 0..8 {

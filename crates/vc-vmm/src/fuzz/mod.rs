@@ -11,6 +11,7 @@
 //! functions from `fuzz_target!`.
 
 mod display;
+mod files;
 mod fs;
 mod pci;
 mod platform;
@@ -21,6 +22,14 @@ use std::sync::Arc;
 use crate::memory::GuestMemory;
 
 pub type Target = (&'static str, fn(&[u8]));
+
+/// Valid inputs of formats a mutator cannot invent.
+pub fn seeds(target: &str) -> Vec<Vec<u8>> {
+    match target {
+        "state-file" => vec![files::state_seed()],
+        _ => Vec::new(),
+    }
+}
 
 /// All device targets (the driver adds the ones of `vc-disk` and `vc-tpm`).
 pub fn targets() -> &'static [Target] {
@@ -41,6 +50,10 @@ pub fn targets() -> &'static [Target] {
         ("hda", display::hda),
         ("vga", display::vga),
         ("svga", display::svga),
+        ("nat", files::nat),
+        ("netswitch", files::netswitch),
+        ("guest-rpc", files::guest_rpc),
+        ("state-file", files::state_file),
         ("platform", platform::platform),
         ("device-state", platform::device_state),
     ]
