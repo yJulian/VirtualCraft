@@ -111,5 +111,8 @@ pub(crate) fn start(current: CurrentVm, bundle: &VmBundle, port: u16) -> Result<
         VncOptions { name: bundle.config.name.clone(), password },
     )?;
     eprintln!("VNC: listening on {addr}:{port} ({auth})");
+    if let Some(w) = cfg.no_password_warning() {
+        eprintln!("Warning: {w}");
+    }
     Ok(())
 }

@@ -21,7 +21,7 @@ use serde_json::json;
 
 use crate::backend::{DisplaySession, Frame, InputEvent, RuntimeSummary, VmState};
 use crate::bundle::VmBundle;
-use crate::config::BackendKind;
+use crate::config::{BackendKind, SandboxMode};
 use crate::control::{self, AuthError, Channel, ControlKey};
 use crate::framebuffer::{FrameUpdate, FramebufferReader, Rect};
 use crate::process;
@@ -211,6 +211,23 @@ fn prepare_control_dir(vm: &VmBundle) -> Result<Option<String>> {
     exposed.with_context(|| format!("write to {}", dir.display()))
 }
 
+/// `sandbox = strict` promises that no other account can control the VM, which
+/// a control folder on a file system without permissions breaks (`exposed` is
+/// the reason [`prepare_control_dir`] found). Only the native backend has a
+/// sandbox; Hyper-V ignores the setting, so it is not refused there (the
+/// exposure is only logged, as with `auto`).
+fn strict_refusal(mode: SandboxMode, backend: BackendKind, exposed: Option<&str>, dir: &Path) -> Option<String> {
+    if mode != SandboxMode::Strict || backend != BackendKind::Native {
+        return None;
+    }
+    let why = exposed?;
+    Some(format!(
+        "sandbox = strict: not started, because other accounts could read the control key of this VM in {}: {why}. \
+         Move the VM to a drive with permissions (NTFS, ext4 ...), or set the sandbox to auto.",
+        dir.display()
+    ))
+}
+
 /// Writes down how to reach a VM process: with the key for this user, and
 /// without it where older versions look, so that they see that the VM runs.
 pub fn record(vm: &VmBundle, info: &RuntimeInfo) -> Result<()> {
@@ -382,13 +399,19 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
         bail!("“{}” is already running", vm.config.name);
     }
     crate::guestcrash::clear(vm);
-    let log_path = process_log_path(vm);
-    let mut log = File::create(&log_path)?;
     if launch.elevated && launch.stdin.is_some() {
         bail!("secrets cannot be passed to an elevated VM process");
     }
+    // Before anything else is created: a refusal leaves no log and no .control behind.
+    let exposed = prepare_control_dir(vm)?;
+    if let Some(refusal) = strict_refusal(vm.config.sandbox, launch.backend, exposed.as_deref(), &vm.control_dir()) {
+        cleanup(vm);
+        bail!("{refusal}");
+    }
+    let log_path = process_log_path(vm);
+    let mut log = File::create(&log_path)?;
     let key = ControlKey::generate().context("random key")?;
-    if let Some(why) = prepare_control_dir(vm)? {
+    if let Some(why) = exposed {
         writeln!(log, "Control: other accounts may be able to read {} and control this VM: {why}", control_file(vm).display())?;
     }
     let mut info = RuntimeInfo {
@@ -1385,6 +1408,21 @@ mod tests {
         prepare_control_dir(&vm).unwrap();
         assert_eq!(fs::read_dir(vm.control_dir()).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn strict_sandbox_refuses_a_control_folder_others_can_read() {
+        let dir = Path::new("/mnt/e/vm/.control");
+        let why = Some("the file system (exFAT) has no permissions");
+        let refusal = strict_refusal(SandboxMode::Strict, BackendKind::Native, why, dir).unwrap();
+        for part in ["exFAT", "control", "drive with permissions", "auto"] {
+            assert!(refusal.contains(part), "{refusal}");
+        }
+        assert_eq!(strict_refusal(SandboxMode::Strict, BackendKind::Native, None, dir), None, "permissions work");
+        for mode in [SandboxMode::Auto, SandboxMode::Off] {
+            assert_eq!(strict_refusal(mode, BackendKind::Native, why, dir), None, "{mode:?} keeps logging only");
+        }
+        assert_eq!(strict_refusal(SandboxMode::Strict, BackendKind::HyperV, why, dir), None, "no sandbox without the native backend");
     }
 
     #[test]

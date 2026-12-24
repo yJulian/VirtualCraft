@@ -1473,6 +1473,9 @@ impl App {
                     (Some(s), Ok(disk)) => vc_core::config::merge_edits(s.original(), &cfg, &disk.config).unwrap_or(cfg),
                     _ => cfg,
                 };
+                if let Some(problem) = cfg.vnc.problem() {
+                    return self.toast(problem, true);
+                }
                 let mut b = vm.clone();
                 b.config = cfg.clone();
                 match b.save() {

@@ -277,6 +277,7 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
     if let Some(problem) = cfg.network.name_problem() {
         notes.push(problem);
     }
+    notes.extend(cfg.vnc.no_password_warning());
     if cfg.boot.iso.is_some() && cfg.boot.kernel.is_some() {
         notes.push("The ISO image is ignored for native kernel boot".into());
     }

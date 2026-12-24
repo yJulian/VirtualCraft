@@ -624,7 +624,7 @@ virtualcraft-cli info <vm>                              # running VM: "Sandbox: 
 | `sandbox` in vm.toml | |
 |---|---|
 | `auto` (default) | every layer the system offers; what is missing is named in the log and in `info` |
-| `strict` | the VM does not start if a layer is missing |
+| `strict` | the VM does not start if a layer is missing, or if its control folder is on a file system without permissions (native backend only) |
 | `off` | one process with all rights of the user, as before |
 
 #### What the VM process needs
@@ -747,8 +747,10 @@ was displaced tries again. The first ten refusals per channel are in the log.
 are created: 0700 and 0600 on Linux; user, SYSTEM and administrators without inheritance on Windows. That matters because
 bundles often lie on data drives that every account may read, and with them the confined processes of other VMs. File systems
 without permissions (exFAT, FAT, `/mnt/c` in WSL, network drives of some kinds) are detected: the VM is not kept from
-starting, and `virtualcraft-cli log <vm>` has a line `Control: other accounts may be able to read ...`. (On `/mnt/c` a VM with
-the sandbox does not start anyway, because it is refused access to its own files there.)
+starting with `sandbox = auto` or `off`, and `virtualcraft-cli log <vm>` has a line `Control: other accounts may be able to read ...`.
+With `sandbox = strict` the native backend refuses to start (naming the reason and the folder), leaving no `.control` folder
+and no process: move the VM to a drive with permissions, or use `auto`. (The Hyper-V backend has no sandbox and ignores
+`strict`.) (On `/mnt/c` a VM with the sandbox does not start anyway, because it is refused access to its own files there.)
 
 Packages, clones and snapshots do not contain `.control/`, and an imported package cannot bring one. The key is
 not in logs, error messages, environment variables or command lines.
@@ -781,7 +783,11 @@ always stay closed.
   on the host's loopback address stays reachable through 10.0.2.2, which is a feature. The ports of other VMs are
   part of that: a guest can find them and see that a VirtualCraft VM is there, but no more.
 * **VNC** has its own protocol. *Without a password*, every local program and the guests of other VMs with NAT can see and control
-  the VM, also if it only listens on `127.0.0.1`. Set a password if other users or untrusted guests are around.
+  the VM, also if it only listens on `127.0.0.1` (other loopback addresses such as `::1` are not reachable for guests). Set a
+  password if other users or untrusted guests are around. VirtualCraft warns about it in the settings, in `set`, `info`, the
+  API's `notes` and the start of the VM process log, but does not stop the start. On an address other than loopback, VNC
+  without a password is refused everywhere: `set`, the API, the GUI, a start with a hand-edited `vm.toml` and the VM process
+  itself (an IPv4-mapped IPv6 address such as `::ffff:127.0.0.1` counts as not loopback and needs a password too).
 * **Every local program** can take connections up faster than the VM process handles them and so slow down or lock out
   clients.
 * **VM processes without the token layer** (`sandbox = "off"`, or *reduced* on Windows) have the rights of the user and can read the

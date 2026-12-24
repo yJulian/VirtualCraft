@@ -678,6 +678,9 @@ pub fn apply_patch(lib: &mut Library, b: &mut VmBundle, a: &VmPatch) -> Result<P
     if let Some(problem) = c.vnc.problem() {
         bail!("{problem}");
     }
+    if let Some(w) = c.vnc.no_password_warning() {
+        out.notes.push(w);
+    }
     bundle.save()?;
     *b = bundle;
     if a.cpu_limit.is_some() && runtime::state(b).is_active() {

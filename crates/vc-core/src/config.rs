@@ -508,6 +508,25 @@ impl Vnc {
         }
         None
     }
+
+    /// Set when VNC listens on this computer without a password. That is
+    /// allowed, but everybody here gets in. Guests of other VMs reach the
+    /// host's 127.0.0.1 through the NAT gateway (only a VM's own VNC port is
+    /// closed to its own guest, see `nat::protect_ports`), other loopback
+    /// addresses they do not reach.
+    pub fn no_password_warning(&self) -> Option<String> {
+        if !self.enabled || !self.password.is_empty() || self.problem().is_some() {
+            return None;
+        }
+        let guests = if self.listen_addr().parse::<std::net::IpAddr>() == Ok(std::net::Ipv4Addr::LOCALHOST.into()) {
+            ", and so can the guests of other VMs with NAT (through 10.0.2.2)"
+        } else {
+            ""
+        };
+        Some(format!(
+            "VNC has no password: every program and every user of this computer can see and control the VM{guests}. Set a password if others use this computer or run untrusted guests."
+        ))
+    }
 }
 
 /// 16 random bytes from the operating system (for passwords and challenges).
@@ -1396,6 +1415,29 @@ mod tests {
         assert!(cfg.vnc.problem().is_some(), "no password on the network");
         cfg.vnc.listen.clear();
         assert_eq!(cfg.vnc.problem(), None, "loopback may go without");
+        assert!(cfg.vnc.no_password_warning().unwrap().contains("10.0.2.2"));
+        cfg.vnc.listen = "::1".into();
+        assert_eq!(cfg.vnc.problem(), None);
+        let w = cfg.vnc.no_password_warning().unwrap();
+        assert!(w.contains("every user") && !w.contains("10.0.2.2"), "{w}");
+        cfg.vnc.password = "pw".into();
+        assert_eq!(cfg.vnc.no_password_warning(), None);
+        cfg.vnc.password.clear();
+        cfg.vnc.enabled = false;
+        assert_eq!(cfg.vnc.no_password_warning(), None);
+        cfg.vnc.enabled = true;
+        // Not loopback, or not an address: refused, so no warning either. Mapped
+        // IPv4 addresses count as not loopback (the safe side).
+        for l in ["0.0.0.0", "::", "::ffff:127.0.0.1", "::ffff:0.0.0.0", "192.168.1.5", "localhost", " ::ffff:0.0.0.0 ", "fe80::1%1"] {
+            cfg.vnc.listen = l.into();
+            assert!(cfg.vnc.problem().is_some(), "{l}");
+            assert_eq!(cfg.vnc.no_password_warning(), None, "{l}");
+        }
+        for l in ["127.0.0.1", "127.0.0.2", " ::1 "] {
+            cfg.vnc.listen = l.into();
+            assert_eq!(cfg.vnc.problem(), None, "{l}");
+        }
+        cfg.vnc.listen.clear();
         assert_eq!(Vnc::generate_password().len(), 8);
     }
 
