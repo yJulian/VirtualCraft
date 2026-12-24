@@ -305,6 +305,44 @@ pub fn inspect(package: &Path) -> Result<PackageManifest> {
     read_manifest(&mut first)
 }
 
+/// A package comes from somewhere else: its `vm.toml` must not point the VM at files
+/// or folders of this computer. Disks and boot files have to lie inside the
+/// package (as `pack` makes them); host folders to share and an install ISO
+/// of the sender's computer mean nothing here and are dropped, so that an
+/// imported VM cannot read or write files it was never given.
+fn vet_config(staging: &Path) -> Result<()> {
+    let path = staging.join(CONFIG_FILE);
+    let text = fs::read_to_string(&path).with_context(|| format!("package has no {CONFIG_FILE}"))?;
+    let mut config: crate::config::VmConfig = toml::from_str(&text).context("the VM configuration in the package is invalid")?;
+    let inside = |p: &Path| {
+        p.components().all(|c| matches!(c, std::path::Component::Normal(_))) && safe_relative_path(&to_portable_string(p)).is_some()
+    };
+    let files = config.disks.iter().map(|d| &d.file).chain(config.boot.kernel.iter()).chain(config.boot.initrd.iter());
+    for file in files {
+        if !inside(file) {
+            bail!("the package refers to a file outside of itself: {}", file.display());
+        }
+    }
+    let mut changed = false;
+    if !config.shares.is_empty() {
+        eprintln!("package import: {} shared folder(s) of the sender dropped", config.shares.len());
+        config.shares.clear();
+        changed = true;
+    }
+    if config.boot.iso.as_deref().is_some_and(|p| !inside(p)) {
+        eprintln!("package import: the install ISO of the sender dropped");
+        config.boot.iso = None;
+        changed = true;
+    }
+    if config.linked_base.take().is_some() {
+        changed = true;
+    }
+    if changed {
+        fs::write(&path, toml::to_string_pretty(&config)?).with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(())
+}
+
 pub struct UnpackResult {
     pub manifest: PackageManifest,
     pub bundle: VmBundle,
@@ -388,6 +426,7 @@ pub fn unpack(package: &Path, dest_parent: &Path, new_identity: bool, progress: 
         if let Some(extra) = actual.keys().find(|k| !expected.contains_key(*k)) {
             bail!("file without checksum in package: {extra}");
         }
+        vet_config(&staging)?;
         Ok(())
     })();
 
@@ -459,6 +498,60 @@ mod tests {
         fs::write(&pkg, data).unwrap();
         assert!(unpack(&pkg, &tmp.join("dst-bad"), false, &mut |_, _| {}).is_err());
 
+        fs::remove_dir_all(tmp).unwrap();
+    }
+    /// Builds a package around `vm.toml` text (with valid checksums).
+    fn forged(path: &Path, config: &str) {
+        let manifest = PackageManifest {
+            format: PACKAGE_FORMAT.into(),
+            format_version: 1,
+            created: Utc::now(),
+            creator: "test".into(),
+            vm_id: Uuid::new_v4(),
+            vm_name: "Forged".into(),
+            bundle_dir: "Forged.vcvm".into(),
+            compressed: false,
+            total_size: config.len() as u64,
+            files: vec![PackageFile { path: CONFIG_FILE.into(), size: config.len() as u64 }],
+        };
+        let mut b = tar::Builder::new(File::create(path).unwrap());
+        let m = toml::to_string_pretty(&manifest).unwrap();
+        b.append_data(&mut header(m.len() as u64), MANIFEST_NAME, m.as_bytes()).unwrap();
+        b.append_data(&mut header(config.len() as u64), format!("Forged.vcvm/{CONFIG_FILE}"), config.as_bytes()).unwrap();
+        let sums = format!("{:x}  {CONFIG_FILE}\n", Sha256::digest(config.as_bytes()));
+        b.append_data(&mut header(sums.len() as u64), CHECKSUMS_NAME, sums.as_bytes()).unwrap();
+        b.finish().unwrap();
+    }
+
+    #[test]
+    fn a_package_cannot_point_the_vm_at_files_of_this_computer() {
+        use crate::config::{Boot, SharedFolder};
+        let tmp = std::env::temp_dir().join(format!("vc-pkg-forged-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let outside = std::env::temp_dir().join("secret.vhdx");
+        let base = |disk: PathBuf| {
+            let mut cfg = VmConfig::new("Forged", OsType::Linux);
+            cfg.disks.push(Disk { file: disk, format: DiskFormat::Vhdx, interface: DiskInterface::Virtio, readonly: false, cdrom: false });
+            cfg.shares.push(SharedFolder { tag: "host".into(), path: std::env::temp_dir(), readonly: false });
+            cfg.boot = Boot { iso: Some(outside.clone()), ..Boot::default() };
+            cfg
+        };
+        // Disks outside of the package: absolute and `..`.
+        for disk in [outside.clone(), PathBuf::from("../../secret.vhdx"), PathBuf::from("disks/../../x")] {
+            let pkg = tmp.join("bad.vcraft");
+            forged(&pkg, &toml::to_string_pretty(&base(disk)).unwrap());
+            let dest = tmp.join("dest-bad");
+            assert!(unpack(&pkg, &dest, false, &mut |_, _| {}).is_err());
+            // Nothing was left behind.
+            assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        }
+        // Folders to share and the sender's ISO are dropped, the VM is imported.
+        let pkg = tmp.join("ok.vcraft");
+        forged(&pkg, &toml::to_string_pretty(&base(PathBuf::from("disks/disk0.vhdx"))).unwrap());
+        let out = unpack(&pkg, &tmp.join("dest-ok"), false, &mut |_, _| {}).unwrap();
+        assert!(out.bundle.config.shares.is_empty());
+        assert!(out.bundle.config.boot.iso.is_none());
+        assert_eq!(out.bundle.config.disks[0].file, PathBuf::from("disks/disk0.vhdx"));
         fs::remove_dir_all(tmp).unwrap();
     }
 }
