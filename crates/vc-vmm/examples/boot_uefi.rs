@@ -239,7 +239,7 @@ fn main() -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_secs(secs));
             if let Some(vm) = current.lock().unwrap().clone() {
                 let t = Instant::now();
-                let result = vm.pause_sync().and_then(|_| vm.save_state(path.as_ref()));
+                let result = vm.pause_sync().and_then(|_| vm.save_state(path.as_ref(), vc_core::Uuid::nil()));
                 eprintln!("\n[state saved in {:?}: {result:?}]", t.elapsed());
                 vm.resume();
             }
@@ -316,7 +316,7 @@ fn main() -> anyhow::Result<()> {
         })?;
         if let Some(path) = restore.take() {
             let t = Instant::now();
-            vm.restore_state(path.as_ref())?;
+            vm.restore_state(&mut vc_vmm::StateReader::open(path.as_ref())?)?;
             eprintln!("[state restored in {:?}]", t.elapsed());
         }
         *current.lock().unwrap() = Some(vm.clone());

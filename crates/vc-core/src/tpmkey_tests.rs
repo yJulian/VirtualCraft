@@ -12,6 +12,8 @@ const OTHER: &str = "another-fake-passphrase";
 thread_local! {
     /// Checkpoints left until the simulated crash (`None`: never).
     static CRASH_IN: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Free disk space that conversions see (`None`: the real one).
+    pub(super) static FREE_SPACE: Cell<Option<u64>> = const { Cell::new(None) };
     #[cfg(not(windows))]
     pub(super) static SECRET_TOOL: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -56,6 +58,50 @@ fn vm(name: &str) -> (Temp, VmBundle, Vec<u8>, Vec<u8>) {
     snapshot::create(&vm, "A").unwrap();
     fs::write(vm.tpm_state_path(), &b).unwrap();
     (tmp, vm, a, b)
+}
+
+/// A plain machine state with `memory` in it.
+fn machine_state(memory: &str) -> Vec<u8> {
+    let machine = br#"{"cpus":2,"cpu":{"model":"host"}}"#;
+    let mut f = [&statefile::MAGIC[..], &statefile::PLAIN.to_le_bytes(), &7u16.to_le_bytes(), b"machine", &[0]].concat();
+    f.extend_from_slice(&(machine.len() as u64).to_le_bytes());
+    f.extend_from_slice(machine);
+    f.extend_from_slice(memory.repeat(60_000).as_bytes());
+    f
+}
+
+const MEMORY: &str = "volume key in the guest's memory";
+
+/// Makes the VM's snapshot `name` a live one with this machine state.
+fn make_live(vm: &VmBundle, name: &str, state: &[u8]) -> ResumeState {
+    let mut tree = snapshot::load(vm).unwrap();
+    let s = tree.snapshots.iter_mut().find(|s| s.name == name).unwrap();
+    let rel = PathBuf::from(format!("snapshots/{}.vmstate", name.to_lowercase()));
+    s.state = Some(rel.clone());
+    let state_of = ResumeState { id: s.id, path: vm.resolve(&rel) };
+    fs::create_dir_all(vm.snapshots_dir()).unwrap();
+    fs::write(&state_of.path, state).unwrap();
+    snapshot::save(vm, &tree).unwrap();
+    state_of
+}
+
+fn opened_state(vm: &VmBundle, s: &ResumeState, passphrase: &str) -> Vec<u8> {
+    use std::io::Read;
+    let key = unlock(vm, Some(passphrase)).unwrap();
+    let mut data = Vec::new();
+    let access = state_access(vm, s.id, Some(&key)).unwrap();
+    access.open(&s.path).unwrap().expect("encrypted").read_to_end(&mut data).unwrap();
+    data
+}
+
+/// A key file as made before machine states were encrypted.
+fn turn_into_version_1(vm: &VmBundle, passphrase: &str) {
+    let mut file = load(vm).unwrap().unwrap();
+    let key = file.open_passphrase(passphrase).unwrap();
+    file.version = 1;
+    file.protectors.clear();
+    file.set_passphrase(&key, passphrase).unwrap();
+    file.save(vm).unwrap();
 }
 
 fn opened(vm: &VmBundle, passphrase: &str) -> Vec<u8> {
@@ -236,6 +282,8 @@ fn interrupted_conversions() {
     for (from_encrypted, finish_encrypt) in [(false, true), (false, false), (true, true), (true, false)] {
         for crash in 0.. {
             let (_t, vm, a, b) = vm("crash");
+            let memory = machine_state(MEMORY);
+            let live = make_live(&vm, "A", &memory);
             if from_encrypted {
                 encrypt(&vm, PASS, false).unwrap();
             }
@@ -253,6 +301,14 @@ fn interrupted_conversions() {
                 Status::Plain => assert_eq!(fs::read(vm.tpm_state_path()).unwrap(), b),
                 Status::Encrypted { .. } => assert_eq!(opened(&vm, PASS), b),
             }
+            // At any time the state is there, whole, in one of the two forms.
+            match statefile::probe(&live.path).unwrap() {
+                None => assert!(fs::read(&live.path).unwrap() == memory),
+                Some(_) => {
+                    let key = load(&vm).unwrap().unwrap().unlock(Some(PASS)).unwrap();
+                    SealedReader::open(&live.path, &key, live.id.into_bytes()).unwrap().verify(0..u64::MAX).unwrap();
+                }
+            }
             let encrypted = matches!(status(&vm).unwrap(), Status::Encrypted { .. });
             let plain = status(&vm).unwrap() == Status::Plain;
             if finish_encrypt {
@@ -260,12 +316,15 @@ fn interrupted_conversions() {
                     encrypt(&vm, PASS, false).unwrap();
                 }
                 assert_eq!(opened(&vm, PASS), b);
+                assert!(opened_state(&vm, &live, PASS) == memory);
             } else {
                 if !plain {
                     decrypt(&vm, Some(PASS)).unwrap();
                 }
                 assert_eq!(fs::read(vm.tpm_state_path()).unwrap(), b);
+                assert!(fs::read(&live.path).unwrap() == memory);
             }
+            assert_eq!(fs::read_dir(vm.snapshots_dir()).unwrap().count(), 1, "leftovers");
             snapshot::restore(&vm, snapshot::load(&vm).unwrap().snapshots[0].id).unwrap();
             let restored = if finish_encrypt { opened(&vm, PASS) } else { fs::read(vm.tpm_state_path()).unwrap() };
             assert_eq!(restored, a);
@@ -302,6 +361,155 @@ fn live_snapshots_keep_their_key() {
     assert!(!contains(&fs::read(key_path(&vm)).unwrap(), "clear_key"));
     let key = unlock(&vm, Some(OTHER)).unwrap();
     assert_eq!(&key.open(Purpose::Volatile, &volatile).unwrap()[..], b"volatile");
+}
+
+#[test]
+fn machine_states_are_converted_too() {
+    let (_t, vm, ..) = vm("memory");
+    let memory = machine_state(MEMORY);
+    let live = make_live(&vm, "A", &memory);
+    // What a killed conversion or snapshot leaves.
+    fs::write(vm.snapshots_dir().join("0.vmstate.tmp"), MEMORY).unwrap();
+    assert!(plain_machine_states(&vm).unwrap().is_empty(), "nothing to report without encryption");
+
+    FREE_SPACE.with(|f| f.set(Some(65 << 20)));
+    let e = format!("{:#}", encrypt(&vm, PASS, false).unwrap_err());
+    assert!(e.contains("disk space"), "{e}");
+    assert_eq!(status(&vm).unwrap(), Status::Plain);
+    assert!(fs::read(&live.path).unwrap() == memory);
+    FREE_SPACE.with(|f| f.set(None));
+
+    encrypt(&vm, PASS, false).unwrap();
+    assert!(plain_machine_states(&vm).unwrap().is_empty());
+    for file in fs::read_dir(vm.snapshots_dir()).unwrap() {
+        assert!(!contains(&fs::read(file.unwrap().path()).unwrap(), MEMORY));
+    }
+    assert!(opened_state(&vm, &live, PASS) == memory);
+    assert!(format!("{:#}", encrypt(&vm, PASS, false).unwrap_err()).contains("already encrypted"));
+    // The data key stays: nothing to rewrite.
+    let before = fs::read(&live.path).unwrap();
+    change_passphrase(&vm, Some(PASS), OTHER).unwrap();
+    assert!(fs::read(&live.path).unwrap() == before);
+    assert!(opened_state(&vm, &live, OTHER) == memory);
+
+    // A state that does not open stops the decryption before it starts.
+    let mut broken = before.clone();
+    broken[300_000] ^= 1;
+    fs::write(&live.path, &broken).unwrap();
+    let e = format!("{:#}", decrypt(&vm, Some(OTHER)).unwrap_err());
+    assert!(e.contains("“A”") && e.contains("damaged"), "{e}");
+    assert!(matches!(status(&vm).unwrap(), Status::Encrypted { .. }));
+    assert!(fs::read(&live.path).unwrap() == broken);
+    fs::write(&live.path, &before).unwrap();
+
+    decrypt(&vm, Some(OTHER)).unwrap();
+    assert!(fs::read(&live.path).unwrap() == memory, "the same bytes as before");
+    let access = state_access(&vm, live.id, None).unwrap();
+    assert!(access.open(&live.path).unwrap().is_none());
+
+    encrypt(&vm, PASS, false).unwrap();
+    snapshot::delete(&vm, live.id).unwrap();
+    assert!(!live.path.exists());
+}
+
+#[test]
+fn a_replaced_machine_state_is_refused() {
+    let (_t, vm, _, b) = vm("replaced");
+    snapshot::create(&vm, "B").unwrap();
+    let (one, two) = (make_live(&vm, "A", &machine_state("one")), make_live(&vm, "B", &machine_state("two")));
+    encrypt(&vm, PASS, false).unwrap();
+    let key = unlock(&vm, Some(PASS)).unwrap();
+    let good = fs::read(&one.path).unwrap();
+    let refuse = |what: &str| {
+        let (tree, disk) = (fs::read(vm.root.join(snapshot::SNAPSHOTS_FILE)).unwrap(), vm.root.join("disks/disk0.vhdx"));
+        let (states, disk_before) = (files(&vm), fs::read(&disk).unwrap());
+        let e = snapshot::restore(&vm, one.id).unwrap_err();
+        assert!(Unusable::caused(&e) && format!("{e:#}").contains("nothing was changed"), "{what}: {e:#}");
+        assert_eq!(fs::read(vm.root.join(snapshot::SNAPSHOTS_FILE)).unwrap(), tree, "{what}");
+        assert!(files(&vm) == states && fs::read(&disk).unwrap() == disk_before, "{what}");
+        assert_eq!(opened(&vm, PASS), b);
+        let access = state_access(&vm, one.id, Some(&key)).unwrap();
+        assert!(Unusable::caused(&access.open(&one.path).map(|_| ()).unwrap_err()), "{what}");
+        format!("{e:#}")
+    };
+    fs::write(&one.path, machine_state("forged")).unwrap();
+    assert!(refuse("plain").contains("not encrypted"));
+    assert_eq!(plain_machine_states(&vm).unwrap(), ["snapshot “A”"]);
+    fs::copy(&two.path, &one.path).unwrap();
+    assert!(refuse("of another snapshot").contains("another snapshot"));
+    fs::write(&one.path, b"").unwrap();
+    refuse("empty");
+    fs::remove_file(&one.path).unwrap();
+    let access = state_access(&vm, one.id, Some(&key)).unwrap();
+    assert!(Unusable::caused(&access.open(&one.path).map(|_| ()).unwrap_err()));
+    fs::write(&one.path, &good).unwrap();
+    snapshot::restore(&vm, one.id).unwrap();
+    assert_eq!(snapshot::pending_resume_state(&vm).unwrap(), Some(one.clone()));
+
+    // Without the VM's key (its TPM is off) it does not open, and says so.
+    let e = state_access(&vm, one.id, None).unwrap().open(&one.path).map(|_| ()).unwrap_err();
+    assert!(Unusable::caused(&e) && format!("{e:#}").contains("no key"), "{e:#}");
+
+    // Pretending that the VM is from before the states were encrypted needs
+    // the key: the version is authenticated with it.
+    let text = fs::read_to_string(key_path(&vm)).unwrap();
+    fs::write(key_path(&vm), text.replacen("\"version\": 2", "\"version\": 1", 1)).unwrap();
+    assert_eq!(unlock_error(key_for_start(&vm, Some(PASS))), UnlockError::WrongPassphrase);
+}
+
+#[test]
+fn vms_encrypted_before_machine_states_were() {
+    let (_t, vm, ..) = vm("version1");
+    encrypt(&vm, PASS, false).unwrap();
+    turn_into_version_1(&vm, PASS);
+    let memory = machine_state(MEMORY);
+    let live = make_live(&vm, "A", &memory);
+    let stray = vm.snapshots_dir().join("stray.vmstate");
+    fs::write(&stray, &memory).unwrap();
+    // Such snapshots still work, and show.
+    let key = key_for_start(&vm, Some(PASS)).unwrap();
+    assert!(state_access(&vm, live.id, key.as_ref()).unwrap().open(&live.path).unwrap().is_none());
+    snapshot::restore(&vm, live.id).unwrap();
+    let plain = plain_machine_states(&vm).unwrap();
+    assert!(plain.len() == 2 && plain[0].contains("“A”") && plain[1].contains("stray.vmstate"), "{plain:?}");
+
+    // Encrypting again takes the passphrase the VM has, for all of it.
+    assert_eq!(unlock_error(encrypt(&vm, OTHER, false)), UnlockError::WrongPassphrase);
+    encrypt(&vm, PASS, false).unwrap();
+    assert!(opened_state(&vm, &live, PASS) == memory);
+    assert_eq!(load(&vm).unwrap().unwrap().version, 2);
+    assert_eq!(plain_machine_states(&vm).unwrap().len(), 1, "files of no snapshot are only reported");
+    fs::write(&live.path, &memory).unwrap();
+    assert!(snapshot::restore(&vm, live.id).is_err());
+}
+
+#[test]
+fn packages_and_clones_with_a_machine_state() {
+    let (t, vm, ..) = vm("packlive");
+    let memory = machine_state(MEMORY);
+    make_live(&vm, "A", &memory);
+    encrypt(&vm, PASS, false).unwrap();
+    let pkg = t.0.join("x.vcraft");
+    pack(&vm, &pkg, &PackOptions::default(), &mut |_, _| {}).unwrap();
+    assert!(!contains(&fs::read(&pkg).unwrap(), MEMORY));
+    for new_id in [false, true] {
+        let c = unpack(&pkg, &t.0.join(format!("copy{new_id}")), new_id, &mut |_, _| {}).unwrap().bundle;
+        let c = VmBundle::open(&c.root).unwrap();
+        let id = snapshot::load(&c).unwrap().snapshots[0].id;
+        snapshot::restore(&c, id).unwrap();
+        let state = snapshot::pending_resume_state(&c).unwrap().unwrap();
+        assert!(opened_state(&c, &state, PASS) == memory);
+        decrypt(&c, Some(PASS)).unwrap();
+        assert!(fs::read(&state.path).unwrap() == memory);
+    }
+    // Clones take disks, not machine states.
+    let id = snapshot::load(&vm).unwrap().snapshots[0].id;
+    for (n, mode) in [crate::clone::CloneMode::Full, crate::clone::CloneMode::Linked { snapshot: Some(id) }].into_iter().enumerate() {
+        let c = crate::clone::clone_vm(&vm, &format!("C{n}"), mode, &t.0.join("clones"), &mut |_, _| {}).unwrap();
+        assert!(snapshot::load(&c).unwrap().is_empty());
+        assert!(fs::read_dir(c.snapshots_dir()).map_or(0, |d| d.count()) == 0);
+        assert_eq!(status(&c).unwrap(), Status::Plain);
+    }
 }
 
 #[test]

@@ -15,8 +15,9 @@ use vc_core::{Library, VmBundle};
 pub enum TpmCommand {
     /// Shows whether the TPM state is encrypted and what opens it
     Status { vm: String },
-    /// Encrypts the TPM state (and its snapshot copies) with a passphrase;
-    /// also finishes an interrupted conversion
+    /// Encrypts the TPM state, its snapshot copies and the guest memory in
+    /// live snapshots with a passphrase; also finishes an interrupted
+    /// conversion
     Encrypt {
         vm: String,
         /// Always ask for the passphrase: do not let this user account open
@@ -27,7 +28,8 @@ pub enum TpmCommand {
         #[arg(long)]
         passphrase_stdin: bool,
     },
-    /// Turns the encryption off again: the state is a plain file afterwards
+    /// Turns the encryption off again: the state and the memory in live
+    /// snapshots are plain files afterwards
     Decrypt {
         vm: String,
         /// Read the passphrase from standard input (one line)
@@ -230,12 +232,16 @@ pub fn run(lib: &Library, cmd: TpmCommand) -> Result<()> {
             let b = lib.find(&vm)?;
             let state = if b.config.hardware.tpm { "TPM 2.0" } else { "TPM off" };
             println!("“{}”: {state}, {}", b.config.name, tpmkey::status(&b)?.label());
+            for plain in tpmkey::plain_machine_states(&b)? {
+                println!("Not encrypted, with guest memory: {plain}");
+            }
         }
         TpmCommand::Encrypt { vm, no_account, passphrase_stdin } => {
             let b = lib.find(&vm)?;
-            let interrupted = match tpmkey::status(&b)? {
-                Status::Interrupted => true,
-                Status::Encrypted { .. } => false,
+            let question = match tpmkey::status(&b)? {
+                Status::Interrupted => Some("TPM passphrase chosen before the interruption"),
+                // For live snapshots from before they were encrypted.
+                Status::Encrypted { .. } => Some("TPM passphrase"),
                 Status::Plain => {
                     if !passphrase_stdin {
                         eprintln!(
@@ -243,10 +249,13 @@ pub fn run(lib: &Library, cmd: TpmCommand) -> Result<()> {
                              Without it and without this user account the TPM's keys (BitLocker, ...) are lost: keep it safe."
                         );
                     }
-                    false
+                    None
                 }
             };
-            let p = if interrupted { ask("TPM passphrase chosen before the interruption", passphrase_stdin)? } else { ask_new(passphrase_stdin)? };
+            let p = match question {
+                Some(text) => ask(text, passphrase_stdin)?,
+                None => ask_new(passphrase_stdin)?,
+            };
             let account = !no_account && !lib.is_portable();
             let failed = tpmkey::encrypt(&b, &p, account)?;
             println!("“{}”: {}.", b.config.name, tpmkey::status(&b)?.label());
@@ -254,6 +263,9 @@ pub fn run(lib: &Library, cmd: TpmCommand) -> Result<()> {
                 eprintln!("Note: every start needs the passphrase, {OS_STORE} cannot hold the key: {why}");
             } else if !account && !no_account {
                 println!("Portable mode: every start asks for the passphrase (tpm remember binds it to this computer too).");
+            }
+            for plain in tpmkey::plain_machine_states(&b)? {
+                println!("Not encrypted, with guest memory: {plain}");
             }
             println!("Copies of the VM made earlier (packages, backups) still hold the unencrypted state.");
         }

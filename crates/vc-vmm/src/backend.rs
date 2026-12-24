@@ -140,6 +140,15 @@ impl Backend for NativeBackend {
         if !problems.is_empty() {
             anyhow::bail!("{}", problems.join("\n"));
         }
+        // The VM process would only report this after the start.
+        if let Some(state) = vc_core::snapshot::pending_resume_state(vm).ok().flatten() {
+            let access = vc_core::tpmkey::state_access(vm, state.id, tpm_key)?;
+            if let Err(e) = crate::vmstate::verify(&state.path, &access) {
+                if vc_tpm::statefile::Unusable::caused(&e) {
+                    anyhow::bail!("{}", crate::vmm::refused(&e));
+                }
+            }
+        }
         let program = self.vmm.clone().context("virtualcraft-vmm not found")?;
         let mut ports = Ports::allocate(false)?;
         if let Some(problem) = vm.config.vnc.problem() {
@@ -185,8 +194,8 @@ impl Backend for NativeBackend {
 fn cpu_problems(vm: &VmBundle) -> Vec<String> {
     let cfg = &vm.config;
     let mut problems = Vec::new();
-    if let Some(path) = vc_core::snapshot::pending_resume_state(vm).ok().flatten() {
-        if let Err(e) = resume_check(&path, cfg.hardware.cpus.max(1), cfg.hardware.enlightenments) {
+    if let Some(state) = vc_core::snapshot::pending_resume_state(vm).ok().flatten() {
+        if let Err(e) = resume_check(&state.path, cfg.hardware.cpus.max(1), cfg.hardware.enlightenments) {
             problems.push(format!(
                 "The restored live snapshot cannot continue on this host: {e}. \
                  Restore it on a host with these features or restore another snapshot."
@@ -300,6 +309,13 @@ pub fn native_notes(vm: &VmBundle) -> Vec<String> {
                     .into(),
             );
         }
+    }
+    let plain = vc_core::tpmkey::plain_machine_states(vm).unwrap_or_default();
+    if !plain.is_empty() {
+        notes.push(format!(
+            "The TPM state is encrypted, but guest memory is not in: {}. Encrypt it with virtualcraft-cli tpm encrypt",
+            plain.join(", ")
+        ));
     }
     if cfg.hardware.tpm {
         notes.push(

@@ -172,7 +172,7 @@ impl Host {
         all.extend(args);
         self.cli_input(CLI, &all, input)?;
         let bundle = self.bundles().into_iter().find(|b| b.config.name == name).context("the new VM is not in the library")?;
-        Ok(Vm { host: self, name: name.into(), bundle, boot, pid: 0, tty: None, pos: 0, commands: 0 })
+        Ok(Vm { host: self, name: name.into(), bundle, boot, passphrase: None, pid: 0, tty: None, pos: 0, commands: 0 })
     }
 
     /// Copies the logs of all VMs to `dir` and removes the VMs. Returns the
@@ -269,6 +269,8 @@ pub struct Vm<'a> {
     pub name: String,
     pub bundle: VmBundle,
     boot: Boot,
+    /// Of the encrypted TPM state.
+    pub passphrase: Option<&'static str>,
     pid: u32,
     tty: Option<TcpStream>,
     /// How far the serial log has been read; it is appended to at each start.
@@ -282,6 +284,12 @@ impl Vm<'_> {
         self.host.cli(["set", &self.name].iter().chain(args)).map(drop)
     }
 
+    /// A command that reads the TPM passphrase and may convert or check
+    /// live snapshots.
+    pub fn tpm(&self, args: &[&str], passphrase: &str) -> Result<String> {
+        self.host.cli_input(Duration::from_secs(180), args, Some(&format!("{passphrase}\n")))
+    }
+
     /// Changes settings the CLI has no option for.
     pub fn configure(&mut self, change: impl FnOnce(&mut vc_core::VmConfig)) -> Result<()> {
         self.bundle = VmBundle::open(&self.bundle.root)?;
@@ -290,7 +298,8 @@ impl Vm<'_> {
     }
 
     pub fn start(&mut self) -> Result<()> {
-        self.start_with(None)
+        let line = self.passphrase.map(|p| format!("{p}\n"));
+        self.start_with(line.as_deref())
     }
 
     /// Starts the VM; `input` is the TPM passphrase on standard input.

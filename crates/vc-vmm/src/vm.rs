@@ -199,6 +199,7 @@ pub struct TpmSpec {
     /// File with the TPM's persistent state (`None`: forgotten at power-off).
     pub state: Option<PathBuf>,
     /// Encrypts the state file (`None`: plain, see `vc_core::tpmkey`).
+    /// Also encrypts the machine state of live snapshots.
     pub key: Option<vc_tpm::StateKey>,
     /// Opens encrypted volatile state in live snapshots.
     pub volatile_key: Option<vc_tpm::StateKey>,
@@ -377,6 +378,8 @@ pub struct Vm {
     pm: Arc<Mutex<AcpiPm>>,
     display: Display,
     pub(crate) flash: Option<Arc<Mutex<Flash>>>,
+    /// Encrypts live snapshots: the TPM state's key, if it is encrypted.
+    pub(crate) state_key: Option<vc_tpm::StateKey>,
     usb: Option<Arc<Mutex<Uhci>>>,
     xhci: Option<Arc<Mutex<Xhci>>>,
     shutdown_ctrl_alt_del: bool,
@@ -985,6 +988,7 @@ impl Vm {
             pm,
             display,
             flash,
+            state_key: spec.tpm.as_ref().and_then(|t| t.key.clone()),
             usb,
             xhci,
             shutdown_ctrl_alt_del: spec.shutdown_ctrl_alt_del,

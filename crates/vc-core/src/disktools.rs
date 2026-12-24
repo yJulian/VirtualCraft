@@ -29,6 +29,30 @@ impl DiskOp {
     }
 }
 
+/// Free bytes the user may take on the volume of `dir` (`None`: unknown).
+#[cfg(windows)]
+pub fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0;
+    let none = std::ptr::null_mut();
+    // SAFETY: the path is NUL-terminated, the output lives through the call.
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, none, none) } != 0).then_some(available)
+}
+
+#[cfg(unix)]
+pub fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a plain structure for the output, a NUL-terminated path.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+}
+
 fn disk(vm: &VmBundle, index: usize) -> Result<&Disk> {
     vm.config.disks.get(index).with_context(|| format!("Disk {index} does not exist"))
 }

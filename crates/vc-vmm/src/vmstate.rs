@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use vc_core::Uuid;
+use vc_core::tpmkey::StateAccess;
 use vc_disk::DiskImage;
+use vc_tpm::statefile;
 
 use crate::bus::MmioDevice;
 use crate::devices::ioapic::IOAPIC_BASE;
@@ -42,9 +45,28 @@ impl SavedCpu {
         Ok(SavedCpu { model, features, nested })
     }
 
-    /// Reads the processor of the state at `path` (cheap: one section).
+    /// Reads the processor of the state at `path` (cheap: one section). An
+    /// encrypted state says it without a key; whether that is true shows
+    /// when the VM starts.
     pub fn read(path: &Path) -> Result<SavedCpu> {
-        SavedCpu::from_machine(&StateReader::open(path)?.json("machine")?)
+        match statefile::probe(path)? {
+            Some(header) => SavedCpu::from_machine(&header.info),
+            None => SavedCpu::from_state(&mut StateReader::open(path)?),
+        }
+    }
+
+    pub(crate) fn from_state(state: &mut StateReader) -> Result<SavedCpu> {
+        SavedCpu::from_machine(&state.json("machine")?)
+    }
+}
+
+/// Checks the whole state at `path` before a VM starts from it, if it is
+/// encrypted: damage shows here, while nothing has changed yet, and not when
+/// half of the memory is loaded.
+pub fn verify(path: &Path, access: &StateAccess) -> Result<()> {
+    match access.open(path)? {
+        Some(mut r) => r.verify(0..r.len()),
+        None => Ok(()),
     }
 }
 
@@ -195,9 +217,10 @@ impl Vm {
         machine
     }
 
-    /// Writes devices, processors and memory to `path`. The VM must be
-    /// paused with [`Vm::pause_sync`].
-    pub fn save_state(&self, path: &Path) -> Result<()> {
+    /// Writes devices, processors and memory to `path`, for the snapshot
+    /// with this ID; encrypted if the TPM state is. The VM must be paused
+    /// with [`Vm::pause_sync`].
+    pub fn save_state(&self, path: &Path, snapshot: Uuid) -> Result<()> {
         // Normally drained by pause_sync already; no request may be in
         // flight while the device locks are held below.
         self.drain_disks();
@@ -220,7 +243,10 @@ impl Vm {
         };
         let ioapic = s.ioapic.lock().unwrap();
 
-        let mut w = StateWriter::create(path)?;
+        let mut w = match &self.state_key {
+            Some(key) => StateWriter::create_sealed(path, key, snapshot.into_bytes(), &machine)?,
+            None => StateWriter::create(path)?,
+        };
         w.json("machine", &machine)?;
         for (base, d) in &pio {
             if let Some(state) = d.save_state() {
@@ -257,9 +283,8 @@ impl Vm {
 
     /// Loads a state saved by [`Vm::save_state`] into this VM, which must be
     /// built from the same configuration and not started yet.
-    pub fn restore_state(&self, path: &Path) -> Result<()> {
+    pub fn restore_state(&self, r: &mut StateReader) -> Result<()> {
         let s = &self.shared;
-        let mut r = StateReader::open(path)?;
         let mut now = self.machine();
         let mut saved = r.json("machine")?;
         if saved.get("hypervisor").is_none() {
@@ -296,6 +321,9 @@ impl Vm {
         if saved != now {
             bail!("the saved state belongs to a different hardware configuration");
         }
+        // Devices write to disk what they get (UEFI variables). They only do
+        // if all of it is genuine; the memory shows that while it is loaded.
+        r.verify(false)?;
         for (gpa, size, _) in s.mem.regions() {
             r.pages(
                 &format!("ram:{gpa:x}"),
@@ -340,9 +368,9 @@ impl Vm {
         // Devices may have raised interrupt lines while restoring; the
         // IOAPIC and the local APICs get their exact saved state last.
         s.ioapic.lock().unwrap().restore_state(&r.json("ioapic")?).context("IOAPIC")?;
-        s.hv.restore_vm(&mut r).context("hypervisor")?;
+        s.hv.restore_vm(r).context("hypervisor")?;
         for vp in 0..s.cpus {
-            s.hv.restore_cpu(vp, &mut r).with_context(|| format!("vCPU {vp}"))?;
+            s.hv.restore_cpu(vp, r).with_context(|| format!("vCPU {vp}"))?;
         }
         if r.has("guest-crash") {
             self.set_guest_crash(serde_json::from_value(r.json("guest-crash")?).ok());

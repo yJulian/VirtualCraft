@@ -138,8 +138,9 @@ pub fn supported(vm: &VmBundle) -> bool {
 /// The running VM's side of a live snapshot (implemented by the native VMM;
 /// the VM is paused meanwhile).
 pub trait LiveVm {
-    /// Writes the complete machine state: processors, memory, devices.
-    fn save_state(&mut self, path: &Path) -> Result<()>;
+    /// Writes the complete machine state of the new snapshot `id`:
+    /// processors, memory, devices.
+    fn save_state(&mut self, path: &Path, id: Uuid) -> Result<()>;
     /// Flushes and closes the writable disk images.
     fn release_disks(&mut self) -> Result<()>;
     /// Opens the disk images again (by then the new differencing files).
@@ -286,20 +287,57 @@ pub fn create_live(vm: &VmBundle, name: &str, live: &mut dyn LiveVm) -> Result<S
     take(vm, name, Some(live))
 }
 
-/// Path of the machine state the next start will resume from, without
-/// clearing it (checks before a start).
-pub fn pending_resume_state(vm: &VmBundle) -> Result<Option<PathBuf>> {
-    let tree = load(vm)?;
-    Ok(tree.resume.and_then(|id| tree.get(id)).and_then(|s| s.state.as_ref()).map(|p| vm.resolve(p)))
+/// A machine state to resume from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeState {
+    /// Its snapshot.
+    pub id: Uuid,
+    pub path: PathBuf,
 }
 
-/// Path of the machine state the next start should resume from (set by
-/// restoring a live snapshot). Reading it clears it: it applies once.
-pub fn take_resume_state(vm: &VmBundle) -> Result<Option<PathBuf>> {
+impl ResumeState {
+    fn of(vm: &VmBundle, s: &Snapshot) -> Option<ResumeState> {
+        Some(ResumeState { id: s.id, path: vm.resolve(s.state.as_ref()?) })
+    }
+}
+
+/// The machine state the next start will resume from, without clearing it
+/// (checks before a start).
+pub fn pending_resume_state(vm: &VmBundle) -> Result<Option<ResumeState>> {
+    let tree = load(vm)?;
+    Ok(tree.resume.and_then(|id| tree.get(id)).and_then(|s| ResumeState::of(vm, s)))
+}
+
+/// The machine state the next start should resume from (set by restoring a
+/// live snapshot). Reading it clears it: it applies once.
+pub fn take_resume_state(vm: &VmBundle) -> Result<Option<ResumeState>> {
     let mut tree = load(vm)?;
     let Some(id) = tree.resume.take() else { return Ok(None) };
     save(vm, &tree)?;
-    Ok(tree.get(id).and_then(|s| s.state.as_ref()).map(|p| vm.resolve(p)))
+    Ok(tree.get(id).and_then(|s| ResumeState::of(vm, s)))
+}
+
+/// Name of a machine state that is not complete yet.
+pub(crate) fn state_tmp(state: &Path) -> PathBuf {
+    let mut name = state.as_os_str().to_owned();
+    name.push(".tmp");
+    name.into()
+}
+
+/// Deletes machine states that were never completed. Only for whoever writes
+/// them: the VM's own process, or conversions of a stopped VM.
+pub(crate) fn remove_state_leftovers(vm: &VmBundle) -> Result<()> {
+    let dir = match fs::read_dir(vm.snapshots_dir()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        dir => dir?,
+    };
+    for entry in dir {
+        let path = entry?.path();
+        if path.to_string_lossy().ends_with(".vmstate.tmp") {
+            fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn take(vm: &VmBundle, name: &str, mut live: Option<&mut dyn LiveVm>) -> Result<Snapshot> {
@@ -317,9 +355,12 @@ fn take(vm: &VmBundle, name: &str, mut live: Option<&mut dyn LiveVm>) -> Result<
     let mut state = None;
     if let Some(l) = live.as_deref_mut() {
         fs::create_dir_all(vm.snapshots_dir())?;
+        let _ = remove_state_leftovers(vm);
         let path = vm.snapshots_dir().join(format!("{tag}.vmstate"));
-        if let Err(e) = l.save_state(&path) {
-            let _ = fs::remove_file(&path);
+        let tmp = state_tmp(&path);
+        let saved = l.save_state(&tmp, id).and_then(|()| Ok(vc_tpm::seal::rename(&tmp, &path)?));
+        if let Err(e) = saved {
+            let _ = fs::remove_file(&tmp);
             return Err(e.context("save the machine state"));
         }
         if let Err(e) = l.release_disks() {
@@ -437,6 +478,11 @@ pub fn restore(vm: &VmBundle, id: Uuid) -> Result<()> {
     ensure_stopped(vm)?;
     let mut tree = load(vm)?;
     let snapshot = tree.get(id).context("snapshot not found")?.clone();
+    if let Some(state) = ResumeState::of(vm, &snapshot) {
+        // The current state is still there and stays if this one is no use.
+        crate::tpmkey::check_machine_state(vm, &state)
+            .with_context(|| format!("Snapshot “{}” was not restored, nothing was changed", snapshot.name))?;
+    }
     for d in &snapshot.disks {
         let (disk, layer) = (vm.resolve(&d.disk), vm.resolve(&d.layer));
         if !layer.is_file() {
@@ -623,7 +669,7 @@ mod tests {
     }
 
     impl LiveVm for FakeVm<'_> {
-        fn save_state(&mut self, path: &Path) -> Result<()> {
+        fn save_state(&mut self, path: &Path, _id: Uuid) -> Result<()> {
             self.calls.push("save");
             fs::write(path, "machine state")?;
             Ok(())
@@ -650,14 +696,16 @@ mod tests {
         assert!(s.is_live());
         let state = vm.resolve(s.state.as_ref().unwrap());
         assert_eq!(fs::read_to_string(&state).unwrap(), "machine state");
+        assert!(!state_tmp(&state).exists());
+        let resume = ResumeState { id: s.id, path: state.clone() };
 
         write(&vm, b"later");
         assert_eq!(take_resume_state(&vm).unwrap(), None, "nothing to resume before a restore");
         restore(&vm, s.id).unwrap();
         assert_eq!(read(&vm), b"live.");
-        assert_eq!(pending_resume_state(&vm).unwrap(), Some(state.clone()));
-        assert_eq!(pending_resume_state(&vm).unwrap(), Some(state.clone()), "peeking keeps it");
-        assert_eq!(take_resume_state(&vm).unwrap(), Some(state.clone()));
+        assert_eq!(pending_resume_state(&vm).unwrap(), Some(resume.clone()));
+        assert_eq!(pending_resume_state(&vm).unwrap(), Some(resume.clone()), "peeking keeps it");
+        assert_eq!(take_resume_state(&vm).unwrap(), Some(resume));
         assert_eq!(pending_resume_state(&vm).unwrap(), None);
         assert_eq!(take_resume_state(&vm).unwrap(), None, "resumes only once");
 
@@ -665,6 +713,31 @@ mod tests {
         delete(&vm, s.id).unwrap();
         assert!(!state.exists(), "machine state removed with the snapshot");
         assert_eq!(load(&vm).unwrap().resume, None);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn a_failed_live_snapshot_leaves_nothing() {
+        struct Failing;
+        impl LiveVm for Failing {
+            fn save_state(&mut self, path: &Path, _id: Uuid) -> Result<()> {
+                fs::write(path, "half a machine st")?;
+                bail!("disk full")
+            }
+            fn release_disks(&mut self) -> Result<()> {
+                unreachable!()
+            }
+            fn reopen_disks(&mut self) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let (tmp, vm) = bundle_with_disk();
+        fs::create_dir_all(vm.snapshots_dir()).unwrap();
+        // Of a VM process that was killed while it saved.
+        fs::write(vm.snapshots_dir().join("0.vmstate.tmp"), "old").unwrap();
+        assert!(format!("{:#}", create_live(&vm, "Fails", &mut Failing).unwrap_err()).contains("disk full"));
+        assert!(load(&vm).unwrap().is_empty());
+        assert_eq!(fs::read_dir(vm.snapshots_dir()).unwrap().count(), 0);
         fs::remove_dir_all(tmp).unwrap();
     }
 

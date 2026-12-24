@@ -46,6 +46,8 @@ pub use framebuffer::{CursorState, FrameUpdate, GpuFrame, Rect};
 pub use config::*;
 pub use library::{Library, LibraryEntry};
 pub use util::sanitize_file_name;
+/// IDs of VMs and snapshots.
+pub use uuid::Uuid;
 
 /// Version of the VirtualCraft suite.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

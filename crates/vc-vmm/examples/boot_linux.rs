@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
     })?;
     if let Some(path) = env("VC_RESTORE") {
         let t = std::time::Instant::now();
-        vm.restore_state(path.as_ref())?;
+        vm.restore_state(&mut vc_vmm::StateReader::open(path.as_ref())?)?;
         eprintln!("[state restored in {:?}]", t.elapsed());
     }
     vm.start()?;
@@ -102,7 +102,7 @@ fn main() -> anyhow::Result<()> {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             let t = std::time::Instant::now();
-            let result = vm.pause_sync().and_then(|_| vm.save_state(path.as_ref()));
+            let result = vm.pause_sync().and_then(|_| vm.save_state(path.as_ref(), vc_core::Uuid::nil()));
             eprintln!("\n[state saved in {:?}: {result:?}]", t.elapsed());
             vm.resume();
         });

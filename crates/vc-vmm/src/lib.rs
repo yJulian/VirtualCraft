@@ -60,6 +60,7 @@ mod nvme;
 mod smbios;
 pub(crate) mod stats;
 mod state;
+pub use state::StateReader;
 mod tpm;
 mod usb;
 mod xhci;

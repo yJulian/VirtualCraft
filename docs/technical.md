@@ -173,7 +173,7 @@ code. A new backend only has to implement `vc_core::Backend::start`.
 | Devices | Intel e1000 (82540EM, checksum offload, TSO) or virtio-net, Bochs VGA (UEFI GOP, VBE; for BIOS boots a full VGA: text modes, planar 16-colour and 256-colour modes, latches and write modes, VBE banked window) or VMware SVGA II (`--video vmware`: Linux `vmwgfx` with screen targets and hardware cursor; the open-vm-tools of Fedora/Ubuntu adapt the guest resolution to the window via GuestRPC; Windows gets the same with the Guest Additions in `guest/windows`: display driver `vcdisp` + agent `vc-agent`; up to 4 monitors (`--monitors`, `display.monitors`: screen targets for `vmwgfx`, screen objects in the video memory, layout sent as GuestRPC display topology so open-vm-tools switches the extra monitors on; one tab per monitor in the GUI, VNC shows the first; `vcdisp` drives only the first); under UEFI the firmware screen is a ramfb; experimental `--accel3d`: SVGA3D DX10 contexts rendered with Direct3D 11 on the host GPU, see [graphics-plan.md](graphics-plan.md)), shared-memory display with dirty tracking, linear framebuffer (direct boot), 16550 UART, i8042 with PS/2 keyboard and mouse (wheel), USB tablet (UHCI, absolute coordinates) |
 | Host-guest | virtio-balloon, virtio-rng (`virtio/rng.rs`), pvpanic (`devices/pvpanic.rs`), virtio-vsock (`virtio/vsock.rs`, off by default); see the sections below |
 | TPM | TPM 2.0 on the CRB interface (0xFED40000, ACPI `TPM2` table + `MSFT0101`), own engine in `vc-tpm`: PCR banks SHA-1/SHA-256 (measured boot by OVMF), RSA 2048/3072 and ECC P-256 keys (EK/SRK templates, `Create`/`Load`, persistent objects, `Duplicate`/`Import`), sealing, signing, RSA-OAEP, quotes, credential activation, HMAC and policy sessions (PCR, AuthValue, OR, Secret, Signed, Authorize, …) with RSA/ECC salting and AES-CFB parameter encryption, NV indices (ordinary, counter, bits, extend), EK certificates (RSA and ECC, NV 0x01C00002/0x01C0000A) from an installation-wide CA (`tpm-ca.crt` in the library directory, shown by `virtualcraft-cli tpm-ca`); state in `nvram/tpm2.json`, optionally [encrypted](#encrypted-tpm-state) |
-| Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC – in the hypervisor's own format, see `HvVm::save_cpu`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start |
+| Live snapshots | Pause, then every device's registers, the vCPUs (registers incl. TSC deadline and activity state, XSAVE area, local APIC – in the hypervisor's own format, see `HvVm::save_cpu`), the guest memory (zero pages skipped) and the volatile TPM state go into `snapshots/<id>.vmstate`; the disks switch to new differencing VHDX files while paused. Restoring builds the same VM and loads the state before the vCPUs start. All of it is [encrypted](#machine-states-of-encrypted-vms) if the TPM state is |
 | Shutdown | Host → ACPI power button + Ctrl+Alt+Del; a reboot triggered that way counts as power-off. Guest `poweroff` → ACPI S5 |
 
 ISO images are attached natively to an ATAPI DVD drive on the AHCI controller (BIOS: on the secondary IDE
@@ -868,8 +868,8 @@ native backend and Hyper-V open directly. Snapshots need VHDX
 disks inside the bundle.
 
 Snapshots of a **running** VM (native backend) are live: the VM pauses for about a second per GiB of used
-memory, its complete machine state goes into `snapshots/<id>.vmstate`, the disks are frozen as above and
-the VM continues. Restoring such a snapshot (VM powered off) makes the next start resume exactly there
+memory, its complete machine state goes into `snapshots/<id>.vmstate` (under the name `<id>.vmstate.tmp` until it is
+complete), the disks are frozen as above and the VM continues. Restoring such a snapshot (VM powered off) makes the next start resume exactly there
 instead of booting – applications, open files and the guest's monotonic clock continue from that moment (the wall
 clock is set by the guest tools, see [Guest clock](#guest-clock-after-a-restore-or-a-pause)); network
 connections to the outside are gone. The state only fits the hardware it was taken with: after changing
@@ -980,6 +980,7 @@ virtualcraft-cli tpm decrypt Win11        # back to a plain file
 ```
 
 Nothing is encrypted without being asked for, except in the wizard for Windows 11 (see below): old VMs keep plain states until then.
+Encryption includes the machine states of live snapshots, which hold the guest's memory; `tpm status` lists what is still plain.
 
 **New VMs.** Encryption is preselected where the guest is known to put keys there: the wizard's Windows 11
 template (with a TPM on the native backend) has *Encrypt the TPM* on, with a passphrase, a repeat and the choice
@@ -1011,8 +1012,8 @@ account opens the state; otherwise the app asks as usual (`start --passphrase-st
 | `nvram/tpm2.json` | persistent state | encrypted |
 | `nvram/tpm2.tmp` | the same while it is written; may stay after a crash | encrypted; older plain leftovers are deleted when encryption is turned on |
 | `nvram/tpm2.<id>.json` | copies of the snapshots | encrypted, existing ones are converted too |
-| `snapshots/<id>.vmstate`, TPM section | volatile state: loaded keys, sessions, the last command | encrypted in snapshots taken from then on |
-| `snapshots/<id>.vmstate`, memory | guest RAM, with all keys the guest uses at that moment | **not encrypted** |
+| `snapshots/<id>.vmstate` | guest RAM, with all keys the guest uses at that moment, processors, devices, volatile TPM state | encrypted, existing ones are converted too; only the CPU model and features stay readable |
+| `snapshots/<id>.vmstate.tmp` | the same while it is written; may stay after a crash | encrypted; leftovers are deleted by the next live snapshot or conversion |
 | `.vcraft` package | copies of all of the above (also in the temporary `.*.importing-*` folder) | as in the bundle |
 | Clones | nothing: a clone gets a new TPM (not encrypted at first) | – |
 | `nvram/tpm-key.json` | the wrapped data key | only useful with the passphrase or the user account |
@@ -1040,7 +1041,65 @@ renamed over it. A conversion marks the key file; after an interruption the VM d
 `encrypt` or `decrypt` has run again, and both accept the mix. A lock in `.runtime/` keeps conversions and
 the VM process apart. If a state is missing, damaged, from another VM or cannot be decrypted, or if the key file is
 missing, the start is refused; a new TPM is only created for a VM that never had an encrypted one. After decrypting, a VM with live
-snapshots keeps `tpm-key.json` with the bare key, because their TPM section still needs it.
+snapshots keeps `tpm-key.json` with the bare key, because their TPM section, a box of its own, still needs it.
+
+#### Machine states of encrypted VMs
+
+A guest with BitLocker unlocked has its volume key in memory, so the state of a live snapshot would undo the encryption
+of the TPM. Whenever the TPM state is encrypted, so is every machine state the VM process writes: live snapshots by hand,
+the automatic ones and "save on host shutdown". (With the TPM turned off in the settings the VM starts without the key,
+and its snapshots are plain.)
+
+**Format** (`vc_tpm::statefile`):
+
+```
+"VCRAFT-VMSTATE\0\0" version:u32 = 2   (1: plain)
+salt:[32] key_id:[16] vm:[16] snapshot:[16]
+info_len:u32 info                      JSON: CPU model and features, for the check whether this host can continue it
+chunk*                                 up to 1 MiB of a version 1 file, encrypted, + 16 bytes tag
+```
+
+* Each file has its own key: HMAC-SHA256 with the VM's data key over a label and the whole header. The random salt makes
+  it unique, so nonces can simply count; the header, with the IDs of VM, key and snapshot, is authenticated by it.
+* Each chunk is a ChaCha20-Poly1305 box. The nonce is its index and a mark for the last one: moved, repeated, missing or
+  foreign chunks do not open, nor does a file that was cut off, wherever.
+* Section lengths that are only known after the memory was written follow as patches in the last chunk: rewriting a chunk
+  would use its nonce twice.
+* Batches of 8 MiB are encrypted by eight threads and written while the next part of the memory is copied, and read ahead in the
+  same way; a few such buffers are all that is held in memory. ChaCha20-Poly1305 is the cipher that was there already; it uses AVX2.
+
+**Restoring.** The whole file is checked before the VM process starts, and each chunk again before anything of it is
+used. If the state is damaged, of another VM or snapshot, or was encrypted with another key, the start fails with the
+reason and nothing changes: neither the TPM state nor the snapshot, nor that it is the next to resume. (VMs without
+encryption still boot from their disks if a state is unusable.) `snapshot restore` looks at the readable part
+before it gives up the current state.
+
+**A plain state in place of an encrypted one** would be worse than a lost secret: with the memory and the PCR values of
+its choice in it, the guest could have the TPM unseal anything. `snapshots.toml` could say which states are
+encrypted, but whoever can replace the state can change that too. Instead `tpm-key.json` has a version 2, which means
+"all machine states are encrypted", and is authenticated with every wrapped key: turned back to 1, the key does not
+open. Plain states of such a VM are refused. VMs encrypted by an older VirtualCraft have version 1: their plain
+snapshots still restore, `tpm status`, `info` and the GUI name them, and running `tpm encrypt` again converts them and moves
+to version 2 (which older versions of VirtualCraft do not open). It takes the plain states it finds as they are, so only run
+it if you know where they come from.
+
+**Converting.** `tpm encrypt` and `tpm decrypt` convert the states of all live snapshots, one after the other: the new
+file is written beside the old one, flushed, read back and compared, then renamed over it. Free space for the largest one is
+checked first, and `decrypt` checks all states before it changes anything. An interruption is handled as with the TPM states.
+Passphrase changes, `remember` and `forget` do not touch them, because the data key stays. State files that belong to no
+snapshot are reported, not converted.
+
+**Costs** (VM with 2 GiB of random data in its memory, release builds):
+
+| | pause for the snapshot | start from it |
+|---|---|---|
+| Windows (i7-1360P), plain, before this and now | 1.4–1.9 s | 1.1–1.6 s |
+| Windows, encrypted | 2.0–2.4 s | 2.7–3.5 s |
+| WSL (ext4, same computer), plain, before this and now | 1.0–1.9 s | 1.2–1.4 s |
+| WSL, encrypted | 1.6–2.2 s | 2.6–3.0 s |
+
+Ten rounds each with the files in the host's cache; the start includes the check beforehand. `tpm encrypt` took 3–5 s
+for one such state.
 
 **Moving**. Snapshots, restore, packages and copied bundles work unchanged and need the passphrase on the
 other side (`tpm remember` then binds the VM to the account there). Import as a copy gives the VM a new ID; `tpm_key_vm` in `vm.toml` remembers the
@@ -1052,15 +1111,18 @@ swaps it between VMs is noticed. *Not* protected:
 
 * against programs running as the same user (they can ask DPAPI or the keyring, read the VM process or its
   pipe, or log the passphrase) and against administrators;
-* guest memory in live snapshots, including those taken by "save on host shutdown" and the automatic
-  ones. A guest with BitLocker unlocked has its volume key there: delete live snapshots before giving a VM away;
-* the rest of the bundle: disks, UEFI variables and `vm.toml` stay plain;
-* what was there before: older packages, backups and plain copies, also deleted files the disk has not
-  overwritten yet, and memory swapped out by the host;
+* the memory of a running VM: the host may write it to its page file or swap, and does write it to its hibernation file
+  or a crash dump;
+* the rest of the bundle: disks (with the guest's own page file), frozen snapshot layers, UEFI variables and `vm.toml` stay
+  plain, and so do the logs in `.runtime/`;
+* what was there before: older packages, backups and plain copies, also the plain states a conversion replaced: deleted
+  files stay on the disk until it overwrites them, on an SSD out of anybody's control;
+* against a hijacked VM process: it has the key while the VM runs;
 * old copies after a new passphrase: the data key stays the same, so an old copy of `tpm-key.json` still opens
   with the old passphrase (decrypt and encrypt again for a new key, without live snapshots);
 * replay: an older encrypted state of the same VM is valid (that is what snapshots do), and whoever can
-  write to the bundle can replace or delete its TPM altogether.
+  write to the bundle can choose which snapshot resumes, combine it with another disk or TPM state of the VM, bring back
+  a version 1 key file they have a copy of, or replace or delete its TPM altogether.
 
 ### Library / portable mode
 
@@ -1217,6 +1279,7 @@ cargo guest-tests                       # everything; the same command on Window
 cargo guest-tests snapshot uefi         # only cases whose name contains one of the words
 cargo guest-tests --list                # also: --release, --bin-dir <dir>, --timeout-scale 3, --cache <dir>, --logs <dir>
 cargo guest-tests --release --bench     # fio on virtio, NVMe and SATA disks instead of the tests
+cargo guest-tests --release --bench-snapshot 5  # live snapshots and restores of 2 GiB of random memory, plain and encrypted
 ```
 
 `tests/guest` (`vc-guest-tests`, a workspace member; the alias is in `.cargo/config.toml`) builds `virtualcraft-cli`
@@ -1233,6 +1296,7 @@ the serial console:
 | `nat` | virtio-net: DHCP lease, DNS (if the host has it), 8 MiB to the host and back, a port forward in both directions |
 | `control` | monitor, session and console refuse host programs without a key or with that of another VM; a guest reaches none of its own VM's ports and gets nothing from another VM's; `--serial-open` opens only the console |
 | `snapshot` | live snapshot, the VM goes on, restore: 64 MiB of RAM, a running process, the disk |
+| `snapshot-crypt` | encrypted VM: a marker in guest memory is in no file of the bundle (and is without encryption), conversion both ways, restore, damaged, cut-off and swapped states, saving at host shutdown |
 | `cpu-limit` | the same work with and without a limit, changed while running, `sleep` and the kernel log at the lowest limit, snapshot, restore and power-off with busy vCPUs |
 | `disk-limit` | throughput and data on virtio, NVMe, SATA and IDE; a snapshot and a power-off with a throttled queue |
 | `large-pages` | the state shown, balloon, freed memory and a snapshot with checksums, `require` |
@@ -1275,7 +1339,7 @@ cargo run --release --manifest-path fuzz/Cargo.toml -- smoke                    
   AHCI/ATA/ATAPI, IDE, e1000, xHCI, UHCI, HD Audio, VGA and the VMware SVGA adapter, a bus with the platform
   devices (serial, PIT, PIC, i8042, RTC, fw_cfg, IOAPIC, PCI configuration), saving and restoring the state of
   every device, the NAT, the switch and its DHCP server, the guest RPC channel with copy and paste, the VNC
-  server (over a loopback socket), the VM state file, qcow2 and VHDX images and the TPM.
+  server (over a loopback socket), the VM state file (plain and encrypted), qcow2 and VHDX images and the TPM.
 * **Driver**: seeded (`--seed`, default 1), mutates its corpus (the inputs in `fuzz/regressions/<target>/`, in
   `fuzz/corpus/<target>/` and generated ones; a few targets start from a valid file), runs on every input under a
   timeout (`--timeout`, default 10 s: a hang counts as a failure) and an allocation cap (`--alloc-cap`, one

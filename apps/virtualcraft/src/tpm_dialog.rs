@@ -24,13 +24,28 @@ pub fn status(ctx: &egui::Context, vm: &VmBundle) -> Result<Status, String> {
     status
 }
 
+/// Whether live snapshots from before they were encrypted still hold guest
+/// memory in plain; looked up like [`status`].
+fn plain_memory(ctx: &egui::Context, vm: &VmBundle) -> bool {
+    let id = egui::Id::new(("tpm-plain-memory", &vm.root));
+    if let Some((at, plain)) = ctx.data(|d| d.get_temp::<(Instant, bool)>(id)) {
+        if at.elapsed() < Duration::from_secs(1) {
+            return plain;
+        }
+    }
+    let plain = tpmkey::plain_machine_states(vm).is_ok_and(|p| !p.is_empty());
+    ctx.data_mut(|d| d.insert_temp(id, (Instant::now(), plain)));
+    plain
+}
+
 /// What to do with a VM's TPM state.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Start the VM.
     Start,
     Encrypt,
-    /// Finish an interrupted conversion with the passphrase it has.
+    /// Finish an interrupted conversion, or encrypt what is still plain,
+    /// with the passphrase it has.
     Resume,
     Decrypt,
     ChangePassphrase,
@@ -181,11 +196,16 @@ impl TpmDialog {
             Action::Start => "The keys of this VM's TPM are encrypted. Enter the TPM passphrase to start it.",
             Action::Encrypt => {
                 "Whoever gets a copy of the VM then cannot read the keys in its TPM (BitLocker, for example) without the \
-                 passphrase. Live snapshots still contain the guest's memory, and copies made earlier stay as they are."
+                 passphrase. Live snapshots, which contain the guest's memory, are encrypted too (this can take a while). \
+                 Disks are not, and copies made earlier stay as they are."
             }
-            Action::Resume => "The conversion was interrupted. Enter the passphrase it was started with.",
+            Action::Resume => {
+                "Something of this VM is not encrypted yet: a conversion was interrupted, or there are older live snapshots \
+                 with guest memory. Enter its TPM passphrase to finish."
+            }
             Action::Decrypt => {
-                "The TPM state is stored as a plain file again: whoever copies the VM also gets the keys in its TPM."
+                "The TPM state and live snapshots are stored as plain files again: whoever copies the VM also gets the keys \
+                 in its TPM and the guest's memory."
             }
             Action::ChangePassphrase => "Copies of the VM made earlier still open with the old passphrase.",
             Action::Remember => {
@@ -294,10 +314,12 @@ pub fn settings_row(ui: &mut egui::Ui, vm: &VmBundle, editable: bool) -> Option<
             &[("Passphrase…", Action::ChangePassphrase), ("Remember…", Action::Remember), ("Decrypt…", Action::Decrypt)]
         }
     };
+    let unfinished = matches!(status, Status::Encrypted { .. }) && plain_memory(ui.ctx(), vm);
+    let finish = [("Encrypt live snapshots…", Action::Resume)];
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.label(status.label());
-        for (text, action) in actions {
+        for (text, action) in finish.iter().filter(|_| unfinished).chain(actions) {
             let b = ui.add_enabled(editable, egui::Button::new(*text));
             if b.on_disabled_hover_text("Shut the VM down first").clicked() {
                 picked = Some(*action);
