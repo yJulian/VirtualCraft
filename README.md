@@ -41,6 +41,7 @@ machine with one command.
 - **Scales up** – up to 256 vCPUs with x2APIC; Hyper-V enlightenments for Windows guests; memory ballooning.
 - **VHDX disks** in pure Rust – compatible with Windows' own VHDX files, with resize, compact and convert
   tools; full and linked clones.
+- **Cloud images and templates** – official Linux cloud images set up by cloud-init (qcow2 import), templates with linked clones.
 - **Guest Additions for Windows** – a display driver and agent for dynamic resolution, clipboard and file
   drop ([guest/windows](guest/windows/README.md)); Linux guests use the standard open-vm-tools.
 
