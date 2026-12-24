@@ -33,7 +33,8 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
       - name: Unit tests
-        run: cargo test --workspace --locked
+        # All test programs, so that one run shows everything that fails.
+        run: cargo test --workspace --locked --no-fail-fast
 
   guest-tests:
     name: Guest tests (KVM)

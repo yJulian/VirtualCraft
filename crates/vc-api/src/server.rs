@@ -37,6 +37,9 @@ pub struct Config {
     pub incomplete_timeout: Duration,
     /// How often VM states are checked while somebody listens to events.
     pub poll_interval: Duration,
+    /// Serve with administrator rights too, which gives them to every program of
+    /// the user. Only for tests: CI runners have no other account.
+    pub allow_elevated: bool,
 }
 
 impl Default for Config {
@@ -48,6 +51,7 @@ impl Default for Config {
             max_connections: 16,
             incomplete_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_secs(1),
+            allow_elevated: false,
         }
     }
 }
@@ -101,7 +105,7 @@ impl Server {
         // A VMM started by us must not inherit the pipes of a piped caller.
         vc_core::process::keep_stdio_private();
         let endpoint = cfg.endpoint.clone().unwrap_or_else(transport::default_endpoint);
-        let listener = transport::listen(&endpoint).with_context(|| format!("listen on {endpoint}"))?;
+        let listener = transport::listen(&endpoint, cfg.allow_elevated).with_context(|| format!("listen on {endpoint}"))?;
         let shared = Arc::new(Shared {
             cfg,
             backends: Backends::new(),

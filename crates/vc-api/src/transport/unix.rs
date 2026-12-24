@@ -63,7 +63,8 @@ struct UnixServer {
     path: PathBuf,
 }
 
-pub fn listen(endpoint: &str) -> io::Result<Box<dyn Listener>> {
+/// (`_allow_elevated` matters on Windows only.)
+pub fn listen(endpoint: &str, _allow_elevated: bool) -> io::Result<Box<dyn Listener>> {
     let path = PathBuf::from(endpoint);
     let dir = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no directory"))?;
     prepare_dir(dir)?;

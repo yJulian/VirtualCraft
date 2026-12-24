@@ -32,6 +32,7 @@ impl Env {
             endpoint: Some(self.endpoint.clone()),
             home: Some(self.home.join("lib")),
             poll_interval: Duration::from_millis(100),
+            allow_elevated: true,
             ..Config::default()
         }
     }
@@ -49,6 +50,19 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.home);
     }
+}
+
+#[test]
+fn serves_with_administrator_rights_only_on_request() {
+    let env = Env::new();
+    let default = Server::start(Config { allow_elevated: false, ..env.config() });
+    #[cfg(windows)]
+    if vc_api::transport::is_elevated() {
+        let why = format!("{:#}", default.err().expect("refused"));
+        assert!(why.contains("administrator rights"), "{why}");
+        return;
+    }
+    default.unwrap().shutdown();
 }
 
 fn rpc_err(r: anyhow::Result<Value>) -> RpcError {

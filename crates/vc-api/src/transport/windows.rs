@@ -365,11 +365,11 @@ pub fn is_elevated() -> bool {
     }
 }
 
-pub fn listen(endpoint: &str) -> io::Result<Box<dyn Listener>> {
+pub fn listen(endpoint: &str, allow_elevated: bool) -> io::Result<Box<dyn Listener>> {
     // The pipe admits every process of this user, elevated or not: an elevated server
     // would hand administrator rights (starting VMs, reading and writing files) to
     // any non-elevated program of the same user.
-    if is_elevated() {
+    if !allow_elevated && is_elevated() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to serve the API with administrator rights: it would give every program of this user those rights; run it without elevation"));
     }
     let sid = current_user_sid()?;
