@@ -8,6 +8,8 @@ use vc_core::{Backend, BackendKind, DiskFormat, GpuMode, VmBundle};
 use vc_hyperv::HyperVBackend;
 use vc_vmm::NativeBackend;
 
+
+pub mod ops;
 pub use vc_hyperv::{hyperv_notes, DEPRECATED as HYPERV_DEPRECATED};
 #[cfg(windows)]
 pub use vc_hyperv::grant_hyperv_access;
@@ -68,8 +70,8 @@ impl Backends {
     /// `tpm_passphrase` opens an encrypted TPM state where the user account
     /// does not; a [`vc_core::tpmkey::UnlockError`] asks for it.
     pub fn start_noted(&self, vm: &VmBundle, tpm_passphrase: Option<&str>) -> Result<(BackendKind, Option<String>)> {
-    // Before anything is touched (the automatic snapshot would freeze a template's disks).
-    vc_core::template::check_startable(vm)?;
+        // Before anything is touched (the automatic snapshot would freeze a template's disks).
+        vc_core::template::check_startable(vm)?;
         let problems = vm.validate();
         if !problems.is_empty() {
             bail!("{}", problems.join("\n"));

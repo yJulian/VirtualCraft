@@ -29,9 +29,11 @@ the development tools. For an overview see the [README](../README.md).
   - [Encrypted TPM state](#encrypted-tpm-state)
   - [Library / portable mode](#library--portable-mode)
 - [Development](#development)
+  - [Guest tests](#guest-tests)
+  - [Continuous integration](#continuous-integration)
 - [Roadmap](#roadmap)
 
-Related documents: [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
+Related documents: [local API](api.md), [shared folders](shared-folders.md), [graphics plan](graphics-plan.md),
 [feature plan](feature-plan.md), [virtualization plan](virtualization-plan.md).
 
 ## Overview
@@ -132,6 +134,7 @@ crates/
   vc-svga3d/           SVGA3D for the VMware adapter: guest-backed objects, DX contexts,
                        Direct3D 11 renderer (platform independent core)
   vc-backends/         backend selection for GUI/CLI
+tests/guest/           guest tests: boots real VMs through the CLI (see Development)
 ```
 
 **Every running VM is its own process** that outlives the GUI and CLI. It offers a JSON monitor (`vc_core::monitor`)
@@ -520,7 +523,7 @@ Unpacking a package of a template with a new identity yields a normal VM.
 
 Fail-closed bookkeeping: `template.json` is changed under a lock file (`template.lock`), a new clone is recorded
 before it is usable (a crash leaves a record too many, never one too few), and the removal guard lives in
-`Library::remove` / `Library::remove_vm`, which the CLI, GUI and API all use. A clone counts as gone only when
+`Library::remove` / `Library::remove_vm`, which the CLI, GUI and API (`ops::remove_vm`) all use; `vm.update` of a template accepts labels only, `vm.start` and snapshots return an error. A clone counts as gone only when
 that is certain (its parent folder is readable and the bundle folder is missing, or the bundle opens and is another
 VM or no longer linked). A clone on an unplugged drive or offline share, or with a damaged `vm.toml`, is
 *unreachable* and keeps blocking; `template clones` marks it, and `template forget-clone <template> <id>` is the
@@ -639,16 +642,66 @@ cargo run -p vc-tpm --example mssim -- [state.json] [port] [CA dir]   # TPM for 
 cargo run -p vc-disk --example vhdx_interop -- create test.vhdx 128   # VHDX interop tests
 ```
 
+### Guest tests
+
+```powershell
+cargo guest-tests                       # everything; the same command on Windows (WHPX) and Linux (KVM)
+cargo guest-tests snapshot uefi         # only cases whose name contains one of the words
+cargo guest-tests --list                # also: --release, --bin-dir <dir>, --timeout-scale 3, --cache <dir>, --logs <dir>
+cargo guest-tests --release --bench     # fio on virtio, NVMe and SATA disks instead of the tests
+```
+
+`tests/guest` (`vc-guest-tests`, a workspace member; the alias is in `.cargo/config.toml`) builds `virtualcraft-cli`
+and `virtualcraft-vmm`, then creates, starts and checks VMs with them as a user would and talks to the guests over
+the serial console:
+
+| Case | Checks |
+|---|---|
+| `direct-boot` | kernel and initramfs to a shell, hypervisor signature, guest clock, `poweroff` |
+| `smp` | 4 vCPUs online, parallel work on all of them with equal results |
+| `cpu-model-v2`, `-v3` | feature flags of the CPU models |
+| `disks` | virtio (VHDX), NVMe (VHDX) and SATA (RAW): capacity, reading data written by the host, large and small writes, a cold boot, the image content seen from the host |
+| `reboot`, `halt` | guest reboot and `virtualcraft-cli reset`; a halted guest counts as powered off |
+| `nat` | virtio-net: DHCP lease, DNS (if the host has it), 8 MiB to the host and back, a port forward in both directions |
+| `snapshot` | live snapshot, the VM goes on, restore: 64 MiB of RAM, a running process, the disk |
+| `uefi-iso`, `bios-iso` | the Alpine ISO through OVMF or SeaBIOS, DVD data, `nat` on the e1000, reboot, ACPI shutdown |
+
+A name with `+hv` is the same case with Hyper-V enlightenments. New cases go into `src/cases.rs`; the harness
+(`src/vm.rs`) has the building blocks: `Vm::boot`, `Vm::sh` (runs a command in the guest, fails on an exit code
+other than 0) and `Vm::wait_for`.
+
+* **Isolation**: each run has its own `VIRTUALCRAFT_HOME` in the temporary directory; the VMs are removed after
+  each case, also after a failure, a panic or Ctrl+C. The next run cleans up after a killed one.
+* **Timeouts** apply to every wait; `--timeout-scale` stretches them for slow or nested hosts.
+* **Logs** of all VMs are in `target/guest-tests/<case>/`; a failure also prints the end of the serial and process log.
+* **Exit code**: 0 passed, 1 failed, 77 nothing tested. Without a usable hypervisor all cases are reported as
+  skipped (77), never as passed. Single cases are skipped if the host lacks a CPU model or the enlightenments.
+* **Known failures** (WHPX, December 2026): `halt` (a `CLI; HLT` does not leave the hypervisor) and `bios-iso`
+  (ISOLINUX sleeps in `HLT` through injected PIC interrupts). Both pass on KVM.
+* **Guest image**: one Alpine `virt` ISO, version and SHA-256 pinned in `src/image.rs`, downloaded once into the
+  user's cache directory and verified on every run. Kernel and initramfs of the direct boot cases come out of
+  the same ISO. `--bench` installs fio in the guest from Alpine's (signed) package repository.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request: build and unit tests of the workspace on Windows
+and Linux, and the guest tests on a Linux runner with `/dev/kvm`. Without `/dev/kvm` that job ends with the warning
+“Guest tests skipped”; the logs of failed guest tests are kept as an artifact for a week. GitHub's Windows
+runners are not used for guest tests, so run `cargo guest-tests` on Windows yourself. The workflow
+can only read the repository and uses no secrets; actions are pinned to commits.
+
 ## Roadmap
 
 Done since the last roadmap: USB passthrough (Windows), Secure Boot (OVMF without SMM), KVM runs guests,
 asynchronous disk I/O with discard, virtio-net multiqueue, internal and host-only networks, multi-monitor
-(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state. Current plan: [hardening-plan.md](hardening-plan.md).
+(Linux guests), Hyper-V enlightenments, x2APIC up to 256 vCPUs, CPU models (x86-64-v2/v3/v4) with snapshot CPU checks and vCPU pinning, encrypted TPM state, guest tests and CI, local API ([api.md](api.md)).
 
 Next:
 
-1. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
-2. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
-3. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space
-4. GPU: 3D acceleration ([graphics-plan.md](graphics-plan.md)); VFIO passthrough on Linux hosts as GPU-P successor
-5. Later: live migration (CPU models are in place), SMM
+1. In progress ([hardening-plan.md](hardening-plan.md)): nested virtualization, guest clock after restore, virtio-rng/pvpanic/vsock,
+   cloud images and templates, headless service; then fuzzing, a sandboxed VMM, large pages and CPU/disk limits
+2. Windows guests: verify enlightenments, x2APIC and CPU models; multi-monitor in the `vcdisp` driver
+3. Linux hosts: host audio (PipeWire/ALSA), bridging (TAP), USB passthrough (usbfs); KVM on bare metal and AMD
+4. Storage: NCQ for AHCI, closing the remaining NVMe queue-depth-1 gap, reclaiming released VHDX space
+5. GPU: 3D acceleration ([graphics-plan.md](graphics-plan.md)); VFIO passthrough on Linux hosts as GPU-P successor
+6. Later: live migration (CPU models are in place), SMM

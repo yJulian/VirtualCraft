@@ -4248,10 +4248,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vc-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "uuid",
+ "vc-backends",
+ "vc-core",
+]
+
+[[package]]
 name = "vc-backends"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde",
  "uuid",
  "vc-core",
  "vc-disk",
@@ -4289,6 +4304,19 @@ dependencies = [
  "flate2",
  "libc",
  "uuid",
+]
+
+[[package]]
+name = "vc-guest-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "directories",
+ "libc",
+ "serde_json",
+ "sha2",
+ "vc-core",
 ]
 
 [[package]]
@@ -4385,6 +4413,7 @@ dependencies = [
  "clap",
  "crossterm",
  "serde_json",
+ "vc-api",
  "vc-backends",
  "vc-core",
  "vc-disk",

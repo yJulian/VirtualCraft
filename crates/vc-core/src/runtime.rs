@@ -202,6 +202,7 @@ pub fn launch(vm: &VmBundle, launch: Launch) -> Result<()> {
             .stdout(log.try_clone()?)
             .stderr(log);
         process::detach(&mut cmd);
+        process::keep_stdio_private();
         let mut child = cmd.spawn().with_context(|| format!("start {}", launch.program.display()))?;
         if let (Some(secret), Some(mut pipe)) = (&launch.stdin, child.stdin.take()) {
             use std::io::Write;

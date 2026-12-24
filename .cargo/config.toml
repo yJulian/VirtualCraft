@@ -2,3 +2,8 @@
 # installer needs administrator rights (the setup installs per user only).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Boots real guests with the CLI and VMM built from this tree
+# (docs/technical.md, "Guest tests").
+[alias]
+guest-tests = "run --quiet --package vc-guest-tests --"
